@@ -5,7 +5,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-**状态：设计基线 V0.1 · 尚未实现自动恢复 · Phase 0（只有文档）**
+**状态：设计基线 V0.1 · Phase 1 · 单目标确定性恢复闭环（无模型）**
 
 ---
 
@@ -55,9 +55,27 @@ flowchart LR
 | 本地推理 | Ollama 0.40.19，launchd 常驻，仅回环监听 |
 | 本地模型 | Qwen3.5 4B / Q4_K_M，3.3 GB 权重，32K 上下文 |
 | 恢复循环候选 | Pi 源码运行，已跑通工具调用闭环 |
-| 监控、路由、执行、验证代码 | 未开始 |
+| 单目标闭环 | 已实现：探针、白名单重启、独立验证、JSONL 记录、CLI |
+| 事件分类、去抖、路由、并发控制 | 未开始 |
+| 本地模型接入恢复循环 | 未开始 |
 
 实测记录：4B 模型加载后约占 4.3 GB 统一内存；一次「读日志并判断是否报错」的完整 Agent 往返，冷启动约 15 s，模型常驻后约 10 s。
+
+## 开发与运行
+
+需要 Node.js 24 或更新版本（直接运行 TypeScript，无需构建）。
+
+```sh
+npm install         # 仅 typescript 与 @types/node
+npm run check       # tsc --noEmit + node --test
+
+cp config/targets.example.json config/targets.json   # 本地配置不进仓库
+node src/cli.ts list   -c config/targets.json
+node src/cli.ts probe  -c config/targets.json -t <name>   # 只读，健康退出 0
+node src/cli.ts handle -c config/targets.json -t <name>   # 闭环；escalated 退出 1
+```
+
+恢复命令只在目标的 `recovery.allowed` 为 `true` 时执行；未授权时记录 `escalated` 并退出 1。事故记录默认写入 `~/.intelligent-operations/incidents/<date>.jsonl`，可用 `IOA_STATE_DIR` 覆盖。
 
 ## 目录（当前 / 规划）
 
