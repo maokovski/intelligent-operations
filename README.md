@@ -3,6 +3,8 @@
 > 事件驱动、离线优先的个人计算环境智能运维服务。
 > Event-driven, offline-first operations for personal computing environments.
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
 **状态：设计基线 V0.1 · 尚未实现自动恢复 · Phase 0（只有文档）**
 
 ---
@@ -122,4 +124,6 @@ cd /path/to/pi
 
 ## 许可
 
-未定（License TBD）。在明确许可前，仓库内容仅用于阅读与讨论。
+[MIT](./LICENSE) © 2026 Yiping Mao。
+
+第三方依赖与模型权重分别遵循其上游许可证；本仓库不包含模型权重。
