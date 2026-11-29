@@ -119,4 +119,3 @@ fetch origin → 从最新 main 开分支 → 检查 → 提交 → push 分支 
 ```
 
 type 使用 `feat` / `fix` / `docs` / `test` / `chore` / `refactor`。不写「update files」这类无信息量的信息。
-
