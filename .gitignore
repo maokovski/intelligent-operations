@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# Node
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Environment and local config
+.env
+.env.*
+!.env.example
+config/local/
+
+# Runtime state and evidence (kept outside the repository)
+*.log
+logs/
+state/
+incidents/
+models/
+
+# Editors
+.idea/
+.vscode/
