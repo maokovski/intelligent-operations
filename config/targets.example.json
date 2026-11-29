@@ -1,0 +1,23 @@
+{
+  "targets": [
+    {
+      "name": "demo-http",
+      "probe": {
+        "url": "http://127.0.0.1:18080/health",
+        "method": "GET",
+        "timeoutMs": 1500,
+        "expectedStatus": 200
+      },
+      "recovery": {
+        "kind": "restart",
+        "allowed": false,
+        "command": "echo 'replace with an authorized restart command'",
+        "timeoutMs": 10000
+      },
+      "verification": {
+        "attempts": 3,
+        "delayMs": 500
+      }
+    }
+  ]
+}

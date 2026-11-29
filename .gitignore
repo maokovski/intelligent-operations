@@ -12,6 +12,7 @@ coverage/
 .env.*
 !.env.example
 config/local/
+/config/targets.json
 
 # Runtime state and evidence (kept outside the repository)
 *.log
