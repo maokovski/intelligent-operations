@@ -73,6 +73,10 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     expectedStatus = status;
   }
   const probeTimeoutMs = optionalInt(probe.timeoutMs, `${where}.probe.timeoutMs`, MAX_TIMEOUT_MS, 3000);
+  const probeIntervalMs =
+    probe.intervalMs === undefined
+      ? 30_000
+      : boundedInt(probe.intervalMs, `${where}.probe.intervalMs`, 100, 3_600_000);
 
   const target: TargetConfig = {
     name,
@@ -81,6 +85,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
       method: probe.method,
       timeoutMs: probeTimeoutMs,
       expectedStatus,
+      intervalMs: probeIntervalMs,
     },
   };
 

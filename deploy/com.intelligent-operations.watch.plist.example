@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.intelligent-operations.watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/node</string>
+    <string>/path/to/intelligent-operations/src/cli.ts</string>
+    <string>watch</string>
+    <string>--config</string>
+    <string>/path/to/config/targets.json</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/path/to/intelligent-operations</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>IOA_STATE_DIR</key>
+    <string>/path/to/state/intelligent-operations</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>/path/to/state/intelligent-operations/logs/watch.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/path/to/state/intelligent-operations/logs/watch.err.log</string>
+</dict>
+</plist>

@@ -18,6 +18,7 @@ export type ProbeSettings = {
   method?: "GET" | "HEAD";
   timeoutMs?: number;
   expectedStatus?: number;
+  intervalMs?: number;
 };
 
 export type RecoverySettings = {

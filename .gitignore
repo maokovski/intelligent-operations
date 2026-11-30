@@ -16,10 +16,10 @@ config/local/
 
 # Runtime state and evidence (kept outside the repository)
 *.log
-logs/
-state/
-incidents/
-models/
+/logs/
+/state/
+/incidents/
+/models/
 
 # Editors
 .idea/

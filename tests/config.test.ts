@@ -160,3 +160,23 @@ test("validates policy defaults, escalateOn deduplication, and invalid policy va
     );
   }
 });
+
+test("validates probe.intervalMs defaults and bounds", () => {
+  const defaulted = validateConfig({
+    targets: [{ name: "svc", probe: { url: "http://127.0.0.1:8080/health" } }],
+  });
+  assert.equal(defaulted.targets[0]?.probe.intervalMs, 30_000);
+
+  const custom = validateConfig({
+    targets: [{ name: "svc", probe: { url: "http://127.0.0.1:8080/health", intervalMs: 500 } }],
+  });
+  assert.equal(custom.targets[0]?.probe.intervalMs, 500);
+
+  for (const intervalMs of [null, 99, 3_600_001, 1.5]) {
+    assert.throws(() =>
+      validateConfig({
+        targets: [{ name: "svc", probe: { url: "http://127.0.0.1:8080/health", intervalMs } }],
+      }),
+    );
+  }
+});

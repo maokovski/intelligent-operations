@@ -1,28 +1,62 @@
 import { parseArgs } from "node:util";
 import { loadConfig } from "./config.ts";
+import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { probe } from "./monitor/probe.ts";
+import { watchTargets } from "./monitor/watcher.ts";
 import { handleTarget } from "./supervisor/handle.ts";
+import { listTargetStates } from "./supervisor/state.ts";
+import type { TargetConfig } from "./types.ts";
+import { readPendingAlerts } from "./verification/notifier.ts";
 
 const USAGE = `intelligent-operations
 
 Usage:
-  node src/cli.ts list   --config <path>
-  node src/cli.ts probe  --config <path> --target <name>
-  node src/cli.ts handle --config <path> --target <name>
+  node src/cli.ts list      --config <path>
+  node src/cli.ts probe     --config <path> --target <name>
+  node src/cli.ts handle    --config <path> --target <name>
+  node src/cli.ts watch     --config <path> [--target <name>]
+  node src/cli.ts status    --config <path> [--target <name>]
+  node src/cli.ts incidents [--target <name>] [--limit <n>]
 
 Commands:
-  list     Show configured targets and whether recovery is authorized.
-  probe    Run one read-only health probe; exit 0 when healthy.
-  handle   Run one incident loop (probe, recovery, verification, record);
-           exit 0 on healthy/recovered/stopped, 1 on escalated/unknown.
+  list       Show configured targets and whether recovery is authorized.
+  probe      Run one read-only health probe; exit 0 when healthy.
+  handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
+             exit 0 on healthy/recovered/stopped, 1 on escalated/unknown.
+  watch      Run periodic monitoring loops until SIGINT or SIGTERM.
+  status     Inspect persisted per-target guardrail state and pending alerts.
+  incidents  Inspect recent incident records (newest first).
 
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
-  -t, --target <name>   Target name for probe/handle
+  -t, --target <name>   Target name filter
+  -n, --limit <n>       Maximum incident records to show (1-500, default: 20)
   -h, --help            Show this help
 
 State is stored outside the repository (IOA_STATE_DIR, default ~/.intelligent-operations).
 `;
+
+function selectTargets(targets: TargetConfig[], targetName?: string): TargetConfig[] | null {
+  if (targetName === undefined) {
+    return targets;
+  }
+  const match = targets.find((candidate) => candidate.name === targetName);
+  return match === undefined ? null : [match];
+}
+
+function parseLimit(raw: string | undefined): number | null {
+  if (raw === undefined) {
+    return 20;
+  }
+  if (!/^\d+$/.test(raw)) {
+    return null;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+    return null;
+  }
+  return parsed;
+}
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
@@ -31,6 +65,7 @@ async function main(argv: string[]): Promise<number> {
     options: {
       config: { type: "string", short: "c" },
       target: { type: "string", short: "t" },
+      limit: { type: "string", short: "n" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -39,6 +74,20 @@ async function main(argv: string[]): Promise<number> {
   if (values.help === true || command === undefined) {
     process.stdout.write(USAGE);
     return command === undefined && values.help !== true ? 2 : 0;
+  }
+
+  if (command === "incidents") {
+    const limit = parseLimit(values.limit);
+    if (limit === null) {
+      process.stderr.write("invalid --limit (must be an integer between 1 and 500)\n");
+      return 2;
+    }
+    const stateDir = defaultStateDir();
+    const incidents = await readRecentIncidents(stateDir, { target: values.target, limit });
+    process.stdout.write(
+      `${JSON.stringify({ stateDir, count: incidents.length, incidents }, null, 2)}\n`,
+    );
+    return 0;
   }
 
   const configPath = values.config ?? "config/targets.json";
@@ -50,6 +99,89 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(`${target.name}\t${target.probe.url}\t${mode}\n`);
     }
     return 0;
+  }
+
+  if (command === "status") {
+    const selected = selectTargets(config.targets, values.target);
+    if (selected === null) {
+      process.stderr.write(`unknown target: ${values.target}\n`);
+      return 2;
+    }
+    const stateDir = defaultStateDir();
+    const [persistedStates, allAlerts] = await Promise.all([
+      listTargetStates(stateDir),
+      readPendingAlerts(stateDir),
+    ]);
+    const stateMap = new Map(persistedStates.map((entry) => [entry.target, entry]));
+    const targets = selected.map((target) => {
+      const state = stateMap.get(target.name);
+      return {
+        target: target.name,
+        url: target.probe.url,
+        intervalMs: target.probe.intervalMs ?? 30_000,
+        authorized: target.recovery?.allowed === true,
+        policy: {
+          severity: target.policy?.severity ?? "medium",
+          priority: target.policy?.priority ?? "P2",
+          handler: target.policy?.handler ?? "deterministic",
+        },
+        lifecycle: state?.lifecycle ?? "idle",
+        consecutiveFailures: state?.consecutiveFailures ?? 0,
+        openIncidentId: state?.openIncidentId ?? null,
+        cooldownUntil: state?.cooldownUntil ?? null,
+        lastUnknownAt: state?.lastUnknownAt ?? null,
+        lastOutcome: state?.lastOutcome ?? null,
+        lastProbeAt: state?.lastProbeAt ?? null,
+      };
+    });
+    const alerts =
+      values.target === undefined
+        ? allAlerts
+        : allAlerts.filter((alert) => alert.target === values.target);
+
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          stateDir,
+          targets,
+          pendingAlerts: { count: alerts.length, items: alerts },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return 0;
+  }
+
+  if (command === "watch") {
+    const selected = selectTargets(config.targets, values.target);
+    if (selected === null) {
+      process.stderr.write(`unknown target: ${values.target}\n`);
+      return 2;
+    }
+    const controller = new AbortController();
+    const onSignal = () => controller.abort();
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    try {
+      await watchTargets(
+        { targets: selected },
+        {
+          signal: controller.signal,
+          onRecord: (record) => {
+            process.stdout.write(`${JSON.stringify(record)}\n`);
+          },
+          onError: (target, error) => {
+            const msg = error instanceof Error ? error.message : String(error);
+            process.stderr.write(`[watch:${target.name}] ${msg}\n`);
+          },
+        },
+      );
+      return 0;
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
   }
 
   if (command === "probe" || command === "handle") {

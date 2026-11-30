@@ -6,7 +6,8 @@
         "url": "http://127.0.0.1:18080/health",
         "method": "GET",
         "timeoutMs": 1500,
-        "expectedStatus": 200
+        "expectedStatus": 200,
+        "intervalMs": 30000
       },
       "recovery": {
         "kind": "restart",
