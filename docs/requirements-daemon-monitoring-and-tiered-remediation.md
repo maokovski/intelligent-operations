@@ -195,17 +195,34 @@
 
 ---
 
-## 10. 后续拆分建议与开放问题
+## 10. R8：声明式能力目录与配置编译工作流（Capability Catalog & Authoring）
 
-### 10.1 建议的后续实现 PR（遵循「一个 PR 一件事」，先垂直验证再建记忆）
+### 10.1 固定能力目录 × 声明式任务编排
+系统不在仓库内预设具体业务目标，而是预先实现并受测两组受控能力原语注册表：
+- **探针原语目录（Probe Catalog）**：`http`、`tcp`、`launchd`（按受校验 label 查 macOS LaunchAgent）、`interface`（查网卡链路与 IP）、`dns`，以及受限白名单 `command(argv, shell:false)`。
+- **动作原语目录（Action Catalog）**：`launchd_kickstart`（按受校验 label 重启用户级服务）、`run_script`（按预登记 `scriptRef` 调用仓库外脚本，凭据不进配置与模型）、`proxy_bypass`（带持久化 `pendingRollback` 自动复位）、`flush_dns`、`escalate`。
+
+用户口头需求由模型编译为仓库外 `targets.json`：只能从预实现能力目录中选择监控目的地与动作零件，由用户自由编排 `intervalMs`、`dependsOn`、护栏与分级处置链；全部条目统一由单个轻量 `watch` 守护进程查表绑定执行，**绝不为每个需求生成独立守护进程或自由 Shell 代码**。
+
+### 10.2 模型编写指南、典型原型与上线闸门
+- **编写规范与原型模板**：仓库提供面向模型的参考规范 `docs/target-authoring-guide.md`，给出探针选型、`intervalMs` 分档建议（核心网络/代理 15–30s、本地应用 30–60s、低频系统检查 5–15min）、护栏默认安全值，以及 4 类高泛用脱敏原型模板（本地 HTTP 服务、网络认证防劫持、带依赖代理/通道、纯只读系统守望）。
+- **配置上线两道闸门**：
+  1. **`cli.ts validate -c <path> [--probe]`**：执行严格 Schema + 能力目录白名单校验，并支持对各条目试探一轮只读探针，把语法错误或失效探针拦在上线前；
+  2. **人工确认与显式重载**：涉及写权限（`allowed: true` / W1）的新增条目须经人工 diff 确认，随后通过显式 `SIGHUP` / `cli.ts reload` 让唯一 `watch` 守护进程平滑重载（校验失败保留旧配置不崩，不依赖盲目文件监听读入半截文件）。
+
+---
+
+## 11. 后续拆分建议与开放问题
+
+### 11.1 建议的后续实现 PR（遵循「一个 PR 一件事」，先垂直验证再建记忆）
 基于当前 Phase 1 `main` 基线，按「先跑通最小实测、再扩展记忆进化」重排落地顺序（遵循基线 §7.3 / §8）：
-1. **后续 PR A — 多态探针契约与 `dependsOn` 即时父探针复测**：扩展 `ProbeSettings`（`http` / `tcp` / `command(argv, shell:false)`）与 `src/config.ts` 校验，保持向后兼容并消除多目标异步轮询竞态。
+1. **后续 PR A — 能力目录探针原语、`dependsOn` 复测与 `validate` 校验**：扩展 `ProbeSettings` 为受控能力目录（`http` / `tcp` / `launchd` / `interface` / `dns` / `command(argv, shell:false)`），落实 `dependsOn` 即时父探针复测与 `cli.ts validate -c <path> [--probe]`。
 2. **后续 PR B — 人工接管、恢复结案与 `outbox.json` 消警**：实现带 TTL 的 `pause`/`resume` 维护挂牌、外部/人工恢复结案事件，以及原子覆写的 `alerts/outbox.json` 状态核销。
 3. **后续 PR C — 最小 Phase 2 闭环验证（提前实测！）**：落地全局单槽 `_model.lock` + 独立子进程 Pi + 4B + 3–4 个 `R/W1` 工具 + 持久化 `pendingRollback`，在隔离故障上先实测净增益、内存峰值与卸载释放。
 4. **后续 PR D — 分级恢复阶梯与双库案例记忆**：基于实测数据落地条目级多步阶梯（`actions: ActionEvent[]`）、仓库通用模式库（`knowledge/patterns/`）与按目标分文件的个性化案例库（`memory/<target>-<hash>.cases.json`）+ O(1) 槽位预算。
-5. **后续 PR E — 网络监控配置模板与隔离故障注入验收**：提供脱敏的网络分层监控示例配置及基于隔离对象的完整故障注入验证报告。
+5. **后续 PR E — 模型编写指南、显式重载与故障注入验收**：提供 `docs/target-authoring-guide.md` 与 4 类高泛用原型模板、显式 `SIGHUP` / `cli.ts reload` 平滑重载，以及基于隔离对象的完整故障注入验证报告。
 
-### 10.2 待拍板的开放问题（Open Questions）
+### 11.2 待拍板的开放问题（Open Questions）
 1. **首批非 HTTP 探针边界**：`command` 探针是允许受限参数化模板还是直接配置只读命令白名单？当前聚焦 macOS，如何保持探针封装简洁且不把平台命令写死进核心？
 2. **条目依赖抑制粒度**：是否仅支持单层 `dependsOn: string[]`（父条目不健康时子条目自动进入 `suppressed` / Level 0），还是需要区分软依赖与硬依赖？
 3. **无头节点的网络恢复授权边界**：在无头 Mac mini 上，哪些网络级动作允许进入 Level 1（如仅重启用户态代理进程），哪些必须永久停留在 Level 3 人工确认（如修改系统网络接口或路由配置）？
