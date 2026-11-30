@@ -146,3 +146,46 @@ test("waits for bounded cleanup and force-kills SIGTERM-ignoring process on abor
   await new Promise((resolve) => setTimeout(resolve, 900));
   await assert.rejects(access(marker));
 });
+
+test("cleans up redirected SIGTERM-ignoring descendant after shell exits on abort", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-exec-descendant-"));
+  const marker = join(dir, "descendant-effect");
+  const code = `process.on("SIGTERM", () => {}); setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"); }, 700);`;
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 80);
+
+  const action = await executeRestartAction(
+    target({
+      recovery: {
+        kind: "restart",
+        allowed: true,
+        command: `"${process.execPath}" -e ${JSON.stringify(code)} >/dev/null 2>&1 & wait`,
+        timeoutMs: 3000,
+      },
+    }),
+    { signal: controller.signal },
+  );
+
+  assert.equal(action.ok, false);
+  assert.equal(action.uncertain, true);
+  assert.equal(action.error, "action cancelled");
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await assert.rejects(access(marker));
+});
+
+test("preserves multi-byte UTF-8 characters split across stdout chunks", async () => {
+  const code =
+    'const b = Buffer.from("健康", "utf8"); process.stdout.write(b.subarray(0, 1)); setTimeout(() => process.stdout.write(b.subarray(1)), 20);';
+  const action = await executeRestartAction(
+    target({
+      recovery: {
+        kind: "restart",
+        allowed: true,
+        command: `"${process.execPath}" -e ${JSON.stringify(code)}`,
+      },
+    }),
+  );
+
+  assert.equal(action.ok, true);
+  assert.equal(action.stdout, "健康");
+});

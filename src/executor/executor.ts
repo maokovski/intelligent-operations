@@ -6,6 +6,7 @@ const MAX_ACTION_TIMEOUT_MS = 60_000;
 const MAX_BUFFER_BYTES = 64 * 1024;
 const FORCE_KILL_GRACE_MS = 300;
 const POST_KILL_CAP_MS = 500;
+const PGID_POLL_MS = 25;
 
 export class ActionNotPermittedError extends Error {
   constructor(message: string) {
@@ -14,18 +15,36 @@ export class ActionNotPermittedError extends Error {
   }
 }
 
+type OutputAccumulator = {
+  chunks: Buffer[];
+  totalBytes: number;
+  truncated: boolean;
+};
+
 function isSignalAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true;
 }
 
-function appendBounded(current: string, chunk: Buffer, limit: number): { text: string; truncated: boolean } {
-  const incoming = chunk.toString("utf8");
-  const combined = current + incoming;
-  if (Buffer.byteLength(combined, "utf8") <= limit) {
-    return { text: combined, truncated: false };
+function appendChunk(acc: OutputAccumulator, chunk: Buffer, limit: number): boolean {
+  if (acc.truncated) {
+    return true;
   }
-  const buf = Buffer.from(combined, "utf8").subarray(0, limit);
-  return { text: buf.toString("utf8"), truncated: true };
+  const remaining = limit - acc.totalBytes;
+  if (chunk.length <= remaining) {
+    acc.chunks.push(chunk);
+    acc.totalBytes += chunk.length;
+    return false;
+  }
+  if (remaining > 0) {
+    acc.chunks.push(chunk.subarray(0, remaining));
+    acc.totalBytes += remaining;
+  }
+  acc.truncated = true;
+  return true;
+}
+
+function decodeChunks(acc: OutputAccumulator): string {
+  return Buffer.concat(acc.chunks, acc.totalBytes).toString("utf8");
 }
 
 function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -48,9 +67,22 @@ function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+function isProcessGroupAlive(pid: number | undefined): boolean {
+  if (pid === undefined || process.platform === "win32") {
+    return false;
+  }
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    return code === "EPERM";
+  }
+}
+
 /**
  * Policy-enforcing restart executor. Validates authorization outside any caller
- * or model, waits for bounded subprocess cleanup (SIGTERM then SIGKILL) on
+ * or model, waits for bounded process-group cleanup (SIGTERM then SIGKILL) on
  * timeout or cancellation, and marks uncertain outcomes explicitly.
  */
 export async function executeRestartAction(
@@ -95,23 +127,26 @@ export async function executeRestartAction(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    let stdout = "";
-    let stderr = "";
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
+    const stdoutAcc: OutputAccumulator = { chunks: [], totalBytes: 0, truncated: false };
+    const stderrAcc: OutputAccumulator = { chunks: [], totalBytes: 0, truncated: false };
     let timedOut = false;
     let aborted = false;
     let terminating = false;
     let settled = false;
+    let childClosed = false;
+    let closedExitCode: number | null = null;
+    let closedSignal: NodeJS.Signals | null = null;
     let spawnError: Error | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let graceTimer: NodeJS.Timeout | undefined;
     let postKillTimer: NodeJS.Timeout | undefined;
+    let pollTimer: NodeJS.Timeout | undefined;
 
     const cleanup = () => {
       if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       if (postKillTimer !== undefined) clearTimeout(postKillTimer);
+      if (pollTimer !== undefined) clearInterval(pollTimer);
       options.signal?.removeEventListener("abort", onAbort);
     };
 
@@ -122,9 +157,20 @@ export async function executeRestartAction(
       settled = true;
       cleanup();
 
+      const stdout = decodeChunks(stdoutAcc);
+      const stderr = decodeChunks(stderrAcc);
       const durationMs = Date.now() - started;
       const at = new Date().toISOString();
-      if (!aborted && !timedOut && spawnError === undefined && exitCode === 0 && signal === null && !stdoutTruncated && !stderrTruncated) {
+
+      if (
+        !aborted &&
+        !timedOut &&
+        spawnError === undefined &&
+        exitCode === 0 &&
+        signal === null &&
+        !stdoutAcc.truncated &&
+        !stderrAcc.truncated
+      ) {
         resolve({
           ok: true,
           exitCode: 0,
@@ -143,8 +189,8 @@ export async function executeRestartAction(
         timedOut ||
         signal !== null ||
         exitCode === null ||
-        stdoutTruncated ||
-        stderrTruncated;
+        stdoutAcc.truncated ||
+        stderrAcc.truncated;
 
       let errorMessage: string | undefined;
       if (aborted) {
@@ -153,7 +199,7 @@ export async function executeRestartAction(
         errorMessage = `action timed out after ${timeoutMs}ms`;
       } else if (spawnError !== undefined) {
         errorMessage = spawnError.message;
-      } else if (stdoutTruncated || stderrTruncated) {
+      } else if (stdoutAcc.truncated || stderrAcc.truncated) {
         errorMessage = "action output exceeded maxBuffer";
       } else if (signal !== null) {
         errorMessage = `action terminated by signal ${signal}`;
@@ -174,19 +220,34 @@ export async function executeRestartAction(
       });
     };
 
+    const tryFinishTermination = () => {
+      if (settled || !childClosed) {
+        return;
+      }
+      if (!isProcessGroupAlive(child.pid)) {
+        finish(closedExitCode, closedSignal);
+      }
+    };
+
     const beginTermination = () => {
       if (terminating || settled) {
         return;
       }
       terminating = true;
       signalProcessTree(child, "SIGTERM");
+
+      pollTimer = setInterval(() => {
+        tryFinishTermination();
+      }, PGID_POLL_MS);
+
       graceTimer = setTimeout(() => {
         if (settled) {
           return;
         }
         signalProcessTree(child, "SIGKILL");
+        tryFinishTermination();
         postKillTimer = setTimeout(() => {
-          finish(null, "SIGKILL");
+          finish(closedExitCode, closedSignal ?? "SIGKILL");
         }, POST_KILL_CAP_MS);
       }, FORCE_KILL_GRACE_MS);
     };
@@ -204,24 +265,14 @@ export async function executeRestartAction(
     }, timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (!stdoutTruncated) {
-        const next = appendBounded(stdout, chunk, MAX_BUFFER_BYTES);
-        stdout = next.text;
-        if (next.truncated) {
-          stdoutTruncated = true;
-          beginTermination();
-        }
+      if (appendChunk(stdoutAcc, chunk, MAX_BUFFER_BYTES)) {
+        beginTermination();
       }
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (!stderrTruncated) {
-        const next = appendBounded(stderr, chunk, MAX_BUFFER_BYTES);
-        stderr = next.text;
-        if (next.truncated) {
-          stderrTruncated = true;
-          beginTermination();
-        }
+      if (appendChunk(stderrAcc, chunk, MAX_BUFFER_BYTES)) {
+        beginTermination();
       }
     });
 
@@ -231,7 +282,14 @@ export async function executeRestartAction(
     });
 
     child.once("close", (code, signal) => {
-      finish(code, signal);
+      childClosed = true;
+      closedExitCode = code;
+      closedSignal = signal;
+      if (!terminating) {
+        finish(code, signal);
+        return;
+      }
+      tryFinishTermination();
     });
   });
 }
