@@ -285,3 +285,31 @@ test("CLI handle forwards SIGINT to cancel detached recovery before late side ef
   const incidentLines = (await readFile(join(stateDir, "incidents", `${day}.jsonl`), "utf8")).trim().split("\n");
   assert.equal(incidentLines.length, 1);
 });
+
+test("bounds verification retries promptly when aborted during verification delay", async () => {
+  const controller = new AbortController();
+  let probeCount = 0;
+  const target: TargetConfig = {
+    name: "abort-during-verify",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 10, delayMs: 5000 },
+  };
+
+  setTimeout(() => controller.abort(), 50);
+  const started = Date.now();
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async () => {
+      probeCount += 1;
+      return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "down" };
+    },
+  });
+  const elapsedMs = Date.now() - started;
+
+  assert.equal(record.outcome, "escalated");
+  assert.equal(record.evidence.verification?.ok, false);
+  assert.ok(probeCount <= 2);
+  assert.ok(elapsedMs < 1500, `expected bounded verification under 1500ms, got ${elapsedMs}ms`);
+});

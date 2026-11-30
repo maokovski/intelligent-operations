@@ -88,7 +88,12 @@ export type IncidentRecord = {
   };
 };
 
-export type ProbeFn = (target: TargetConfig) => Promise<ProbeEvent>;
+export type ProbeOptions = {
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+};
+
+export type ProbeFn = (target: TargetConfig, options?: ProbeOptions) => Promise<ProbeEvent>;
 
 export type ActionExecutionOptions = {
   signal?: AbortSignal;
