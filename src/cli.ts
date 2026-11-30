@@ -159,6 +159,10 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write(`unknown target: ${values.target}\n`);
       return 2;
     }
+    if (selected.length === 0) {
+      process.stderr.write("no targets configured for watch\n");
+      return 2;
+    }
     const controller = new AbortController();
     const onSignal = () => controller.abort();
     process.on("SIGINT", onSignal);

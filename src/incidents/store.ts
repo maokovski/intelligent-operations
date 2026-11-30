@@ -5,7 +5,10 @@ import type { IncidentRecord } from "../types.ts";
 
 /** Runtime state lives outside the repository, per the architecture baseline. */
 export function defaultStateDir(): string {
-  return process.env.IOA_STATE_DIR ?? join(homedir(), ".intelligent-operations");
+  const override = process.env.IOA_STATE_DIR?.trim();
+  return override !== undefined && override !== ""
+    ? override
+    : join(homedir(), ".intelligent-operations");
 }
 
 function isEnoent(error: unknown): boolean {
@@ -47,7 +50,11 @@ export async function readRecentIncidents(
   stateDir = defaultStateDir(),
   options: ReadIncidentsOptions = {},
 ): Promise<IncidentRecord[]> {
-  const limit = Math.max(1, Math.min(options.limit ?? 20, 500));
+  const rawLimit = options.limit;
+  const limit =
+    rawLimit !== undefined && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(Math.trunc(rawLimit), 500))
+      : 20;
   const dir = join(stateDir, "incidents");
   let entries: string[];
   try {

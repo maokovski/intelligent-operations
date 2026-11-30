@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { handleTarget } from "../src/supervisor/handle.ts";
+import { listTargetStates } from "../src/supervisor/state.ts";
 import type { TargetConfig } from "../src/types.ts";
 import { readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, httpHealthy, waitFor } from "./helpers.ts";
@@ -1110,4 +1111,31 @@ test("persists incident record and target state even if notifier.enqueue fails",
   const stored = JSON.parse(lines[0] ?? "{}") as { outcome?: string; evidence?: { alertId?: string } };
   assert.equal(stored.outcome, "escalated");
   assert.equal(stored.evidence?.alertId, undefined);
+});
+
+test("mid-probe cancellation returns stopped without mutating target state or alerting", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-mid-probe-abort-"));
+  const stateDir = join(dir, "state");
+  const controller = new AbortController();
+  const target: TargetConfig = {
+    name: "mid-probe-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 5000 },
+    recovery: { kind: "restart", allowed: false, command: "true" },
+    policy: { severity: "critical", priority: "P0", handler: "escalate" },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    signal: controller.signal,
+    probeImpl: async () => {
+      controller.abort();
+      return { ok: false, latencyMs: 2, at: new Date().toISOString(), error: "AbortError: aborted" };
+    },
+  });
+
+  assert.equal(record.outcome, "stopped");
+  assert.equal(record.evidence.reason, "probe cancelled before classification");
+  assert.equal(record.evidence.alertId, undefined);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+  assert.deepEqual(await listTargetStates(stateDir), []);
 });
