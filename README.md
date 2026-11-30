@@ -98,6 +98,7 @@ src/
 
 - [架构与验证基线 V0.1](./Intelligent_Operations_Architecture_V0.1.md) — 定位、边界、状态机、验证路径与验收底线
 - [AGENTS.md](./AGENTS.md) — 给编码 Agent 的约束与协作约定
+- [需求规格：守护进程持续监控与分级处置](./docs/requirements-daemon-monitoring-and-tiered-remediation.md) — 多态探针、网络分层监控与四级处置需求草案
 
 ## 本地模型验证（当前可复现）
 
