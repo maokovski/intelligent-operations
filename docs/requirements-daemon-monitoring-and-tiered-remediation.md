@@ -96,6 +96,10 @@
 - 轻量守护进程（`watch`）只承担周期探测、状态落盘、策略派发与超时/进程组回收，保持自身常驻不死。
 - 重型恢复任务（尤其是未来 Phase 2 的 Pi + 本地小模型诊断/修复会话）应以独立子进程运行；单次修复异常、挂起或资源/超时越界时，由守护进程按进程组有界清理，不影响守护进程本身及其他目标的持续巡检。
 
+### 5.4 平台聚焦与轻量化部署边界
+- **当前开发范围聚焦 macOS**（Mac mini + `launchd` LaunchAgent 守护），暂不实现跨平台或 Linux 适配（未来若需移植到其他系统，届时另开仓库或后续单独决策）。
+- **轻量与解耦约束**：核心调度、护栏与存储保持零第三方运行时依赖、纯文本状态文件与单个轻量 `watch` 进程（健康期零模型常驻）；不在核心逻辑里硬编码 macOS 专有命令，平台命令通过外部配置与适配层注入，保持服务轻巧、占用低且易于后续复用。
+
 ---
 
 ## 6. R4：安全边界与设计不变量对齐
@@ -124,6 +128,7 @@
 ## 8. R6：双库知识架构、O(1) 上下文预算与记忆有效性
 
 ### 8.1 双库边界（通用简单故障库 vs LLM 个性化复杂案例库）
+- **「记忆」的明确定义**：不引入独立黑盒记忆系统；模型所依赖的上下文记忆仅由两份纯文本数据组成——**当前故障的近期处理记录**（`incidents/YYYY-MM-DD.jsonl`）与**长期沉淀的结构化故障案例卡**（`memory/cases.json`）。
 - **仓库内通用简单故障库**（`knowledge/patterns/`，git 受审、脱敏通用）：覆盖简单、通用、常见标准失效（带稳定 `patternId`），直供 **Level 1 确定性恢复**（零模型开销）。
 - **仓库外 LLM 个性化复杂案例库**（`IOA_STATE_DIR/memory/cases.json`，留在本机不进仓库）：仅在 Level 1 失败或未命中进入 **Level 2** 时按需检索，记录本机特有的复杂变体、组合故障与人工排障备注；通过 `linkedPatternId` 挂接到对应通用模式（全新未知问题填 `null`）。
 - **晋升闭环（Promotion）**：高频且多次经独立探针验证有效的复杂案例，经离线复盘脱敏后以 PR 合并进仓库通用库反哺 Level 1，原动态卡片标为 `promoted` 退出活跃池。
@@ -137,9 +142,34 @@
 - 单次工具返回硬截断 `<= 2 KB` 脱敏摘要，单次会话最多 5–6 轮工具调用（~1.5K token）。
 
 ### 8.3 存储长期有效与零依赖离线检索
-- **冷热分层**：`incidents/YYYY-MM-DD.jsonl` 仅作审计流水账，模型不全文直读，按天轮转并定期压缩归档（如 30 天压缩、90 天清理）。
+- **纯文本目录分工（`$IOA_STATE_DIR/`，零数据库、人眼可读可改）**：
+  - `state/<target>-<hash>.json`：单目标实时状态、冷却、暂停与排他锁；
+  - `incidents/YYYY-MM-DD.jsonl`：原始处理流水账（仅作审计与截取本次事故近期步骤，模型不全文直读；按天轮转，如 30 天压缩、90 天清理）；
+  - `alerts/pending.jsonl`：离线告警出箱；
+  - `memory/cases.json`：本机个性化故障案例卡库。
 - **指纹合并与衰减淘汰**：`cases.json` 按故障指纹（`target + probeKind + errorCode + keySymptom`）Upsert 合并，不重复堆叠；卡片带 `candidate` / `verified` / `stale` / `promoted` 状态与 `successCount` / `failCount` / `lastVerifiedAt`；连续失败或长期未验证自动降权为 `stale`；单目标设活跃上限（如 20–30 张）按有效性 × 活跃度淘汰；写入前强制脱敏。
 - **零依赖检索**：不引入向量数据库或额外常驻服务，本地通过字段精确匹配 + 关键词打分 × `verified` 权重 × 时间衰减直接筛选 Top-3。
+
+单张个性化案例卡格式示例（脱敏结构化 JSON，人工可随时修订 `humanNote`）：
+
+```json
+{
+  "id": "case-campus-tun-hijack",
+  "target": "campus-net",
+  "linkedPatternId": "campus-portal-302",
+  "signature": "campus-net:http:302:auth_timeout",
+  "symptom": "网卡 active，外网探针 302，Level 1 重认证超时",
+  "rootCause": "代理 TUN 劫持了认证网关流量",
+  "workingSteps": ["bypass_proxy_temporarily", "run_campus_auth"],
+  "failedSteps": ["run_campus_auth", "restart_proxy"],
+  "humanNote": "需先旁路 TUN 再认证，单独重启代理无效",
+  "status": "verified",
+  "hitCount": 4,
+  "successCount": 4,
+  "failCount": 0,
+  "lastVerifiedAt": "2026-11-30T11:00:00Z"
+}
+```
 
 ---
 
@@ -171,7 +201,7 @@
 6. **后续 PR F — Phase 2 Pi + 本地小模型接入**：以独立子进程集成 Pi + 本地模型排查闭环，落地 `R / W1 / W2 / X` 四档权限执行器与网络开关自动复位保险。
 
 ### 10.2 待拍板的开放问题（Open Questions）
-1. **首批非 HTTP 探针边界**：`command` 探针是允许受限参数化模板还是直接配置只读命令白名单？在多平台（macOS vs Linux）差异上如何封装？
+1. **首批非 HTTP 探针边界**：`command` 探针是允许受限参数化模板还是直接配置只读命令白名单？当前聚焦 macOS，如何保持探针封装简洁且不把平台命令写死进核心？
 2. **条目依赖抑制粒度**：是否仅支持单层 `dependsOn: string[]`（父条目不健康时子条目自动进入 `suppressed` / Level 0），还是需要区分软依赖与硬依赖？
 3. **无头节点的网络恢复授权边界**：在无头 Mac mini 上，哪些网络级动作允许进入 Level 1（如仅重启用户态代理进程），哪些必须永久停留在 Level 3 人工确认（如修改系统网络接口或路由配置）？
 4. **人工接管 `pause` 的默认 TTL 与在途执行处理**：默认挂牌时长设多久合适（如 `30m`），以及在目标处于 `executing` 时是否主动中断在途恢复子进程？
