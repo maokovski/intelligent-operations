@@ -56,7 +56,8 @@ fetch origin → 从最新 main 开分支 → 实现 → 检查 → 提交 → p
 ### 4.2 分支
 
 - 命名：`feat/<slug>`、`fix/<slug>`、`docs/<slug>`、`chore/<slug>`、`test/<slug>`、`refactor/<slug>`；`<slug>` 小写连字符，不超过 40 字符。
-- 开分支前先 `git fetch origin && git switch -c <name> origin/main`；不复用旧分支做新主题。
+- 新开发一律从最新 `origin/main` 开分支（`git fetch origin && git switch -c <name> origin/main`）；避免在未合并的功能分支上继续叠分支，也不复用旧分支做新主题。
+- 分支内发现的问题与 review 修复直接在本分支（同一个 PR）内解决，不另开子分支堆叠。
 - 仅可整理自己尚未评审、无人协作的分支历史；改写已推送分支前确认不会覆盖他人工作，使用 `--force-with-lease`。已评审或多人协作的分支不改写历史。
 
 ### 4.3 提交
@@ -76,6 +77,7 @@ fetch origin → 从最新 main 开分支 → 实现 → 检查 → 提交 → p
 - 所有 PR（包括代码和文档）由 Agent 自查并在 PR 中记录检查结果：需求与范围、完整 diff、测试结果、风险与回滚方式；自查不是独立审核，不得声称已获得他人批准。
 - 如有独立审核资源，可增加人工或其他 Agent 的审核；没有独立审核人不阻塞。按用户授权及运行环境权限执行合并，检查失败或发现未解决的阻塞问题时不得合并。
 - 合并方式：squash merge（保持 main 线性），合并后删除分支；不使用 merge commit。
+- 若确有不可避免的堆叠 PR：在 squash 合并并删除父 PR 分支**之前**，必须先把所有以该分支为 base 的未合并子 PR 改指向 `main`（否则 GitHub 在删除父分支时会自动关闭子 PR）；父 PR 合并后，子分支须执行 `git rebase --onto origin/main <old-base>` 并 `--force-with-lease` 更新。
 - 不合并检查未通过、未完成自查或存在未解决阻塞问题的 PR；检查无法运行时记录原因，不能将其描述为通过。
 
 ### 4.5 分支保护
