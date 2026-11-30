@@ -13,7 +13,13 @@ import type {
 } from "../types.ts";
 import { verifyRecovery } from "../verification/verify.ts";
 import { classifyEvent } from "./classifier.ts";
-import { acquireTargetLock, initialTargetState, loadTargetState, saveTargetState } from "./state.ts";
+import {
+  acquireTargetLock,
+  DEFAULT_STALE_LOCK_MS,
+  initialTargetState,
+  loadTargetState,
+  saveTargetState,
+} from "./state.ts";
 
 export type { ProbeFn };
 
@@ -26,6 +32,15 @@ export type HandleOptions = {
   signal?: AbortSignal;
   now?: () => number;
 };
+
+function computeStaleLockMs(target: TargetConfig): number {
+  const probeTimeoutMs = target.probe.timeoutMs ?? 3000;
+  const recoveryTimeoutMs = target.recovery?.timeoutMs ?? 15_000;
+  const verifyAttempts = target.verification?.attempts ?? 5;
+  const verifyDelayMs = target.verification?.delayMs ?? 1000;
+  const maxRunMs = probeTimeoutMs + recoveryTimeoutMs + verifyAttempts * (probeTimeoutMs + verifyDelayMs) + 30_000;
+  return Math.max(DEFAULT_STALE_LOCK_MS, maxRunMs);
+}
 
 function compactClassification(classification: ReturnType<typeof classifyEvent>) {
   return {
@@ -40,48 +55,53 @@ function compactClassification(classification: ReturnType<typeof classifyEvent>)
 }
 
 /**
- * Incident handling loop: probes the target, acquires per-target lock, runs
- * debounce/dedup/cooldown/budget/unknown guardrails, executes authorized
- * recovery if confirmed, and verifies health independently.
+ * Incident handling loop: acquires per-target lock first, probes the target,
+ * evaluates guardrails, persists in-flight state prior to side-effectful recovery,
+ * executes authorized recovery if confirmed, and verifies health independently.
  */
 export async function handleTarget(target: TargetConfig, options: HandleOptions = {}): Promise<IncidentRecord> {
   const probeOnce = options.probeImpl ?? probe;
-  const nowMs = options.now?.() ?? Date.now();
-  const startedAt = new Date(nowMs).toISOString();
   const persist = options.persist !== false;
   const stateDir = options.stateDir ?? defaultStateDir();
-  const initialProbe = await probeOnce(target, { signal: options.signal });
+  const lockStartMs = options.now?.() ?? Date.now();
+  const staleLockMs = computeStaleLockMs(target);
 
-  const record: IncidentRecord = {
-    id: randomUUID(),
-    target: target.name,
-    startedAt,
-    endedAt: "",
-    outcome: "healthy",
-    evidence: { initialProbe },
-  };
-
-  const finish = async (): Promise<IncidentRecord> => {
-    record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
-    if (persist) {
-      await appendIncident(record, stateDir);
-    }
-    return record;
-  };
-
-  const lock = persist ? await acquireTargetLock(target.name, stateDir, undefined, nowMs) : null;
+  const lock = persist ? await acquireTargetLock(target.name, stateDir, staleLockMs, lockStartMs) : null;
   if (persist && lock === null) {
-    record.outcome = "stopped";
-    record.evidence.reason = "target recovery already in progress";
-    return finish();
+    const stoppedAt = new Date(lockStartMs).toISOString();
+    const record: IncidentRecord = {
+      id: randomUUID(),
+      target: target.name,
+      startedAt: stoppedAt,
+      endedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+      outcome: "stopped",
+      evidence: { reason: "target recovery already in progress" },
+    };
+    await appendIncident(record, stateDir);
+    return record;
   }
 
   try {
-    const state = persist
-      ? await loadTargetState(target.name, stateDir, startedAt)
-      : initialTargetState(target.name, startedAt);
-    const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
-    record.evidence.classification = compactClassification(classification);
+    const initialProbe = await probeOnce(target, { signal: options.signal });
+    const nowMs = options.now?.() ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const record: IncidentRecord = {
+      id: randomUUID(),
+      target: target.name,
+      startedAt: nowIso,
+      endedAt: "",
+      outcome: "healthy",
+      evidence: { initialProbe },
+    };
+
+    const finish = async (): Promise<IncidentRecord> => {
+      record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
+      if (persist) {
+        await appendIncident(record, stateDir);
+      }
+      return record;
+    };
 
     const saveNext = async (nextState: TargetState): Promise<void> => {
       if (persist) {
@@ -89,32 +109,34 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
     };
 
+    const state = persist
+      ? await loadTargetState(target.name, stateDir, nowIso)
+      : initialTargetState(target.name, nowIso);
+    const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
+    record.evidence.classification = compactClassification(classification);
+
     if (classification.decision === "healthy") {
       record.outcome = "healthy";
       await saveNext({ ...classification.nextState, lastOutcome: "healthy" });
-      return finish();
+      return await finish();
     }
 
     if (classification.decision === "suspected" || classification.decision === "cooldown") {
       record.outcome = "stopped";
       record.evidence.reason = classification.reason;
       await saveNext({ ...classification.nextState, lastOutcome: "stopped" });
-      return finish();
+      return await finish();
     }
 
     if (classification.decision === "unknown_guard") {
       record.outcome = "unknown";
       record.evidence.reason = classification.reason;
       await saveNext({ ...classification.nextState, lastOutcome: "unknown" });
-      return finish();
+      return await finish();
     }
 
     const openIncidentId = state.openIncidentId ?? record.id;
     const cooldownMs = target.guardrails?.cooldownMs ?? 0;
-    const escalationCooldown =
-      cooldownMs > 0
-        ? new Date(nowMs + cooldownMs).toISOString()
-        : classification.nextState.cooldownUntil;
 
     if (classification.decision === "budget_exhausted") {
       record.outcome = "escalated";
@@ -123,9 +145,8 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         ...classification.nextState,
         openIncidentId,
         lastOutcome: "escalated",
-        ...(escalationCooldown !== undefined ? { cooldownUntil: escalationCooldown } : {}),
       });
-      return finish();
+      return await finish();
     }
 
     if (target.recovery?.allowed !== true) {
@@ -136,14 +157,26 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         lifecycle: "escalated",
         openIncidentId,
         lastOutcome: "escalated",
-        ...(escalationCooldown !== undefined ? { cooldownUntil: escalationCooldown } : {}),
       });
-      return finish();
+      return await finish();
     }
 
     const executor = options.executor ?? defaultActionExecutor;
     const recoveryHandler = options.recoveryHandler ?? deterministicRecoveryHandler;
     record.evidence.handler = recoveryHandler.name;
+
+    // Persist an in-flight unknown marker before invoking side-effectful recovery so
+    // a crash or forced kill cannot trigger a blind retry on the next cycle.
+    const preAttemptIso = new Date(options.now?.() ?? Date.now()).toISOString();
+    const preAttemptTimestamps = [...classification.nextState.attemptTimestamps, preAttemptIso];
+    await saveNext({
+      ...classification.nextState,
+      lifecycle: "executing",
+      openIncidentId,
+      lastUnknownAt: preAttemptIso,
+      attemptTimestamps: preAttemptTimestamps,
+      updatedAt: preAttemptIso,
+    });
 
     let result;
     try {
@@ -162,10 +195,21 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
           lifecycle: "escalated",
           openIncidentId,
           lastOutcome: "escalated",
-          ...(escalationCooldown !== undefined ? { cooldownUntil: escalationCooldown } : {}),
         });
-        return finish();
+        return await finish();
       }
+      record.outcome = "unknown";
+      record.evidence.reason = error instanceof Error ? error.message : String(error);
+      await saveNext({
+        ...classification.nextState,
+        lifecycle: "escalated",
+        openIncidentId,
+        lastUnknownAt: preAttemptIso,
+        attemptTimestamps: preAttemptTimestamps,
+        lastOutcome: "unknown",
+        updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+      });
+      await finish();
       throw error;
     }
 
@@ -177,19 +221,34 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         lifecycle: "escalated",
         openIncidentId,
         lastOutcome: "escalated",
-        ...(escalationCooldown !== undefined ? { cooldownUntil: escalationCooldown } : {}),
       });
-      return finish();
+      return await finish();
     }
 
     record.evidence.action = result.action;
-    record.evidence.verification = await verifyRecovery(target, probeOnce, { signal: options.signal });
+    try {
+      record.evidence.verification = await verifyRecovery(target, probeOnce, { signal: options.signal });
+    } catch (error) {
+      record.outcome = "unknown";
+      record.evidence.reason = error instanceof Error ? error.message : String(error);
+      await saveNext({
+        ...classification.nextState,
+        lifecycle: "escalated",
+        openIncidentId,
+        lastUnknownAt: preAttemptIso,
+        attemptTimestamps: preAttemptTimestamps,
+        lastOutcome: "unknown",
+        updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+      });
+      await finish();
+      throw error;
+    }
 
     const actionAttempted = result.action.skipped !== true;
     const actionMs = options.now?.() ?? Date.now();
     const actionIso = new Date(actionMs).toISOString();
     const attemptTimestamps = actionAttempted
-      ? [...classification.nextState.attemptTimestamps, actionIso]
+      ? preAttemptTimestamps
       : classification.nextState.attemptTimestamps;
     const cooldownUntil =
       actionAttempted && cooldownMs > 0
@@ -255,7 +314,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       });
     }
 
-    return finish();
+    return await finish();
   } finally {
     await lock?.release();
   }

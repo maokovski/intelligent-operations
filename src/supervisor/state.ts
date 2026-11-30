@@ -2,9 +2,28 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defaultStateDir } from "../incidents/store.ts";
-import type { TargetState } from "../types.ts";
+import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
 
-const DEFAULT_STALE_LOCK_MS = 120_000;
+export const DEFAULT_STALE_LOCK_MS = 120_000;
+const REAP_LOCK_STALE_MS = 10_000;
+
+const VALID_LIFECYCLES = new Set<LifecycleState>([
+  "idle",
+  "suspected",
+  "routing",
+  "executing",
+  "verifying",
+  "cooldown",
+  "escalated",
+]);
+
+const VALID_OUTCOMES = new Set<IncidentOutcome>([
+  "healthy",
+  "stopped",
+  "recovered",
+  "escalated",
+  "unknown",
+]);
 
 export type TargetLock = {
   release(): Promise<void>;
@@ -14,6 +33,11 @@ type LockPayload = {
   pid: number;
   token: string;
   acquiredAt: string;
+};
+
+type LockSnapshot = {
+  token?: string;
+  ageMs: number;
 };
 
 function targetKey(targetName: string): string {
@@ -42,17 +66,31 @@ function isEexist(error: unknown): boolean {
   return (error as { code?: unknown }).code === "EEXIST";
 }
 
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
 function isValidTargetState(value: unknown): value is TargetState {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
-  const candidate = value as Partial<TargetState>;
+  const candidate = value as Record<string, unknown>;
   return (
     typeof candidate.target === "string" &&
     typeof candidate.lifecycle === "string" &&
+    VALID_LIFECYCLES.has(candidate.lifecycle as LifecycleState) &&
     typeof candidate.consecutiveFailures === "number" &&
+    Number.isInteger(candidate.consecutiveFailures) &&
+    candidate.consecutiveFailures >= 0 &&
     Array.isArray(candidate.attemptTimestamps) &&
     candidate.attemptTimestamps.every((ts) => typeof ts === "string") &&
+    isOptionalString(candidate.openIncidentId) &&
+    isOptionalString(candidate.cooldownUntil) &&
+    isOptionalString(candidate.lastUnknownAt) &&
+    isOptionalString(candidate.lastProbeAt) &&
+    (candidate.lastOutcome === undefined ||
+      (typeof candidate.lastOutcome === "string" &&
+        VALID_OUTCOMES.has(candidate.lastOutcome as IncidentOutcome))) &&
     typeof candidate.updatedAt === "string"
   );
 }
@@ -138,7 +176,7 @@ export async function listTargetStates(stateDir = defaultStateDir()): Promise<Ta
   return states.sort((a, b) => a.target.localeCompare(b.target));
 }
 
-async function readLockAgeMs(lockPath: string, nowMs: number): Promise<number | null> {
+async function readLockSnapshot(lockPath: string, nowMs: number): Promise<LockSnapshot | null> {
   try {
     const raw = await readFile(lockPath, "utf8");
     try {
@@ -146,19 +184,22 @@ async function readLockAgeMs(lockPath: string, nowMs: number): Promise<number | 
       if (typeof parsed.acquiredAt === "string") {
         const parsedMs = Date.parse(parsed.acquiredAt);
         if (Number.isFinite(parsedMs)) {
-          return Math.max(0, nowMs - parsedMs);
+          return {
+            token: typeof parsed.token === "string" ? parsed.token : undefined,
+            ageMs: Math.max(0, nowMs - parsedMs),
+          };
         }
       }
     } catch {
       // Fall back to file mtime if payload is unreadable.
     }
     const info = await stat(lockPath);
-    return Math.max(0, nowMs - info.mtimeMs);
+    return { ageMs: Math.max(0, nowMs - info.mtimeMs) };
   } catch (error) {
     if (isEnoent(error)) {
       return null;
     }
-    return 0;
+    return { ageMs: 0 };
   }
 }
 
@@ -179,9 +220,28 @@ async function tryCreateLock(lockPath: string, payload: LockPayload): Promise<bo
   }
 }
 
+async function acquireReapGuard(reapPath: string, nowMs: number): Promise<LockPayload | null> {
+  const reapPayload: LockPayload = {
+    pid: process.pid,
+    token: randomUUID(),
+    acquiredAt: new Date(nowMs).toISOString(),
+  };
+  if (await tryCreateLock(reapPath, reapPayload)) {
+    return reapPayload;
+  }
+  const existing = await readLockSnapshot(reapPath, nowMs);
+  if (existing !== null && existing.ageMs > REAP_LOCK_STALE_MS) {
+    await unlink(reapPath).catch(() => undefined);
+    if (await tryCreateLock(reapPath, reapPayload)) {
+      return reapPayload;
+    }
+  }
+  return null;
+}
+
 /**
- * Per-target exclusive file lock. Uses exclusive O_CREAT|O_EXCL creation and
- * token-checked release so stale lock recovery cannot unlink a newer holder's lock.
+ * Per-target exclusive file lock. Uses exclusive O_CREAT|O_EXCL creation,
+ * serialized stale-lock reaping with token re-verification, and token-checked release.
  */
 export async function acquireTargetLock(
   targetName: string,
@@ -200,10 +260,31 @@ export async function acquireTargetLock(
 
   let acquired = await tryCreateLock(lockPath, payload);
   if (!acquired) {
-    const ageMs = await readLockAgeMs(lockPath, nowMs);
-    if (ageMs !== null && ageMs > staleMs) {
-      await unlink(lockPath).catch(() => undefined);
-      acquired = await tryCreateLock(lockPath, payload);
+    const snapshot = await readLockSnapshot(lockPath, nowMs);
+    if (snapshot !== null && snapshot.ageMs > staleMs) {
+      const reapPath = `${lockPath}.reap`;
+      const reapGuard = await acquireReapGuard(reapPath, nowMs);
+      if (reapGuard !== null) {
+        try {
+          const current = await readLockSnapshot(lockPath, nowMs);
+          if (current === null) {
+            acquired = await tryCreateLock(lockPath, payload);
+          } else if (current.ageMs > staleMs && current.token === snapshot.token) {
+            await unlink(lockPath).catch(() => undefined);
+            acquired = await tryCreateLock(lockPath, payload);
+          }
+        } finally {
+          try {
+            const raw = await readFile(reapPath, "utf8");
+            const parsed = JSON.parse(raw) as Partial<LockPayload>;
+            if (parsed.token === reapGuard.token) {
+              await unlink(reapPath).catch(() => undefined);
+            }
+          } catch {
+            // Already gone.
+          }
+        }
+      }
     }
   }
 

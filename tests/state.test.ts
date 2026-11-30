@@ -77,3 +77,33 @@ test("listTargetStates skips malformed json files", async () => {
   assert.equal(states.length, 1);
   assert.equal(states[0]?.target, "good");
 });
+
+test("loadTargetState rejects invalid optional fields or invalid lifecycle", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-invalid-state-"));
+  const valid = initialTargetState("svc-c", "2026-11-30T00:00:00.000Z");
+  const path = await saveTargetState(valid, stateDir);
+
+  await writeFile(path, JSON.stringify({ ...valid, lastUnknownAt: null }), "utf8");
+  await assert.rejects(loadTargetState("svc-c", stateDir));
+
+  await writeFile(path, JSON.stringify({ ...valid, lifecycle: "bogus" }), "utf8");
+  await assert.rejects(loadTargetState("svc-c", stateDir));
+});
+
+test("concurrent stale lock takeover grants at most one new lock", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-concurrent-stale-"));
+  const baseNow = 1_700_000_000_000;
+
+  const stale = await acquireTargetLock("svc-d", stateDir, 1000, baseNow);
+  assert.ok(stale !== null);
+
+  const [a, b, c] = await Promise.all([
+    acquireTargetLock("svc-d", stateDir, 1000, baseNow + 5000),
+    acquireTargetLock("svc-d", stateDir, 1000, baseNow + 5000),
+    acquireTargetLock("svc-d", stateDir, 1000, baseNow + 5000),
+  ]);
+
+  const winners = [a, b, c].filter((item) => item !== null);
+  assert.equal(winners.length, 1);
+  await winners[0]?.release();
+});

@@ -76,6 +76,7 @@ test("suppresses flapping restarts during active cooldown even after a brief hea
     nowMs: t0 + 5000,
   });
   assert.equal(briefHealthy.decision, "healthy");
+  assert.equal(briefHealthy.nextState.lifecycle, "cooldown");
   assert.equal(briefHealthy.nextState.cooldownUntil, stateWithCooldown.cooldownUntil);
 
   const flappedDown = classifyEvent({
@@ -143,4 +144,25 @@ test("blocks retries on unknown_guard until a healthy probe clears lastUnknownAt
   assert.equal(cleared.decision, "healthy");
   assert.equal(cleared.nextState.lastUnknownAt, undefined);
   assert.equal(cleared.nextState.openIncidentId, undefined);
+});
+
+test("unknown_guard takes precedence over active cooldown and slight backward clock skew preserves attempts", () => {
+  const target = buildTarget({ confirmFailures: 1, maxAttempts: 2, windowMs: 10_000 });
+  const t0 = 1_700_000_000_000;
+  const state = {
+    ...initialTargetState(target.name, new Date(t0).toISOString()),
+    cooldownUntil: new Date(t0 + 30_000).toISOString(),
+    lastUnknownAt: new Date(t0).toISOString(),
+    attemptTimestamps: [new Date(t0 + 500).toISOString()], // slightly ahead of t0 due to clock skew
+  };
+
+  const result = classifyEvent({
+    target,
+    state,
+    probe: probeResult(false, t0),
+    nowMs: t0,
+  });
+  assert.equal(result.decision, "unknown_guard");
+  assert.equal(result.attemptsInWindow, 1);
+  assert.equal(result.nextState.attemptTimestamps.length, 1);
 });
