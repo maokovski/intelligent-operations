@@ -17,6 +17,12 @@
       "verification": {
         "attempts": 3,
         "delayMs": 500
+      },
+      "guardrails": {
+        "confirmFailures": 2,
+        "cooldownMs": 60000,
+        "maxAttempts": 3,
+        "windowMs": 600000
       }
     }
   ]

@@ -53,7 +53,7 @@ test("restarts a dead service and verifies recovery independently", async () => 
   const record = await handleTarget(buildTarget(port, pidFile), { stateDir });
 
   assert.equal(record.outcome, "recovered");
-  assert.equal(record.evidence.initialProbe.ok, false);
+  assert.equal(record.evidence.initialProbe?.ok, false);
   assert.equal(record.evidence.action?.ok, true);
   assert.equal(record.evidence.verification?.ok, true);
   assert.ok((record.evidence.verification?.observed.length ?? 0) >= 1);
@@ -382,4 +382,304 @@ test("forwards signal to initial probe and performs final observation if verify 
   assert.equal(record.outcome, "recovered");
   assert.equal(record.evidence.verification?.ok, true);
   assert.equal(record.evidence.verification?.attempts, 2);
+});
+
+test("guardrails: transient failure is stopped without restarting and second failure confirms", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-debounce-"));
+  const stateDir = join(dir, "state");
+  let execCalls = 0;
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "debounce-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { confirmFailures: 2 },
+  };
+  const executor = {
+    execute: async () => {
+      execCalls += 1;
+      return {
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        durationMs: 1,
+        at: new Date(now).toISOString(),
+        uncertain: false,
+      };
+    },
+  };
+
+  let healthy = false;
+  let probeCalls = 0;
+  const probeImpl = async () => {
+    probeCalls += 1;
+    return {
+      ok: healthy,
+      latencyMs: 1,
+      at: new Date(now).toISOString(),
+    };
+  };
+
+  const first = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(first.outcome, "stopped");
+  assert.equal(first.evidence.classification?.decision, "suspected");
+  assert.equal(execCalls, 0);
+
+  now += 1000;
+  const second = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => {
+      probeCalls += 1;
+      const ok = probeCalls >= 3; // 2nd initialProbe is false; verification probe is true
+      return { ok, latencyMs: 1, at: new Date(now).toISOString() };
+    },
+    executor,
+    now: () => now,
+  });
+  assert.equal(second.outcome, "recovered");
+  assert.equal(second.evidence.classification?.decision, "confirmed");
+  assert.equal(execCalls, 1);
+});
+
+test("guardrails: cooldown suppresses duplicate restarts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-cooldown-"));
+  const stateDir = join(dir, "state");
+  let execCalls = 0;
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "cooldown-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { confirmFailures: 1, cooldownMs: 30_000 },
+  };
+  const executor = {
+    execute: async () => {
+      execCalls += 1;
+      return {
+        ok: false,
+        exitCode: 1,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        durationMs: 1,
+        at: new Date(now).toISOString(),
+        uncertain: false,
+      };
+    },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const first = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(first.outcome, "escalated");
+  assert.equal(execCalls, 1);
+
+  now += 5000;
+  const second = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(second.outcome, "stopped");
+  assert.equal(second.evidence.classification?.decision, "cooldown");
+  assert.equal(execCalls, 1);
+});
+
+test("guardrails: concurrent handleTarget calls execute restart at most once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-lock-"));
+  const stateDir = join(dir, "state");
+  let execCalls = 0;
+  const target: TargetConfig = {
+    name: "concurrent-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+  const executor = {
+    execute: async () => {
+      execCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return {
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        durationMs: 150,
+        at: new Date().toISOString(),
+        uncertain: false,
+      };
+    },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() });
+
+  const firstPromise = handleTarget(target, { stateDir, probeImpl, executor });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const second = await handleTarget(target, { stateDir, probeImpl, executor });
+  const first = await firstPromise;
+
+  assert.equal(execCalls, 1);
+  assert.equal(first.outcome, "escalated");
+  assert.equal(second.outcome, "stopped");
+  assert.equal(second.evidence.reason, "target recovery already in progress");
+});
+
+test("guardrails: uncertain action blocks repeat restarts until a healthy probe clears it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-unknown-"));
+  const stateDir = join(dir, "state");
+  let execCalls = 0;
+  let healthy = false;
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "unknown-guard-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+  const executor = {
+    execute: async () => {
+      execCalls += 1;
+      return {
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        stdout: "",
+        stderr: "",
+        durationMs: 10,
+        at: new Date(now).toISOString(),
+        uncertain: true,
+      };
+    },
+  };
+  const probeImpl = async () => ({ ok: healthy, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const first = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(first.outcome, "unknown");
+  assert.equal(execCalls, 1);
+
+  now += 1000;
+  const blocked = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(blocked.outcome, "unknown");
+  assert.equal(blocked.evidence.classification?.decision, "unknown_guard");
+  assert.equal(execCalls, 1);
+
+  now += 1000;
+  healthy = true;
+  const recoveredProbe = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(recoveredProbe.outcome, "healthy");
+
+  now += 1000;
+  healthy = false;
+  const retried = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(retried.evidence.classification?.decision, "confirmed");
+  assert.equal(execCalls, 2);
+});
+
+test("guardrails: enforces retry budget, expires old attempts, and does not charge skipped cancellations", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-budget-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+  let execCalls = 0;
+  const target: TargetConfig = {
+    name: "budget-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 10_000 },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+  const executor = {
+    execute: async () => {
+      execCalls += 1;
+      return {
+        ok: false,
+        exitCode: 1,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        durationMs: 1,
+        at: new Date(now).toISOString(),
+        uncertain: false,
+      };
+    },
+  };
+
+  // Pre-aborted cancellation should stop without consuming the 1-attempt budget.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const cancelled = await handleTarget(target, { stateDir, probeImpl, signal: preAborted.signal, now: () => now });
+  assert.equal(cancelled.outcome, "stopped");
+  assert.equal(execCalls, 0);
+
+  // First real attempt runs and fails verification -> escalated.
+  now += 1000;
+  const first = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(first.outcome, "escalated");
+  assert.equal(execCalls, 1);
+
+  // Within window -> budget exhausted.
+  now += 2000;
+  const exhausted = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(exhausted.outcome, "escalated");
+  assert.equal(exhausted.evidence.classification?.decision, "budget_exhausted");
+  assert.equal(execCalls, 1);
+
+  // After window expires -> allowed again.
+  now += 11_000;
+  const afterWindow = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(afterWindow.evidence.classification?.decision, "confirmed");
+  assert.equal(execCalls, 2);
+});
+
+test("guardrails: unexpected recovery exception records unknown state, releases lock, and blocks blind retry", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-throw-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "throw-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  await assert.rejects(
+    handleTarget(target, {
+      stateDir,
+      probeImpl,
+      now: () => now,
+      recoveryHandler: {
+        name: "exploding",
+        recover: async () => {
+          throw new Error("boom mid-recovery");
+        },
+      },
+    }),
+    /boom mid-recovery/,
+  );
+
+  // Lock must be released and pre-recovery unknown marker must prevent blind retry.
+  now += 1000;
+  const followUp = await handleTarget(target, { stateDir, probeImpl, now: () => now });
+  assert.equal(followUp.outcome, "unknown");
+  assert.equal(followUp.evidence.classification?.decision, "unknown_guard");
+});
+
+test("guardrails: non-attempted escalation does not get masked as stopped by cooldown", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-guard-readonly-cooldown-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "readonly-cooldown",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: false, command: "true" },
+    guardrails: { confirmFailures: 1, cooldownMs: 60_000 },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const first = await handleTarget(target, { stateDir, probeImpl, now: () => now });
+  assert.equal(first.outcome, "escalated");
+
+  now += 5000;
+  const second = await handleTarget(target, { stateDir, probeImpl, now: () => now });
+  assert.equal(second.outcome, "escalated");
 });

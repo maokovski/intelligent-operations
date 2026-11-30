@@ -32,11 +32,19 @@ export type VerificationSettings = {
   delayMs?: number;
 };
 
+export type GuardrailSettings = {
+  confirmFailures?: number;
+  cooldownMs?: number;
+  maxAttempts?: number;
+  windowMs?: number;
+};
+
 export type TargetConfig = {
   name: string;
   probe: ProbeSettings;
   recovery?: RecoverySettings;
   verification?: VerificationSettings;
+  guardrails?: GuardrailSettings;
 };
 
 export type Config = {
@@ -73,6 +81,35 @@ export type VerificationEvent = {
 
 export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "escalated" | "unknown";
 
+export type ClassificationDecision =
+  | "healthy"
+  | "suspected"
+  | "cooldown"
+  | "budget_exhausted"
+  | "unknown_guard"
+  | "confirmed";
+
+export type ClassificationEvidence = {
+  decision: ClassificationDecision;
+  reason: string;
+  consecutiveFailures: number;
+  attemptsInWindow: number;
+  openIncidentId?: string;
+};
+
+export type TargetState = {
+  target: string;
+  lifecycle: LifecycleState;
+  consecutiveFailures: number;
+  openIncidentId?: string;
+  cooldownUntil?: string;
+  attemptTimestamps: string[];
+  lastUnknownAt?: string;
+  lastProbeAt?: string;
+  lastOutcome?: IncidentOutcome;
+  updatedAt: string;
+};
+
 export type IncidentRecord = {
   id: string;
   target: string;
@@ -80,7 +117,8 @@ export type IncidentRecord = {
   endedAt: string;
   outcome: IncidentOutcome;
   evidence: {
-    initialProbe: ProbeEvent;
+    initialProbe?: ProbeEvent;
+    classification?: ClassificationEvidence;
     handler?: string;
     action?: ActionEvent;
     verification?: VerificationEvent;

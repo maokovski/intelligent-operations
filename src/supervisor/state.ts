@@ -1,0 +1,308 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { defaultStateDir } from "../incidents/store.ts";
+import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
+
+export const DEFAULT_STALE_LOCK_MS = 120_000;
+const REAP_LOCK_STALE_MS = 10_000;
+
+const VALID_LIFECYCLES = new Set<LifecycleState>([
+  "idle",
+  "suspected",
+  "routing",
+  "executing",
+  "verifying",
+  "cooldown",
+  "escalated",
+]);
+
+const VALID_OUTCOMES = new Set<IncidentOutcome>([
+  "healthy",
+  "stopped",
+  "recovered",
+  "escalated",
+  "unknown",
+]);
+
+export type TargetLock = {
+  release(): Promise<void>;
+};
+
+type LockPayload = {
+  pid: number;
+  token: string;
+  acquiredAt: string;
+};
+
+type LockSnapshot = {
+  token?: string;
+  ageMs: number;
+};
+
+function targetKey(targetName: string): string {
+  const slug = targetName.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "target";
+  const hash = createHash("sha256").update(targetName).digest("hex").slice(0, 12);
+  return `${slug.slice(0, 32)}-${hash}`;
+}
+
+function stateDirectory(stateDir: string): string {
+  return join(stateDir, "state");
+}
+
+function stateFilePath(targetName: string, stateDir: string): string {
+  return join(stateDirectory(stateDir), `${targetKey(targetName)}.json`);
+}
+
+function lockFilePath(targetName: string, stateDir: string): string {
+  return join(stateDirectory(stateDir), `${targetKey(targetName)}.lock`);
+}
+
+function isEnoent(error: unknown): boolean {
+  return (error as { code?: unknown }).code === "ENOENT";
+}
+
+function isEexist(error: unknown): boolean {
+  return (error as { code?: unknown }).code === "EEXIST";
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
+function isValidTargetState(value: unknown): value is TargetState {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.target === "string" &&
+    typeof candidate.lifecycle === "string" &&
+    VALID_LIFECYCLES.has(candidate.lifecycle as LifecycleState) &&
+    typeof candidate.consecutiveFailures === "number" &&
+    Number.isInteger(candidate.consecutiveFailures) &&
+    candidate.consecutiveFailures >= 0 &&
+    Array.isArray(candidate.attemptTimestamps) &&
+    candidate.attemptTimestamps.every((ts) => typeof ts === "string") &&
+    isOptionalString(candidate.openIncidentId) &&
+    isOptionalString(candidate.cooldownUntil) &&
+    isOptionalString(candidate.lastUnknownAt) &&
+    isOptionalString(candidate.lastProbeAt) &&
+    (candidate.lastOutcome === undefined ||
+      (typeof candidate.lastOutcome === "string" &&
+        VALID_OUTCOMES.has(candidate.lastOutcome as IncidentOutcome))) &&
+    typeof candidate.updatedAt === "string"
+  );
+}
+
+export function initialTargetState(targetName: string, nowIso = new Date().toISOString()): TargetState {
+  return {
+    target: targetName,
+    lifecycle: "idle",
+    consecutiveFailures: 0,
+    attemptTimestamps: [],
+    updatedAt: nowIso,
+  };
+}
+
+export async function loadTargetState(
+  targetName: string,
+  stateDir = defaultStateDir(),
+  nowIso = new Date().toISOString(),
+): Promise<TargetState> {
+  const path = stateFilePath(targetName, stateDir);
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if (isEnoent(error)) {
+      return initialTargetState(targetName, nowIso);
+    }
+    throw error;
+  }
+
+  const parsed: unknown = JSON.parse(raw);
+  if (!isValidTargetState(parsed) || parsed.target !== targetName) {
+    throw new Error(`invalid state file for target ${targetName}: ${path}`);
+  }
+  return parsed;
+}
+
+export async function saveTargetState(
+  state: TargetState,
+  stateDir = defaultStateDir(),
+): Promise<string> {
+  const dir = stateDirectory(stateDir);
+  await mkdir(dir, { recursive: true });
+  const targetPath = stateFilePath(state.target, stateDir);
+  const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    await rename(tmpPath, targetPath);
+    return targetPath;
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function listTargetStates(stateDir = defaultStateDir()): Promise<TargetState[]> {
+  const dir = stateDirectory(stateDir);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    if (isEnoent(error)) {
+      return [];
+    }
+    throw error;
+  }
+
+  const states: TargetState[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith(".json")) {
+      continue;
+    }
+    try {
+      const raw = await readFile(join(dir, entry), "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (isValidTargetState(parsed)) {
+        states.push(parsed);
+      }
+    } catch {
+      // Ignore unreadable or partially removed entries when listing status.
+    }
+  }
+  return states.sort((a, b) => a.target.localeCompare(b.target));
+}
+
+async function readLockSnapshot(lockPath: string, nowMs: number): Promise<LockSnapshot | null> {
+  try {
+    const raw = await readFile(lockPath, "utf8");
+    try {
+      const parsed = JSON.parse(raw) as Partial<LockPayload>;
+      if (typeof parsed.acquiredAt === "string") {
+        const parsedMs = Date.parse(parsed.acquiredAt);
+        if (Number.isFinite(parsedMs)) {
+          return {
+            token: typeof parsed.token === "string" ? parsed.token : undefined,
+            ageMs: Math.max(0, nowMs - parsedMs),
+          };
+        }
+      }
+    } catch {
+      // Fall back to file mtime if payload is unreadable.
+    }
+    const info = await stat(lockPath);
+    return { ageMs: Math.max(0, nowMs - info.mtimeMs) };
+  } catch (error) {
+    if (isEnoent(error)) {
+      return null;
+    }
+    return { ageMs: 0 };
+  }
+}
+
+async function tryCreateLock(lockPath: string, payload: LockPayload): Promise<boolean> {
+  try {
+    const handle = await open(lockPath, "wx", 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(payload), "utf8");
+    } finally {
+      await handle.close();
+    }
+    return true;
+  } catch (error) {
+    if (isEexist(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function acquireReapGuard(reapPath: string, nowMs: number): Promise<LockPayload | null> {
+  const reapPayload: LockPayload = {
+    pid: process.pid,
+    token: randomUUID(),
+    acquiredAt: new Date(nowMs).toISOString(),
+  };
+  if (await tryCreateLock(reapPath, reapPayload)) {
+    return reapPayload;
+  }
+  const existing = await readLockSnapshot(reapPath, nowMs);
+  if (existing !== null && existing.ageMs > REAP_LOCK_STALE_MS) {
+    await unlink(reapPath).catch(() => undefined);
+    if (await tryCreateLock(reapPath, reapPayload)) {
+      return reapPayload;
+    }
+  }
+  return null;
+}
+
+/**
+ * Per-target exclusive file lock. Uses exclusive O_CREAT|O_EXCL creation,
+ * serialized stale-lock reaping with token re-verification, and token-checked release.
+ */
+export async function acquireTargetLock(
+  targetName: string,
+  stateDir = defaultStateDir(),
+  staleMs = DEFAULT_STALE_LOCK_MS,
+  nowMs = Date.now(),
+): Promise<TargetLock | null> {
+  const dir = stateDirectory(stateDir);
+  await mkdir(dir, { recursive: true });
+  const lockPath = lockFilePath(targetName, stateDir);
+  const payload: LockPayload = {
+    pid: process.pid,
+    token: randomUUID(),
+    acquiredAt: new Date(nowMs).toISOString(),
+  };
+
+  let acquired = await tryCreateLock(lockPath, payload);
+  if (!acquired) {
+    const snapshot = await readLockSnapshot(lockPath, nowMs);
+    if (snapshot !== null && snapshot.ageMs > staleMs) {
+      const reapPath = `${lockPath}.reap`;
+      const reapGuard = await acquireReapGuard(reapPath, nowMs);
+      if (reapGuard !== null) {
+        try {
+          const current = await readLockSnapshot(lockPath, nowMs);
+          if (current === null) {
+            acquired = await tryCreateLock(lockPath, payload);
+          } else if (current.ageMs > staleMs && current.token === snapshot.token) {
+            await unlink(lockPath).catch(() => undefined);
+            acquired = await tryCreateLock(lockPath, payload);
+          }
+        } finally {
+          try {
+            const raw = await readFile(reapPath, "utf8");
+            const parsed = JSON.parse(raw) as Partial<LockPayload>;
+            if (parsed.token === reapGuard.token) {
+              await unlink(reapPath).catch(() => undefined);
+            }
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    }
+  }
+
+  if (!acquired) {
+    return null;
+  }
+
+  return {
+    async release(): Promise<void> {
+      try {
+        const raw = await readFile(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<LockPayload>;
+        if (parsed.token === payload.token) {
+          await unlink(lockPath).catch(() => undefined);
+        }
+      } catch {
+        // Already released or replaced.
+      }
+    },
+  };
+}
