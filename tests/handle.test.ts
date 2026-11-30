@@ -107,3 +107,88 @@ test("records a healthy check without running recovery", async () => {
     await killChild(child);
   }
 });
+
+test("records outcome unknown when action is uncertain and verification fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-handle-unknown-"));
+  const stateDir = join(dir, "state");
+  const target: TargetConfig = {
+    name: "uncertain-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({
+      ok: false,
+      latencyMs: 1,
+      at: new Date().toISOString(),
+      error: "down",
+    }),
+    executor: {
+      execute: async () => ({
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        stdout: "",
+        stderr: "",
+        durationMs: 100,
+        at: new Date().toISOString(),
+        error: "action timed out after 100ms",
+        uncertain: true,
+      }),
+    },
+  });
+
+  assert.equal(record.outcome, "unknown");
+  assert.equal(record.evidence.handler, "deterministic");
+  assert.equal(record.evidence.action?.uncertain, true);
+  assert.equal(record.evidence.verification?.ok, false);
+  assert.equal(record.evidence.reason, "action outcome uncertain and verification failed");
+
+  const incidentFile = join(stateDir, "incidents", `${record.startedAt.slice(0, 10)}.jsonl`);
+  const stored = JSON.parse((await readFile(incidentFile, "utf8")).trim()) as { outcome?: string };
+  assert.equal(stored.outcome, "unknown");
+});
+
+test("marks recovered when independent verification succeeds despite uncertain failed action", async () => {
+  let probeCount = 0;
+  const target: TargetConfig = {
+    name: "verify-wins-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 2, delayMs: 1 },
+  };
+
+  const record = await handleTarget(target, {
+    persist: false,
+    probeImpl: async () => {
+      probeCount += 1;
+      return {
+        ok: probeCount > 1,
+        status: probeCount > 1 ? 200 : 503,
+        latencyMs: 1,
+        at: new Date().toISOString(),
+      };
+    },
+    executor: {
+      execute: async () => ({
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        stdout: "",
+        stderr: "",
+        durationMs: 100,
+        at: new Date().toISOString(),
+        error: "action timed out after 100ms",
+        uncertain: true,
+      }),
+    },
+  });
+
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.action?.ok, false);
+  assert.equal(record.evidence.action?.uncertain, true);
+  assert.equal(record.evidence.verification?.ok, true);
+});

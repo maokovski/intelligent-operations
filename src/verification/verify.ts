@@ -1,7 +1,7 @@
 import { probe } from "../monitor/probe.ts";
-import type { ProbeEvent, TargetConfig, VerificationEvent } from "../types.ts";
+import type { ProbeEvent, ProbeFn, TargetConfig, VerificationEvent } from "../types.ts";
 
-export type ProbeFn = (target: TargetConfig) => Promise<ProbeEvent>;
+export type { ProbeFn };
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

@@ -1,3 +1,18 @@
+export type Severity = "critical" | "high" | "medium" | "low" | "info";
+
+export type Priority = "P0" | "P1" | "P2" | "P3" | "P4";
+
+export type HandlerPolicy = "observe" | "deterministic" | "escalate";
+
+export type LifecycleState =
+  | "idle"
+  | "suspected"
+  | "routing"
+  | "executing"
+  | "verifying"
+  | "cooldown"
+  | "escalated";
+
 export type ProbeSettings = {
   url: string;
   method?: "GET" | "HEAD";
@@ -45,6 +60,7 @@ export type ActionEvent = {
   durationMs: number;
   at: string;
   error?: string;
+  uncertain: boolean;
 };
 
 export type VerificationEvent = {
@@ -54,7 +70,7 @@ export type VerificationEvent = {
   observed: ProbeEvent[];
 };
 
-export type IncidentOutcome = "healthy" | "recovered" | "escalated";
+export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "escalated" | "unknown";
 
 export type IncidentRecord = {
   id: string;
@@ -64,8 +80,36 @@ export type IncidentRecord = {
   outcome: IncidentOutcome;
   evidence: {
     initialProbe: ProbeEvent;
+    handler?: string;
     action?: ActionEvent;
     verification?: VerificationEvent;
     reason?: string;
   };
+};
+
+export type ProbeFn = (target: TargetConfig) => Promise<ProbeEvent>;
+
+export type ActionExecutionOptions = {
+  signal?: AbortSignal;
+};
+
+export type ActionExecutor = {
+  execute(target: TargetConfig, options?: ActionExecutionOptions): Promise<ActionEvent>;
+};
+
+export type RecoveryContext = {
+  target: TargetConfig;
+  initialProbe: ProbeEvent;
+  executor: ActionExecutor;
+  signal?: AbortSignal;
+};
+
+export type RecoveryResult = {
+  action?: ActionEvent;
+  skippedReason?: string;
+};
+
+export type RecoveryHandler = {
+  readonly name: string;
+  recover(context: RecoveryContext): Promise<RecoveryResult>;
 };

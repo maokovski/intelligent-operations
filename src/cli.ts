@@ -14,7 +14,7 @@ Commands:
   list     Show configured targets and whether recovery is authorized.
   probe    Run one read-only health probe; exit 0 when healthy.
   handle   Run one incident loop (probe, recovery, verification, record);
-           exit 0 on healthy/recovered, 1 on escalated.
+           exit 0 on healthy/recovered/stopped, 1 on escalated/unknown.
 
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
@@ -72,7 +72,7 @@ async function main(argv: string[]): Promise<number> {
 
     const record = await handleTarget(target);
     process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
-    return record.outcome === "escalated" ? 1 : 0;
+    return record.outcome === "escalated" || record.outcome === "unknown" ? 1 : 0;
   }
 
   process.stderr.write(`unknown command: ${command}\n`);
