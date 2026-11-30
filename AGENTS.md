@@ -12,7 +12,7 @@ Part 1、Part 2 是跨仓库共用模板（当前尚未抽离独立模板仓，�
 
 # Part 1 — Shared Engineering Approach
 
-This file describes the default engineering approach for AI agents
+This section describes the default engineering approach for AI agents
 working in this repository. Follow more specific repository instructions
 where they exist. Use engineering judgment: these principles guide
 decisions; they are not a reason to add process or complexity to a small
@@ -141,10 +141,9 @@ and explain the issue before proceeding.
 ## Project-Specific Rules
 
 Project-specific architecture, commands, coding conventions, test
-requirements, and operational constraints belong in repository
-documentation or a more specific AGENTS.md. Prefer those sources over
-adding stack-specific rules here. Keep this file focused on the shared
-engineering approach.
+requirements, and operational constraints belong in Part 3 or dedicated
+project documentation. Prefer those sources over adding stack-specific
+rules here. Keep this section focused on the shared engineering approach.
 
 ---
 
@@ -164,8 +163,12 @@ rules.
   additional human reviewer is required.
 - **This part is the repository authorization referred to in Part 1
   "Safety and Authority".** Within the user's instructions, agents may
-  commit, push, open pull requests, and merge them by following this
-  workflow.
+  branch, commit, push, open pull requests, and record self-reviews by
+  following this workflow.
+- **Default stop is an open, self-reviewed PR.** Merging into `main`
+  and tagging releases require explicit user authorization (either per
+  PR or for an explicitly authorized batch/autonomous run) and are never
+  implicitly granted merely because checks or CI pass.
 - **`main` is a read-only release line: it accepts PR merges only,
   never direct commits.** This applies to everyone, including agents
   and the repository owner.
@@ -173,7 +176,7 @@ rules.
 ## Every Change Follows One Path
 
 ```text
-fetch origin → branch from latest main → implement → check → commit → push branch → open PR → self-review and record → squash merge → delete branch
+fetch origin → branch from latest main → implement → check → commit → push branch → open PR → self-review and record → [when authorized] squash merge → delete branch
 ```
 
 Forbidden: `git commit` on `main`, `git push origin main`, force-pushing
@@ -189,8 +192,10 @@ one-line fixes, and version bumps go through PRs as well.
   (`git fetch origin && git switch -c <name> origin/main`). Avoid
   stacking on unmerged feature branches, and do not reuse an old branch
   for a new topic.
-- Fix issues found during the work, including review feedback, on the
-  same branch and in the same PR; do not open stacked sub-branches.
+- Fix in-scope issues and review feedback for the current PR on the
+  same branch; record unrelated incidental findings as issues for
+  separate PRs unless they block this PR. Do not open stacked
+  sub-branches for review fixes.
 - Only tidy the history of your own branches that are unreviewed and
   have no collaborators. Before rewriting a pushed branch, confirm it
   will not overwrite others' work and use `--force-with-lease`. Never
@@ -229,8 +234,10 @@ Commit message format:
   Documentation-only changes get their own PR without code. Record
   incidental findings as issues instead of fixing them in the PR,
   unless they block it.
-- Titles follow the commit format. Keep PRs small and reviewable; split
-  when a PR exceeds roughly 400 lines or spans multiple modules.
+- Titles follow the commit format. Keep PRs small and reviewable; use
+  roughly 400 lines as a guideline rather than a hard limit, and split
+  when a PR mixes unrelated concerns or cannot be summarized in one
+  sentence.
 - The description starts with what the PR does and does not do, then
   explains why, the verification commands and results, and, where
   relevant, risks and rollback. Link related issues.
@@ -241,15 +248,15 @@ Commit message format:
   diff, test results, risks and rollback. Self-review is not an
   independent review; never claim approval by someone else.
 - Independent review by a human or another agent may be added when
-  available; its absence does not block. Merge according to the
-  user's authorization and environment permissions.
+  available; its absence does not block once the user authorizes
+  merging. Merge only when explicitly authorized by the user and
+  permitted by environment constraints.
 - Merge with squash (keeping `main` linear) and delete the branch
   afterwards; do not use merge commits.
-- If a stacked PR is truly unavoidable: **before** squash-merging and
-  deleting the parent branch, retarget every unmerged child PR based on
-  it to `main` (otherwise GitHub closes child PRs when the parent branch
-  is deleted). After the parent merges, rebase each child with
-  `git rebase --onto origin/main <old-base>` and update it with
+- Avoid stacked PRs; if truly unavoidable, retarget every unmerged
+  child PR to `main` **before** squash-merging and deleting the parent
+  branch (otherwise GitHub closes child PRs), then rebase each child
+  with `git rebase --onto origin/main <old-base>` and
   `--force-with-lease`.
 - Do not merge a PR whose checks failed, whose self-review is
   incomplete, or that has unresolved blocking issues. When checks
@@ -311,18 +318,17 @@ Commit message format:
 
 ## 4. 通用方法在本项目的落点
 
-- **模块职责**：`monitor`（探针、watch）/ `supervisor`（分类、路由、状态与锁、主循环与 handler 注册表）/ `recovery`（确定性恢复，并为 Phase 2 本地模型预留 `RecoveryHandler` 扩展点）/ `executor`（权限校验与受控执行）/ `verification`（独立核验、离线告警出箱）/ `incidents`（JSONL 事故记录），对应架构基线 §2.3；`src/cli.ts` 负责参数解析、信号转发（`SIGINT`/`SIGTERM`）、只读状态聚合与退出码/输出，不承载恢复策略与护栏逻辑。
-- **单一事实来源**：核心契约在 `src/types.ts`，配置加载与校验集中在 `src/config.ts`。
+- **实现边界与扩展点**：模块职责以架构基线 §2.3 为唯一来源，补充以下实现约定：`src/types.ts`（核心契约）与 `src/config.ts`（配置校验）是单一事实来源；`supervisor` 与 `recovery` 为 Phase 2 本地模型预留 `RecoveryHandler` 与 `RouterFn` 扩展点；`src/cli.ts` 负责参数解析、信号转发（`SIGINT`/`SIGTERM`）、只读状态聚合与退出码/输出，不承载恢复策略与护栏逻辑。
 - **兼容性**：持久化状态、事故 JSONL 与配置格式属于用户数据，改动需说明兼容或迁移方式。
 - **命令**：`npm run check`（= `tsc --noEmit` + `node --test tests/*.test.ts`）；CLI 行为按 README「开发与运行」复现。Node.js ≥ 24，直接运行 `.ts`，无构建步骤。
-- **测试**：涉及进程与 HTTP 的行为优先用 `tests/fixtures` 下的真实子进程验证。等待就绪或退出优先轮询可观察状态；验证强杀后无迟到副作用等负向断言允许有界静默窗口（已知差距：`tests/executor.test.ts` 等处仍有部分固定时长等待，改动相关测试时优先收敛正向等待）。部分集成测试需绑定 `127.0.0.1` 回环端口，受限沙箱报 `listen EPERM` 时须在非沙箱环境复跑，并在 PR 中区分记录沙箱内/外结果。
+- **测试**：涉及进程与 HTTP 的行为优先用 `tests/fixtures` 下的真实子进程验证；等待就绪或退出优先轮询可观察状态，验证强杀后无迟到副作用等负向断言允许有界静默窗口。部分集成测试需绑定 `127.0.0.1` 回环端口，受限沙箱报 `listen EPERM` 时须在非沙箱环境复跑，并在 PR 中区分记录沙箱内/外结果。
 
 ## 5. Git 参数
 
 遵循 Part 2，本项目参数如下：
 
-- 合并授权（覆写 Part 2 Authority）：在尚无 CI 与必需状态检查的阶段，默认授权仅覆盖到「开 PR 与记录自查」；squash merge 进 `main` 与打 tag 须获得用户明确指令（或明确批准的自治运行），不默认自动合并。
 - 提交前检查脚本：`npm run check`（类型检查 + 测试）。当前没有 lint 或格式化脚本。
+- 合并与发布权限：同 Part 2，默认停在已自查的 PR；squash merge 进 `main` 与打 tag 须获得用户明确授权，不因后续接入 CI 而自动放开。
 - 当前保护状态（2026-11-30 经 GitHub API 核对）：`main` 已开启分支保护——要求 PR、无需审批、管理员同样受限、禁止 force push 与删除；仓库仅允许 squash merge，合并后自动删除分支（若存在堆叠子 PR，合并父 PR 前须先把子 PR 改指向 `main`）。**尚无 CI，也未配置必需状态检查**，检查以本地 `npm run check` 结果为准并在 PR 中记录。
 
 ## 6. 代码与文档风格
