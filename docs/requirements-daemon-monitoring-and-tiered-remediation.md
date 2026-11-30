@@ -42,12 +42,12 @@
 |---|---|---|
 | `http`（默认，向后兼容） | 本地或远端 HTTP(S) 服务健康端点 | `url`、`method`、`expectedStatus`、`timeoutMs` |
 | `tcp` | 代理监听端口、推理服务端口等纯 TCP 存活探测 | `host`、`port`、`timeoutMs` |
-| `command`（只读受控命令） | 接口链路状态、路由/网关检查、`launchd` 服务状态等非 HTTP 检查 | 预声明的只读命令或受控参数、`timeoutMs`、期望退出码/输出规则 |
+| `command`（只读受控命令） | 接口链路状态、路由/网关检查、`launchd` 服务状态等非 HTTP 检查 | `argv: string[]`（`shell: false`）、`timeoutMs`、期望退出码/输出规则 |
 
 ### 强制约束
 1. **向后兼容**：未显式声明 `probe.kind` 但提供 `probe.url` 的既有配置，一律按 `http` 解析。
 2. **统一输出**：所有探针必须输出统一的 `ProbeEvent` 结构（`ok`、`latencyMs`、`at`，以及脱敏后的 `status` / `error` / 结构化摘要），不得把非受控长输出直接灌入上下文。
-3. **只读无副作用**：探针仅允许观测状态，严禁在探测阶段触发重启、修改网络配置或产生持久化副作用。
+3. **只读无副作用 & 禁用 Shell**：探针仅允许观测状态，严禁在探测阶段产生持久化副作用；`command` 探针强制使用参数数组 `argv`（`shell: false`），禁止拼接 `/bin/sh` 命令字符串，彻底杜绝命令注入与子 shell 孤儿进程。
 4. **有界超时与可取消**：每次探测必须具备显式上限超时，并响应 `AbortSignal`，保证守护进程收到 `SIGINT`/`SIGTERM` 时能有界退出。
 
 ---
@@ -66,7 +66,7 @@
   - **禁止把一般 ICMP/DNS 成功直接等同于代理或上游 API 可用**。
 
 ### 4.2 依赖与告警抑制
-- 支持声明或表达条目间的轻量级依赖关系（例如：当 L1 主上网接口或 L2 网关已确认断开时，归因根因为底层断网，抑制上层依赖外网的探测条目重复触发恢复或产生告警风暴）。
+- 支持声明或表达条目间的轻量级依赖关系（`dependsOn`）：当子目标探测失败且声明了 `dependsOn` 时，**即时按需执行一次父目标的只读探针**（不盲信父目标可能已过时的状态缓存），若父探针此刻也失败则归因底层断网并抑制子目标恢复与告警风暴，消除多目标异步 `intervalMs` 轮询引起的时序竞态。
 - 同一故障窗口内的告警需继续遵循去重机制，避免周期巡检持续刷屏。
 
 ### 4.3 离线退化行为
@@ -89,8 +89,18 @@
 | **Level 3 — 升级与止损** | 停止自动写操作并升级 | 越权、预算耗尽、动作结果 `unknown`、连续升级失败或触碰安全红线 | 立即停止后续副作用操作；保留完整证据与脱敏摘要，写入告警出箱并交由人工处理 |
 
 ### 5.2 条目级恢复契约演进方向
-- 从单一的 `recovery: { kind: "restart", ... }` 演进为支持有序阶梯（如按 `tier` / 顺序排列的受控动作集合）。
-- 每一级动作必须独立声明 `allowed`、超时上限、冷却与预算限制；上一级动作验证已恢复即停止后续升级；若上一级结果落入 `unknown`，**禁止**在未重新观测前盲目进入下一级高风险动作。
+- 从单一的 `recovery: { kind: "restart", ... }` 演进为支持有序阶梯（如按 `tier` / 顺序排列的受控动作集合），同时将 `IncidentRecord.evidence.action` 演进为 `actions: ActionEvent[]` 以完整留痕多步工具动作轨迹。
+- 每一级动作必须独立声明 `allowed`、超时上限、冷却与预算限制；上一级动作验证已恢复即停止后续升级。
+- **递进与冷却规则**：Level 1 明确失败且非 `unknown` 时不立即进入全局冷却，而是消耗预算按序递进到 Level 2；全部可用阶梯均失败或任一步结果落入 `unknown` 时，触发冷却与止损（**禁止**在未重新观测前盲目进入下一级高风险动作）。
+
+### 5.3 守护进程与重型修复的进程隔离
+- 轻量守护进程（`watch`）只承担周期探测、状态落盘、策略派发与超时/进程组回收，保持自身常驻不死。
+- 重型恢复任务（尤其是未来 Phase 2 的 Pi + 本地小模型诊断/修复会话）应以独立子进程运行；单次修复异常、挂起或资源/超时越界时，由守护进程按进程组有界清理，不影响守护进程本身及其他目标的持续巡检。
+- **全局单槽模型锁**：新增全局互斥锁 `$IOA_STATE_DIR/state/_model.lock`，保证 16 GB 统一内存主机同一时刻最多只允许运行 **1 个** Level 2 本地模型会话，避免多目标同时故障时并发拉起多份模型打爆内存；其余目标排队或降级记告警。
+
+### 5.4 平台聚焦与轻量化部署边界
+- **当前开发范围聚焦 macOS**（Mac mini + `launchd` LaunchAgent 守护），暂不实现跨平台或 Linux 适配（未来若需移植到其他系统，届时另开仓库或后续单独决策）。
+- **轻量与解耦约束**：核心调度、护栏与存储保持零第三方运行时依赖、纯文本状态文件与单个轻量 `watch` 进程（健康期零模型常驻）；不在核心逻辑里硬编码 macOS 专有命令，平台命令通过外部配置与适配层注入，保持服务轻巧、占用低且易于后续复用。
 
 ---
 
@@ -103,15 +113,119 @@
 
 ---
 
-## 7. 后续拆分建议与开放问题
+## 7. R5：人工介入、接管与恢复结案（Human Takeover & Resolution）
 
-### 7.1 建议的后续实现 PR（遵循「一个 PR 一件事」）
-在当前基线及在途 PR（`PR #6`–`PR #9`）合并整理后，建议拆分为以下独立 PR 逐步落地：
-1. **后续 PR A — 多态探针契约与非 HTTP 只读探针**：扩展 `ProbeSettings`（`http` / `tcp` / 只读 `command`）与 `src/config.ts` 校验，保持向后兼容并补齐隔离单测。
-2. **后续 PR B — 分级恢复阶梯与护栏适配**：扩展条目级多步/分级恢复契约，使 `router` / `executor` / `guardrails` 支持按级递进、预算统计与 `unknown` 熔断。
-3. **后续 PR C — 网络监控配置模板与隔离故障注入验收**：提供脱敏的网络分层监控示例配置、轻量依赖抑制规则及基于隔离对象的故障注入验证报告。
+### 7.1 人工接管挂牌（Maintenance / Pause & Resume）
+- 提供显式的人工接管入口（候选：`pause -t <name> [--ttl <duration>]` 与 `resume -t <name>`），在 `TargetState` 中持久化 `pausedUntil`（必须有默认 TTL 上限，防止人工忘摘牌导致目标长期失监）。
+- 接管期间守护进程**继续只读巡检与状态记录**，但在分类器最高优先级拦截为观察态——绝不触发自动重启、绝不拉起本地小模型、绝不新发告警，防止人机同时修改同一服务。
+- 若挂牌时目标正处于 `executing` 状态，应明确安全收敛策略（立即通知取消或等待当前受控动作收尾后再进入冻结）。
 
-### 7.2 待拍板的开放问题（Open Questions）
-1. **首批非 HTTP 探针边界**：`command` 探针是允许受限参数化模板还是直接配置只读命令白名单？在多平台（macOS vs Linux）差异上如何封装？
+### 7.2 恢复判定与结案语义（Resolution & Outbox Reconciliation）
+- 无论人工显式 `resume`，还是在系统停手（`escalated` / `unknown_guard` / `cooldown`）后直接修复，系统判定「已恢复」的唯一依据仍然是**独立健康探针 `probe.ok === true`**。
+- 当存在既有 `openIncidentId` 的故障被后续健康探针关闭时，台账应能区分「自动恢复（`recovered`）」与「外部/人工恢复（候选 `resolved_externally` / `resolved_by_human`）」，写入明确的结案记录并解除 `unknown_guard`。
+- 将离线告警出箱从只追加的 `alerts/pending.jsonl` 演进为**原子覆写的 `alerts/outbox.json`**（支持 `pending` / `resolved` / `sent` 状态原地流转）；故障结案时同步将同一 `openIncidentId` 的待发告警原地标记为 `resolved`（或按策略生成恢复通知），避免断网重连后补发早已解决的旧告警。
+
+---
+
+## 8. R6：双库知识架构、O(1) 上下文预算与记忆有效性
+
+### 8.1 双库边界（通用简单故障库 vs LLM 个性化复杂案例库）
+- **「记忆」的明确定义**：不引入独立黑盒记忆系统；模型所依赖的上下文记忆仅由两份纯文本数据组成——**当前故障的近期处理记录**（`incidents/YYYY-MM-DD.jsonl`）与**长期沉淀的结构化故障案例卡**（`memory/<target>-<hash>.cases.json`）。
+- **仓库内通用简单故障库**（`knowledge/patterns/`，git 受审、脱敏通用）：覆盖简单、通用、常见标准失效（带稳定 `patternId`），直供 **Level 1 确定性恢复**（零模型开销）。
+- **仓库外 LLM 个性化复杂案例库**（`IOA_STATE_DIR/memory/<target>-<hash>.cases.json`，留在本机不进仓库）：仅在 Level 1 失败或未命中进入 **Level 2** 时按需检索，记录本机特有的复杂变体、组合故障与人工排障备注；通过 `linkedPatternId` 挂接到对应通用模式（全新未知问题填 `null`）。
+- **晋升闭环（Promotion）**：高频且多次经独立探针验证有效的复杂案例，经离线复盘脱敏后以 PR 合并进仓库通用库反哺 Level 1，原动态卡片标为 `promoted` 退出活跃池。
+
+### 8.2 O(1) 上下文硬槽位预算（面向 4B / 32K 窗口）
+每次事故建立独立新会话，绝不注入巡检心跳历史；单次排查总输入锁定在 **~5K token** 以内，由 5 个硬上限槽位构成：
+- 系统指令与受限工具清单（~1.0K token）；
+- 当前故障现场（`ProbeEvent`、`TargetState` 与本次事故已试最近 3 步，~0.8K token）；
+- 命中的已知通用故障模式 1–2 条（~1.0K token）；
+- 命中的个性化案例卡 Top-3，每张强约束 `<= 150` 字结构化 JSON（~1.0K token）；
+- 单次工具返回硬截断 `<= 2 KB` 脱敏摘要，单次会话最多 5–6 轮工具调用（~1.5K token）。
+
+### 8.3 存储长期有效与零依赖离线检索
+- **纯文本目录分工（`$IOA_STATE_DIR/`，零数据库、人眼可读可改）**：
+  - `state/<target>-<hash>.json`：单目标实时状态、冷却、暂停、待回滚记录与排他锁；
+  - `incidents/YYYY-MM-DD.jsonl`：原始处理流水账（仅作审计与截取本次事故近期步骤，模型不全文直读；按天轮转，如 30 天压缩、90 天清理）；
+  - `alerts/outbox.json`：原子覆写的离线告警出箱（支持 `pending` / `resolved` / `sent` 状态流转）；
+  - `memory/<target>-<hash>.cases.json`：按目标拆分的个性化故障案例卡库（直接复用每目标排他锁，消除多目标并发覆盖及手改 `humanNote` 冲突）。
+- **指纹合并、防幻觉污染与衰减淘汰**：
+  - 按故障指纹（`target + probeKind + errorCode + keySymptom`）Upsert 合并，不重复堆叠；卡片带 `candidate` / `verified` / `stale` / `promoted` 状态与 `successCount` / `failCount` / `lastVerifiedAt`；
+  - **防小模型自我污染**：自动写入仅记录客观事实（`signature`、`workingSteps`、`failedSteps`、探针结果）且默认标为 `candidate`，不让 4B 在线自编 `rootCause` 直接写入高可信态；仅经多次独立验证成功或人工补充 `humanNote` 后才晋升 `verified`；
+  - 连续失败或长期未验证自动降权为 `stale`；单目标设活跃上限（如 20–30 张）按有效性 × 活跃度淘汰；写入前强制脱敏。
+- **零依赖检索**：不引入向量数据库或额外常驻服务，本地通过字段精确匹配 + 关键词打分 × `verified` 权重 × 时间衰减直接筛选 Top-3。
+
+单张个性化案例卡格式示例（脱敏结构化 JSON，人工可随时修订 `humanNote`）：
+
+```json
+{
+  "id": "case-campus-tun-hijack",
+  "target": "campus-net",
+  "linkedPatternId": "campus-portal-302",
+  "signature": "campus-net:http:302:auth_timeout",
+  "symptom": "网卡 active，外网探针 302，Level 1 重认证超时",
+  "rootCause": "代理 TUN 劫持了认证网关流量",
+  "workingSteps": ["bypass_proxy_temporarily", "run_campus_auth"],
+  "failedSteps": ["run_campus_auth", "restart_proxy"],
+  "humanNote": "需先旁路 TUN 再认证，单独重启代理无效",
+  "status": "verified",
+  "hitCount": 4,
+  "successCount": 4,
+  "failCount": 0,
+  "lastVerifiedAt": "2026-11-30T11:00:00Z"
+}
+```
+
+---
+
+## 9. R7：LLM 工具权限矩阵（「大眼小手」边界）
+
+### 9.1 四档工具权限分层（由 `ActionExecutor` 在模型外部强制校验）
+
+| 档位 | 权限范围 | 典型工具 / 动作 | 约束 |
+|---|---|---|---|
+| **R · 只读观测（宽）** | 除隐私与非运维业务外基本全开 | 网卡/路由/DNS/代理状态、受管服务状态、脱敏日志、系统资源、双库检索 | **严禁**读取非运维业务数据（如 PSA 私有数据、个人文档）及凭据/密钥/Token/密码明文 |
+| **W1 · 可逆开关（适度放开）** | 幂等、可逆、不丢数据的开关操作 | 预授权重认证脚本、代理/TUN 临时旁路、刷新 DNS、重启已授权用户级服务、重连 Wi-Fi | 允许 LLM 自主组合调用，每步仍由执行器做前置与白名单校验 |
+| **W2 · 受限改动（极低 / 默认关闭）** | 极少数参数化、可自动备份回滚的配置微调 | 修改单个受管服务的指定白名单配置项 | 默认全关；改前自动备份、验证失败自动回滚；**绝不给自由写文件或自由 Shell** |
+| **X · 高风险 / 不可逆（永久禁止）** | 工具集不暴露、执行器二次硬拦截 | 删改业务/状态数据、改 SSH/Tailscale/防火墙/显示器设置、提权 `sudo`、改白名单或自身策略、任意 Shell | 命中此类根因时 LLM 仅输出诊断证据与建议命令，转 Level 3 人工处理 |
+
+### 9.2 无头主机的可逆开关自动复位保险
+- 涉及网络/代理的「关闭/旁路」类开关不能依赖进程内内存定时器，必须将复位意图先持久化到 `TargetState.pendingRollback`（`{ action, restoreAt }`），由常驻守护进程到期执行；**守护进程每次冷启动第一件事先扫描所有未完成的 `pendingRollback` 并立即执行回滚**，保证即使遇到子进程强杀、OOM 或 `launchd` 重启也不会把无头主机卡在断开态。
+- **永久禁止向模型暴露关闭物理网卡（如 `en1` Wi-Fi）的开关**，仅允许对用户态代理进程/规则做限时旁路。
+
+---
+
+## 10. R8：声明式能力目录与配置编译工作流（Capability Catalog & Authoring）
+
+### 10.1 固定能力目录 × 声明式任务编排
+系统不在仓库内预设具体业务目标，而是预先实现并受测两组受控能力原语注册表：
+- **探针原语目录（Probe Catalog）**：`http`、`tcp`、`launchd`（按受校验 label 查 macOS LaunchAgent）、`interface`（查网卡链路与 IP）、`dns`，以及受限白名单 `command(argv, shell:false)`。
+- **动作原语目录（Action Catalog）**：`launchd_kickstart`（按受校验 label 重启用户级服务）、`run_script`（按预登记 `scriptRef` 调用仓库外脚本，凭据不进配置与模型）、`proxy_bypass`（带持久化 `pendingRollback` 自动复位）、`flush_dns`、`escalate`。
+
+用户口头需求由模型编译为仓库外 `targets.json`：只能从预实现能力目录中选择监控目的地与动作零件，由用户自由编排 `intervalMs`、`dependsOn`、护栏与分级处置链；全部条目统一由单个轻量 `watch` 守护进程查表绑定执行，**绝不为每个需求生成独立守护进程或自由 Shell 代码**。
+
+### 10.2 模型编写指南、典型原型与上线闸门
+- **编写规范与原型模板**：仓库提供面向模型的参考规范 `docs/target-authoring-guide.md`，给出探针选型、`intervalMs` 分档建议（核心网络/代理 15–30s、本地应用 30–60s、低频系统检查 5–15min）、护栏默认安全值，以及 4 类高泛用脱敏原型模板（本地 HTTP 服务、网络认证防劫持、带依赖代理/通道、纯只读系统守望）。
+- **配置上线两道闸门**：
+  1. **`cli.ts validate -c <path> [--probe]`**：执行严格 Schema + 能力目录白名单校验，并支持对各条目试探一轮只读探针，把语法错误或失效探针拦在上线前；
+  2. **人工确认与显式重载**：涉及写权限（`allowed: true` / W1）的新增条目须经人工 diff 确认，随后通过显式 `SIGHUP` / `cli.ts reload` 让唯一 `watch` 守护进程平滑重载（校验失败保留旧配置不崩，不依赖盲目文件监听读入半截文件）。
+
+---
+
+## 11. 后续拆分建议与开放问题
+
+### 11.1 建议的后续实现 PR（遵循「一个 PR 一件事」，先垂直验证再建记忆）
+基于当前 Phase 1 `main` 基线，按「先跑通最小实测、再扩展记忆进化」重排落地顺序（遵循基线 §7.3 / §8）：
+1. **后续 PR A — 能力目录探针原语、`dependsOn` 复测与 `validate` 校验**：扩展 `ProbeSettings` 为受控能力目录（`http` / `tcp` / `launchd` / `interface` / `dns` / `command(argv, shell:false)`），落实 `dependsOn` 即时父探针复测与 `cli.ts validate -c <path> [--probe]`。
+2. **后续 PR B — 人工接管、恢复结案与 `outbox.json` 消警**：实现带 TTL 的 `pause`/`resume` 维护挂牌、外部/人工恢复结案事件，以及原子覆写的 `alerts/outbox.json` 状态核销。
+3. **后续 PR C — 最小 Phase 2 闭环验证（提前实测！）**：落地全局单槽 `_model.lock` + 独立子进程 Pi + 4B + 3–4 个 `R/W1` 工具 + 持久化 `pendingRollback`，在隔离故障上先实测净增益、内存峰值与卸载释放。
+4. **后续 PR D — 分级恢复阶梯与双库案例记忆**：基于实测数据落地条目级多步阶梯（`actions: ActionEvent[]`）、仓库通用模式库（`knowledge/patterns/`）与按目标分文件的个性化案例库（`memory/<target>-<hash>.cases.json`）+ O(1) 槽位预算。
+5. **后续 PR E — 模型编写指南、显式重载与故障注入验收**：提供 `docs/target-authoring-guide.md` 与 4 类高泛用原型模板、显式 `SIGHUP` / `cli.ts reload` 平滑重载，以及基于隔离对象的完整故障注入验证报告。
+
+### 11.2 待拍板的开放问题（Open Questions）
+1. **首批非 HTTP 探针边界**：`command` 探针是允许受限参数化模板还是直接配置只读命令白名单？当前聚焦 macOS，如何保持探针封装简洁且不把平台命令写死进核心？
 2. **条目依赖抑制粒度**：是否仅支持单层 `dependsOn: string[]`（父条目不健康时子条目自动进入 `suppressed` / Level 0），还是需要区分软依赖与硬依赖？
 3. **无头节点的网络恢复授权边界**：在无头 Mac mini 上，哪些网络级动作允许进入 Level 1（如仅重启用户态代理进程），哪些必须永久停留在 Level 3 人工确认（如修改系统网络接口或路由配置）？
+4. **人工接管 `pause` 的默认 TTL 与在途执行处理**：默认挂牌时长设多久合适（如 `30m`），以及在目标处于 `executing` 时是否主动中断在途恢复子进程？
+5. **过期待发告警处理方式**：故障结案时对 `outbox.json` 中同 `openIncidentId` 的 `pending` 告警，是直接原地标为 `resolved`，还是成对补发「故障 + 已恢复」记录？
+6. **W1 可逆开关自动复位超时与首期清单**：网络/代理临时旁路类开关的默认自动复位超时设多少合适（如 `15–30s`），以及首期在 Mac mini 上允许暴露给 LLM 的具体 W1 开关清单。
