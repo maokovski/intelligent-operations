@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { access, mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -219,4 +219,69 @@ test("records outcome stopped when cancelled before recovery action starts", asy
   assert.equal(record.evidence.action?.uncertain, false);
   assert.equal(record.evidence.verification?.ok, false);
   assert.equal(record.evidence.reason, "action cancelled before start");
+});
+
+test("CLI handle forwards SIGINT to cancel detached recovery before late side effects", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-sigint-"));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+  const readyFile = join(dir, "ready");
+  const lateFile = join(dir, "late");
+  const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+  const code = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(readyFile)}, "1"); setTimeout(() => fs.writeFileSync(${JSON.stringify(lateFile)}, "1"), 700);`;
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [
+        {
+          name: "cli-cancel-target",
+          probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+          recovery: {
+            kind: "restart",
+            allowed: true,
+            command: `"${process.execPath}" -e ${JSON.stringify(code)}`,
+            timeoutMs: 5000,
+          },
+          verification: { attempts: 1, delayMs: 1 },
+        },
+      ],
+    }),
+  );
+
+  const cli = spawn(process.execPath, [cliPath, "handle", "-c", configPath, "-t", "cli-cancel-target"], {
+    env: { ...process.env, IOA_STATE_DIR: stateDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let stdout = "";
+  cli.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+
+  await waitFor(async () => {
+    try {
+      await access(readyFile);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  cli.kill("SIGINT");
+  const exitCode = await new Promise<number | null>((resolve) => {
+    cli.once("close", (codeOut) => resolve(codeOut));
+  });
+
+  assert.equal(exitCode, 1);
+  const parsed = JSON.parse(stdout) as { outcome?: string; evidence?: { action?: { uncertain?: boolean } } };
+  assert.equal(parsed.outcome, "unknown");
+  assert.equal(parsed.evidence?.action?.uncertain, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await assert.rejects(access(lateFile));
+
+  const day = new Date().toISOString().slice(0, 10);
+  const incidentLines = (await readFile(join(stateDir, "incidents", `${day}.jsonl`), "utf8")).trim().split("\n");
+  assert.equal(incidentLines.length, 1);
 });

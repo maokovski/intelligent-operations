@@ -70,9 +70,18 @@ async function main(argv: string[]): Promise<number> {
       return result.ok ? 0 : 1;
     }
 
-    const record = await handleTarget(target);
-    process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
-    return record.outcome === "escalated" || record.outcome === "unknown" ? 1 : 0;
+    const controller = new AbortController();
+    const onSignal = () => controller.abort();
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    try {
+      const record = await handleTarget(target, { signal: controller.signal });
+      process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
+      return record.outcome === "escalated" || record.outcome === "unknown" ? 1 : 0;
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
   }
 
   process.stderr.write(`unknown command: ${command}\n`);
