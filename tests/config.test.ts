@@ -84,3 +84,61 @@ test("loads valid configuration JSON from disk", async () => {
   const cfg = await loadConfig(file);
   assert.equal(cfg.targets[0]?.name, "disk-svc");
 });
+
+test("validates policy defaults, escalateOn deduplication, and invalid policy values", () => {
+  const cfg = validateConfig({
+    targets: [
+      {
+        name: "policy-svc",
+        probe: { url: "http://127.0.0.1:8080/health" },
+        policy: {
+          severity: "critical",
+          priority: "P0",
+          handler: "observe",
+          escalateOn: ["unknown", "unknown", "escalated"],
+        },
+      },
+    ],
+  });
+
+  assert.deepEqual(cfg.targets[0]?.policy, {
+    severity: "critical",
+    priority: "P0",
+    handler: "observe",
+    escalateOn: ["unknown", "escalated"],
+  });
+
+  const invalidPolicies: unknown[] = [
+    "bad",
+    { severity: "urgent" },
+    { priority: "P9" },
+    { handler: "auto-magic" },
+    { escalateOn: "escalated" },
+    { escalateOn: ["recovered"] },
+  ];
+
+  const localAgentCfg = validateConfig({
+    targets: [
+      {
+        name: "local-agent-svc",
+        probe: { url: "http://127.0.0.1:8080/health" },
+        policy: { handler: "local-agent" },
+      },
+    ],
+  });
+  assert.equal(localAgentCfg.targets[0]?.policy?.handler, "local-agent");
+
+  for (const policy of invalidPolicies) {
+    assert.throws(() =>
+      validateConfig({
+        targets: [
+          {
+            name: "svc",
+            probe: { url: "http://127.0.0.1:8080/health" },
+            policy,
+          },
+        ],
+      }),
+    );
+  }
+});

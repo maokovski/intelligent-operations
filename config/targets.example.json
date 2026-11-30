@@ -23,6 +23,12 @@
         "cooldownMs": 60000,
         "maxAttempts": 3,
         "windowMs": 600000
+      },
+      "policy": {
+        "severity": "medium",
+        "priority": "P2",
+        "handler": "deterministic",
+        "escalateOn": ["escalated", "unknown"]
       }
     }
   ]

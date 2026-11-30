@@ -5,14 +5,20 @@ import { probe } from "../monitor/probe.ts";
 import { deterministicRecoveryHandler } from "../recovery/deterministic.ts";
 import type {
   ActionExecutor,
+  AlertNotifier,
+  EscalateOutcome,
+  HandlerPolicy,
   IncidentRecord,
   ProbeFn,
   RecoveryHandler,
+  RouterFn,
   TargetConfig,
   TargetState,
 } from "../types.ts";
+import { createAlertRecord, createFileAlertNotifier } from "../verification/notifier.ts";
 import { verifyRecovery } from "../verification/verify.ts";
 import { classifyEvent } from "./classifier.ts";
+import { routeIncident } from "./router.ts";
 import {
   acquireTargetLock,
   DEFAULT_STALE_LOCK_MS,
@@ -29,9 +35,14 @@ export type HandleOptions = {
   persist?: boolean;
   executor?: ActionExecutor;
   recoveryHandler?: RecoveryHandler;
+  handlers?: Partial<Record<HandlerPolicy, RecoveryHandler>>;
+  router?: RouterFn;
+  notifier?: AlertNotifier;
   signal?: AbortSignal;
   now?: () => number;
 };
+
+const DEFAULT_ESCALATE_ON: readonly EscalateOutcome[] = ["escalated", "unknown"];
 
 function computeStaleLockMs(target: TargetConfig): number {
   const probeTimeoutMs = target.probe.timeoutMs ?? 3000;
@@ -54,10 +65,28 @@ function compactClassification(classification: ReturnType<typeof classifyEvent>)
   };
 }
 
+function shouldEnqueueAlert(target: TargetConfig, outcome: IncidentRecord["outcome"]): boolean {
+  if (outcome !== "escalated" && outcome !== "unknown") {
+    return false;
+  }
+  const escalateOn = target.policy?.escalateOn ?? DEFAULT_ESCALATE_ON;
+  return escalateOn.includes(outcome);
+}
+
+function resolveHandler(route: HandlerPolicy, options: HandleOptions): RecoveryHandler | undefined {
+  if (route === "deterministic") {
+    return options.handlers?.deterministic ?? options.recoveryHandler ?? deterministicRecoveryHandler;
+  }
+  if (route === "local-agent") {
+    return options.handlers?.["local-agent"];
+  }
+  return undefined;
+}
+
 /**
  * Incident handling loop: acquires per-target lock first, probes the target,
- * evaluates guardrails, persists in-flight state prior to side-effectful recovery,
- * executes authorized recovery if confirmed, and verifies health independently.
+ * evaluates guardrails, routes confirmed incidents via extensible router &
+ * handler registry, verifies health independently, and queues offline alerts.
  */
 export async function handleTarget(target: TargetConfig, options: HandleOptions = {}): Promise<IncidentRecord> {
   const probeOnce = options.probeImpl ?? probe;
@@ -97,6 +126,15 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
     const finish = async (): Promise<IncidentRecord> => {
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
+      if (shouldEnqueueAlert(target, record.outcome) && (persist || options.notifier !== undefined)) {
+        const notifier = options.notifier ?? createFileAlertNotifier(stateDir);
+        const alert = createAlertRecord(record, {
+          severity: record.evidence.route?.severity ?? target.policy?.severity ?? "medium",
+          priority: record.evidence.route?.priority ?? target.policy?.priority ?? "P2",
+        });
+        await notifier.enqueue(alert);
+        record.evidence.alertId = alert.id;
+      }
       if (persist) {
         await appendIncident(record, stateDir);
       }
@@ -113,7 +151,8 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
     const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
-    record.evidence.classification = compactClassification(classification);
+    const compactClass = compactClassification(classification);
+    record.evidence.classification = compactClass;
 
     if (classification.decision === "healthy") {
       record.outcome = "healthy";
@@ -149,9 +188,38 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       return await finish();
     }
 
-    if (target.recovery?.allowed !== true) {
+    const router = options.router ?? routeIncident;
+    const route = router(target, { state, classification: compactClass });
+    record.evidence.route = route;
+
+    if (route.route === "observe") {
+      record.outcome = "stopped";
+      record.evidence.reason = route.reason;
+      await saveNext({
+        ...classification.nextState,
+        lifecycle: "suspected",
+        openIncidentId,
+        lastOutcome: "stopped",
+      });
+      return await finish();
+    }
+
+    if (route.route === "escalate") {
       record.outcome = "escalated";
-      record.evidence.reason = "no authorized recovery action";
+      record.evidence.reason = route.reason;
+      await saveNext({
+        ...classification.nextState,
+        lifecycle: "escalated",
+        openIncidentId,
+        lastOutcome: "escalated",
+      });
+      return await finish();
+    }
+
+    const recoveryHandler = resolveHandler(route.route, options);
+    if (recoveryHandler === undefined) {
+      record.outcome = "escalated";
+      record.evidence.reason = `no recovery handler registered for route: ${route.route}`;
       await saveNext({
         ...classification.nextState,
         lifecycle: "escalated",
@@ -162,11 +230,10 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     }
 
     const executor = options.executor ?? defaultActionExecutor;
-    const recoveryHandler = options.recoveryHandler ?? deterministicRecoveryHandler;
     record.evidence.handler = recoveryHandler.name;
 
-    // Persist an in-flight unknown marker before invoking side-effectful recovery so
-    // a crash or forced kill cannot trigger a blind retry on the next cycle.
+    // Persist an in-flight unknown marker before invoking recovery so a crash or
+    // forced kill cannot trigger a blind retry on the next cycle.
     const preAttemptIso = new Date(options.now?.() ?? Date.now()).toISOString();
     const preAttemptTimestamps = [...classification.nextState.attemptTimestamps, preAttemptIso];
     await saveNext({
@@ -181,8 +248,12 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     let result;
     try {
       result = await recoveryHandler.recover({
+        incidentId: openIncidentId,
         target,
         initialProbe,
+        state,
+        classification: compactClass,
+        route,
         executor,
         signal: options.signal,
       });

@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { handleTarget } from "../src/supervisor/handle.ts";
 import type { TargetConfig } from "../src/types.ts";
+import { readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, httpHealthy, waitFor } from "./helpers.ts";
 
 const servicePath = fileURLToPath(new URL("./fixtures/service.mjs", import.meta.url));
@@ -682,4 +683,225 @@ test("guardrails: non-attempted escalation does not get masked as stopped by coo
   now += 5000;
   const second = await handleTarget(target, { stateDir, probeImpl, now: () => now });
   assert.equal(second.outcome, "escalated");
+});
+
+test("policy observe stops without running recovery or enqueueing alerts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-policy-observe-"));
+  const stateDir = join(dir, "state");
+  let execCalls = 0;
+  const target: TargetConfig = {
+    name: "observe-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    policy: { severity: "critical", priority: "P0", handler: "observe" },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+    executor: {
+      execute: async () => {
+        execCalls += 1;
+        return {
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          stdout: "",
+          stderr: "",
+          durationMs: 1,
+          at: new Date().toISOString(),
+          uncertain: false,
+        };
+      },
+    },
+  });
+
+  assert.equal(execCalls, 0);
+  assert.equal(record.outcome, "stopped");
+  assert.equal(record.evidence.route?.route, "observe");
+  assert.equal(record.evidence.alertId, undefined);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+});
+
+test("policy escalate skips authorized restart and queues offline alert linked by alertId", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-policy-escalate-"));
+  const stateDir = join(dir, "state");
+  let execCalls = 0;
+  const target: TargetConfig = {
+    name: "escalate-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    policy: { severity: "high", priority: "P1", handler: "escalate" },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+    executor: {
+      execute: async () => {
+        execCalls += 1;
+        return {
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          stdout: "",
+          stderr: "",
+          durationMs: 1,
+          at: new Date().toISOString(),
+          uncertain: false,
+        };
+      },
+    },
+  });
+
+  assert.equal(execCalls, 0);
+  assert.equal(record.outcome, "escalated");
+  assert.equal(record.evidence.route?.route, "escalate");
+  assert.ok(typeof record.evidence.alertId === "string");
+
+  const alerts = await readPendingAlerts(stateDir);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]?.id, record.evidence.alertId);
+  assert.equal(alerts[0]?.severity, "high");
+  assert.equal(alerts[0]?.priority, "P1");
+
+  const day = record.startedAt.slice(0, 10);
+  const stored = JSON.parse((await readFile(join(stateDir, "incidents", `${day}.jsonl`), "utf8")).trim()) as {
+    evidence?: { alertId?: string };
+  };
+  assert.equal(stored.evidence?.alertId, record.evidence.alertId);
+});
+
+test("policy escalateOn empty suppresses alert outbox on failed deterministic recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-policy-suppress-"));
+  const stateDir = join(dir, "state");
+  const target: TargetConfig = {
+    name: "quiet-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "false" },
+    verification: { attempts: 1, delayMs: 1 },
+    policy: { severity: "low", priority: "P3", handler: "deterministic", escalateOn: [] },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+  });
+
+  assert.equal(record.outcome, "escalated");
+  assert.equal(record.evidence.alertId, undefined);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+});
+
+test("local-agent policy degrades cleanly when no handler is registered", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-local-agent-unregistered-"));
+  const stateDir = join(dir, "state");
+  const target: TargetConfig = {
+    name: "unregistered-agent-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    policy: { severity: "high", priority: "P1", handler: "local-agent" },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+  });
+
+  assert.equal(record.outcome, "escalated");
+  assert.equal(record.evidence.route?.route, "local-agent");
+  assert.equal(record.evidence.reason, "no recovery handler registered for route: local-agent");
+  assert.ok(typeof record.evidence.alertId === "string");
+});
+
+test("local-agent handler receives diagnostic context and diagnostic-only exit preserves budget", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-local-agent-diag-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+  let seenContext = false;
+  const target: TargetConfig = {
+    name: "diag-agent-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
+    policy: { severity: "medium", priority: "P2", handler: "local-agent" },
+  };
+
+  const first = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+    handlers: {
+      "local-agent": {
+        name: "mock-local-agent",
+        recover: async (ctx) => {
+          seenContext =
+            typeof ctx.incidentId === "string" &&
+            ctx.route?.route === "local-agent" &&
+            ctx.classification?.decision === "confirmed" &&
+            ctx.state?.target === "diag-agent-svc";
+          return { skippedReason: "diagnosed: disk full, manual cleanup required" };
+        },
+      },
+    },
+  });
+
+  assert.equal(seenContext, true);
+  assert.equal(first.outcome, "escalated");
+  assert.equal(first.evidence.handler, "mock-local-agent");
+  assert.equal(first.evidence.reason, "diagnosed: disk full, manual cleanup required");
+
+  // Because the diagnostic handler returned skippedReason with no write action,
+  // retry budget and unknown_guard must NOT be tripped on the next cycle.
+  now += 1000;
+  const second = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+    handlers: {
+      "local-agent": {
+        name: "mock-local-agent",
+        recover: async () => ({ skippedReason: "still awaiting manual cleanup" }),
+      },
+    },
+  });
+  assert.equal(second.evidence.classification?.decision, "confirmed");
+  assert.equal(second.evidence.classification?.attemptsInWindow, 0);
+});
+
+test("supports injectable router override for dynamic routing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-custom-router-"));
+  const stateDir = join(dir, "state");
+  const target: TargetConfig = {
+    name: "custom-routed-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+
+  let verifyOk = false;
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => {
+      const ok = verifyOk;
+      verifyOk = true;
+      return { ok, latencyMs: 1, at: new Date().toISOString() };
+    },
+    router: () => ({
+      route: "local-agent",
+      severity: "high",
+      priority: "P1",
+      reason: "custom router selected local-agent",
+    }),
+    handlers: {
+      "local-agent": {
+        name: "custom-agent",
+        recover: async (ctx) => ({
+          action: await ctx.executor.execute(ctx.target, { signal: ctx.signal }),
+        }),
+      },
+    },
+  });
+
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.route?.route, "local-agent");
+  assert.equal(record.evidence.handler, "custom-agent");
 });
