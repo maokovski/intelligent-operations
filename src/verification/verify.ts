@@ -61,7 +61,9 @@ export async function verifyRecovery(
     if (attempt < attempts) {
       await sleep(delayMs, options.signal);
       if (isAborted(options.signal)) {
-        return { ok: false, attempts: observed.length, at: new Date().toISOString(), observed };
+        const finalResult = await probeFn(target, { signal: options.signal });
+        observed.push(finalResult);
+        return { ok: finalResult.ok, attempts: observed.length, at: new Date().toISOString(), observed };
       }
     }
   }

@@ -310,7 +310,40 @@ test("bounds verification retries promptly when aborted during verification dela
 
   assert.equal(record.outcome, "escalated");
   assert.equal(record.evidence.verification?.ok, false);
-  assert.ok(probeCount <= 2);
+  assert.ok(probeCount <= 3);
+  assert.ok(elapsedMs < 1500, `expected bounded verification under 1500ms, got ${elapsedMs}ms`);
+});
+
+test("performs final observation and marks recovered when health recovers before abort during verify delay", async () => {
+  const controller = new AbortController();
+  let healthy = false;
+  let verifyCalls = 0;
+  const target: TargetConfig = {
+    name: "recover-during-verify-delay",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 10, delayMs: 5000 },
+  };
+
+  setTimeout(() => {
+    healthy = true;
+    controller.abort();
+  }, 60);
+
+  const started = Date.now();
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async () => {
+      verifyCalls += 1;
+      return { ok: healthy, latencyMs: 1, at: new Date().toISOString() };
+    },
+  });
+  const elapsedMs = Date.now() - started;
+
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.verification?.ok, true);
+  assert.equal(verifyCalls, 3);
   assert.ok(elapsedMs < 1500, `expected bounded verification under 1500ms, got ${elapsedMs}ms`);
 });
 
