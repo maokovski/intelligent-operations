@@ -105,6 +105,12 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
     ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
     ...(input.state.lastUnknownAt !== undefined ? { lastUnknownAt: input.state.lastUnknownAt } : {}),
     ...(input.state.lastOutcome !== undefined ? { lastOutcome: input.state.lastOutcome } : {}),
+    ...(input.state.lastAlertedIncidentId !== undefined
+      ? { lastAlertedIncidentId: input.state.lastAlertedIncidentId }
+      : {}),
+    ...(input.state.lastAlertedOutcome !== undefined
+      ? { lastAlertedOutcome: input.state.lastAlertedOutcome }
+      : {}),
   };
 
   return {

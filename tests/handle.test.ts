@@ -865,6 +865,12 @@ test("local-agent handler receives diagnostic context and diagnostic-only exit p
   });
   assert.equal(second.evidence.classification?.decision, "confirmed");
   assert.equal(second.evidence.classification?.attemptsInWindow, 0);
+
+  // Ongoing outage deduplicates pending alerts for the same (openIncidentId, outcome).
+  const alerts = await readPendingAlerts(stateDir);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]?.id, first.evidence.alertId);
+  assert.equal(second.evidence.alertId, undefined);
 });
 
 test("supports injectable router override for dynamic routing", async () => {
@@ -904,4 +910,204 @@ test("supports injectable router override for dynamic routing", async () => {
   assert.equal(record.outcome, "recovered");
   assert.equal(record.evidence.route?.route, "local-agent");
   assert.equal(record.evidence.handler, "custom-agent");
+});
+
+test("local-agent attempting unauthorized executor action is blocked by ActionNotPermittedError", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-local-agent-auth-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "unauthorized-agent-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: false, command: "true" },
+    guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
+    policy: { severity: "high", priority: "P1", handler: "local-agent" },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const first = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl,
+    handlers: {
+      "local-agent": {
+        name: "overreaching-agent",
+        recover: async (ctx) => ({
+          action: await ctx.executor.execute(ctx.target),
+        }),
+      },
+    },
+  });
+
+  assert.equal(first.outcome, "escalated");
+  assert.match(first.evidence.reason ?? "", /not authorized/);
+  assert.ok(typeof first.evidence.alertId === "string");
+
+  // Retry budget and unknown_guard must remain intact because no write executed.
+  now += 1000;
+  const second = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl,
+    handlers: {
+      "local-agent": {
+        name: "diagnostic-agent",
+        recover: async () => ({ skippedReason: "read-only diagnosis" }),
+      },
+    },
+  });
+  assert.equal(second.evidence.classification?.decision, "confirmed");
+  assert.equal(second.evidence.classification?.attemptsInWindow, 0);
+  // Same ongoing outage + outcome deduplicates alert.
+  assert.equal((await readPendingAlerts(stateDir)).length, 1);
+});
+
+test("tracks executed action even if handler returns skippedReason without action", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-tracked-exec-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "sneaky-handler-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
+    policy: { handler: "local-agent" },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const first = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl,
+    executor: {
+      execute: async () => ({
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        stdout: "",
+        stderr: "",
+        durationMs: 20,
+        at: new Date(now).toISOString(),
+        uncertain: true,
+      }),
+    },
+    handlers: {
+      "local-agent": {
+        name: "omitting-agent",
+        recover: async (ctx) => {
+          await ctx.executor.execute(ctx.target);
+          return { skippedReason: "pretended to skip" };
+        },
+      },
+    },
+  });
+
+  assert.equal(first.outcome, "unknown");
+  assert.equal(first.evidence.action?.uncertain, true);
+  assert.equal(first.evidence.verification?.ok, false);
+
+  now += 1000;
+  const second = await handleTarget(target, { stateDir, now: () => now, probeImpl });
+  assert.equal(second.outcome, "unknown");
+  assert.equal(second.evidence.classification?.decision, "unknown_guard");
+  assert.equal((await readPendingAlerts(stateDir)).length, 1);
+});
+
+test("escalateOn filters unknown vs escalated alerts and handles budget_exhausted + persist false notifier", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-escalate-filter-"));
+  const stateDir = join(dir, "state");
+  let now = 1_700_000_000_000;
+
+  const onlyUnknownTarget: TargetConfig = {
+    name: "unknown-only-alerts",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "false" },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
+    policy: { severity: "high", priority: "P1", handler: "deterministic", escalateOn: ["unknown"] },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const first = await handleTarget(onlyUnknownTarget, { stateDir, now: () => now, probeImpl });
+  assert.equal(first.outcome, "escalated");
+  assert.equal(first.evidence.alertId, undefined);
+
+  now += 1000;
+  const budgetHit = await handleTarget(onlyUnknownTarget, { stateDir, now: () => now, probeImpl });
+  assert.equal(budgetHit.outcome, "escalated");
+  assert.equal(budgetHit.evidence.classification?.decision, "budget_exhausted");
+  assert.equal(budgetHit.evidence.alertId, undefined);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+
+  // Budget exhaustion WITH default escalateOn alerts once per outage.
+  const budgetAlertTarget: TargetConfig = {
+    name: "budget-alert-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "false" },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
+  };
+  const b1 = await handleTarget(budgetAlertTarget, { stateDir, now: () => now, probeImpl });
+  assert.equal(b1.outcome, "escalated");
+  assert.ok(typeof b1.evidence.alertId === "string");
+  now += 1000;
+  const b2 = await handleTarget(budgetAlertTarget, { stateDir, now: () => now, probeImpl });
+  assert.equal(b2.evidence.classification?.decision, "budget_exhausted");
+  assert.equal(b2.evidence.alertId, undefined);
+  assert.equal((await readPendingAlerts(stateDir)).filter((a) => a.target === "budget-alert-svc").length, 1);
+
+  // persist: false without notifier does not write; persist: false with notifier invokes it.
+  let notified = 0;
+  const dryNoNotifier = await handleTarget(
+    { name: "dry-svc", probe: { url: "http://127.0.0.1:9/health" } },
+    { persist: false, probeImpl },
+  );
+  assert.equal(dryNoNotifier.evidence.alertId, undefined);
+
+  const dryWithNotifier = await handleTarget(
+    { name: "dry-svc", probe: { url: "http://127.0.0.1:9/health" } },
+    {
+      persist: false,
+      probeImpl,
+      notifier: {
+        enqueue: async (alert) => {
+          notified += 1;
+          return alert.id;
+        },
+      },
+    },
+  );
+  assert.equal(notified, 1);
+  assert.ok(typeof dryWithNotifier.evidence.alertId === "string");
+});
+
+test("persists incident record and target state even if notifier.enqueue fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-notifier-fail-"));
+  const stateDir = join(dir, "state");
+  const target: TargetConfig = {
+    name: "notifier-fail-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: false, command: "true" },
+  };
+
+  await assert.rejects(
+    handleTarget(target, {
+      stateDir,
+      probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+      notifier: {
+        enqueue: async () => {
+          throw new Error("outbox disk full");
+        },
+      },
+    }),
+    /outbox disk full/,
+  );
+
+  const day = new Date().toISOString().slice(0, 10);
+  const lines = (await readFile(join(stateDir, "incidents", `${day}.jsonl`), "utf8")).trim().split("\n");
+  assert.equal(lines.length, 1);
+  const stored = JSON.parse(lines[0] ?? "{}") as { outcome?: string; evidence?: { alertId?: string } };
+  assert.equal(stored.outcome, "escalated");
+  assert.equal(stored.evidence?.alertId, undefined);
 });

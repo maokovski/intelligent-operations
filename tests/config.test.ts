@@ -110,12 +110,30 @@ test("validates policy defaults, escalateOn deduplication, and invalid policy va
 
   const invalidPolicies: unknown[] = [
     "bad",
+    { severity: null },
+    { priority: null },
+    { handler: null },
     { severity: "urgent" },
     { priority: "P9" },
     { handler: "auto-magic" },
     { escalateOn: "escalated" },
     { escalateOn: ["recovered"] },
   ];
+
+  const defaultPolicyCfg = validateConfig({
+    targets: [
+      {
+        name: "default-policy-svc",
+        probe: { url: "http://127.0.0.1:8080/health" },
+        policy: {},
+      },
+    ],
+  });
+  assert.deepEqual(defaultPolicyCfg.targets[0]?.policy, {
+    severity: "medium",
+    priority: "P2",
+    handler: "deterministic",
+  });
 
   const localAgentCfg = validateConfig({
     targets: [

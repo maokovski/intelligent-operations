@@ -2,14 +2,18 @@ import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { defaultStateDir } from "../incidents/store.ts";
-import type { AlertNotifier, AlertRecord, IncidentRecord, Priority, Severity } from "../types.ts";
+import type { AlertNotifier, AlertRecord, IncidentOutcome, IncidentRecord, Priority, Severity } from "../types.ts";
+
+const VALID_SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info"]);
+const VALID_PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
+const VALID_OUTCOMES = new Set<IncidentOutcome>(["healthy", "stopped", "recovered", "escalated", "unknown"]);
 
 function alertsFilePath(stateDir: string): string {
   return join(stateDir, "alerts", "pending.jsonl");
 }
 
 function isEnoent(error: unknown): boolean {
-  return (error as { code?: unknown }).code === "ENOENT";
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT";
 }
 
 function isValidAlertRecord(value: unknown): value is AlertRecord {
@@ -22,8 +26,11 @@ function isValidAlertRecord(value: unknown): value is AlertRecord {
     typeof candidate.incidentId === "string" &&
     typeof candidate.target === "string" &&
     typeof candidate.severity === "string" &&
+    VALID_SEVERITIES.has(candidate.severity as Severity) &&
     typeof candidate.priority === "string" &&
+    VALID_PRIORITIES.has(candidate.priority as Priority) &&
     typeof candidate.outcome === "string" &&
+    VALID_OUTCOMES.has(candidate.outcome as IncidentOutcome) &&
     typeof candidate.reason === "string" &&
     typeof candidate.createdAt === "string" &&
     candidate.status === "pending"
@@ -32,11 +39,11 @@ function isValidAlertRecord(value: unknown): value is AlertRecord {
 
 export function createAlertRecord(
   record: IncidentRecord,
-  meta: { severity: Severity; priority: Priority },
+  meta: { severity: Severity; priority: Priority; incidentId?: string },
 ): AlertRecord {
   return {
     id: randomUUID(),
-    incidentId: record.id,
+    incidentId: meta.incidentId ?? record.id,
     target: record.target,
     severity: meta.severity,
     priority: meta.priority,

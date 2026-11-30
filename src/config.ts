@@ -149,15 +149,15 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (!isRecord(policy)) {
       throw new Error(`${where}.policy must be an object`);
     }
-    const severity = policy.severity ?? "medium";
+    const severity = policy.severity === undefined ? "medium" : policy.severity;
     if (typeof severity !== "string" || !SEVERITIES.has(severity as Severity)) {
       throw new Error(`${where}.policy.severity must be one of critical, high, medium, low, info`);
     }
-    const priority = policy.priority ?? "P2";
+    const priority = policy.priority === undefined ? "P2" : policy.priority;
     if (typeof priority !== "string" || !PRIORITIES.has(priority as Priority)) {
       throw new Error(`${where}.policy.priority must be one of P0, P1, P2, P3, P4`);
     }
-    const handler = policy.handler ?? "deterministic";
+    const handler = policy.handler === undefined ? "deterministic" : policy.handler;
     if (typeof handler !== "string" || !HANDLERS.has(handler as HandlerPolicy)) {
       throw new Error(
         `${where}.policy.handler must be one of observe, deterministic, local-agent, escalate`,

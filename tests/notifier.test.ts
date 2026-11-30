@@ -26,6 +26,9 @@ test("enqueues pending alerts offline and ignores malformed trailing lines", asy
   const file = await enqueueAlert(alert, stateDir);
 
   await writeFile(file, "{broken-line\n", { flag: "a", encoding: "utf8" });
+  await writeFile(file, `${JSON.stringify({ ...alert, status: "sent" })}\n`, { flag: "a", encoding: "utf8" });
+  await writeFile(file, `${JSON.stringify({ ...alert, severity: "urgent" })}\n`, { flag: "a", encoding: "utf8" });
+  await writeFile(file, `${JSON.stringify({ id: "missing-fields" })}\n`, { flag: "a", encoding: "utf8" });
 
   const pending = await readPendingAlerts(stateDir);
   assert.equal(pending.length, 1);

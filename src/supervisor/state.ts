@@ -88,6 +88,10 @@ function isValidTargetState(value: unknown): value is TargetState {
     isOptionalString(candidate.cooldownUntil) &&
     isOptionalString(candidate.lastUnknownAt) &&
     isOptionalString(candidate.lastProbeAt) &&
+    isOptionalString(candidate.lastAlertedIncidentId) &&
+    (candidate.lastAlertedOutcome === undefined ||
+      candidate.lastAlertedOutcome === "escalated" ||
+      candidate.lastAlertedOutcome === "unknown") &&
     (candidate.lastOutcome === undefined ||
       (typeof candidate.lastOutcome === "string" &&
         VALID_OUTCOMES.has(candidate.lastOutcome as IncidentOutcome))) &&

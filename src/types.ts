@@ -117,6 +117,8 @@ export type TargetState = {
   lastUnknownAt?: string;
   lastProbeAt?: string;
   lastOutcome?: IncidentOutcome;
+  lastAlertedIncidentId?: string;
+  lastAlertedOutcome?: EscalateOutcome;
   updatedAt: string;
 };
 
