@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { classifyEvent } from "../src/supervisor/classifier.ts";
+import { initialTargetState } from "../src/supervisor/state.ts";
+import type { ProbeEvent, TargetConfig } from "../src/types.ts";
+
+function buildTarget(guardrails?: TargetConfig["guardrails"]): TargetConfig {
+  return {
+    name: "classifier-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    guardrails,
+  };
+}
+
+function probeResult(ok: boolean, nowMs: number): ProbeEvent {
+  return {
+    ok,
+    status: ok ? 200 : 503,
+    latencyMs: 1,
+    at: new Date(nowMs).toISOString(),
+  };
+}
+
+test("debounces transient failures until confirmFailures is reached and resets on healthy", () => {
+  const target = buildTarget({ confirmFailures: 2 });
+  const t0 = 1_700_000_000_000;
+  const s0 = initialTargetState(target.name, new Date(t0).toISOString());
+
+  const firstFail = classifyEvent({ target, state: s0, probe: probeResult(false, t0 + 1000), nowMs: t0 + 1000 });
+  assert.equal(firstFail.decision, "suspected");
+  assert.equal(firstFail.consecutiveFailures, 1);
+  assert.equal(firstFail.nextState.lifecycle, "suspected");
+
+  const recovered = classifyEvent({
+    target,
+    state: firstFail.nextState,
+    probe: probeResult(true, t0 + 2000),
+    nowMs: t0 + 2000,
+  });
+  assert.equal(recovered.decision, "healthy");
+  assert.equal(recovered.consecutiveFailures, 0);
+  assert.equal(recovered.nextState.lifecycle, "idle");
+
+  const fail1 = classifyEvent({
+    target,
+    state: recovered.nextState,
+    probe: probeResult(false, t0 + 3000),
+    nowMs: t0 + 3000,
+  });
+  assert.equal(fail1.decision, "suspected");
+
+  const fail2 = classifyEvent({
+    target,
+    state: fail1.nextState,
+    probe: probeResult(false, t0 + 4000),
+    nowMs: t0 + 4000,
+  });
+  assert.equal(fail2.decision, "confirmed");
+  assert.equal(fail2.consecutiveFailures, 2);
+  assert.equal(fail2.nextState.lifecycle, "routing");
+});
+
+test("suppresses flapping restarts during active cooldown even after a brief healthy probe", () => {
+  const target = buildTarget({ confirmFailures: 1, cooldownMs: 60_000 });
+  const t0 = 1_700_000_000_000;
+  const stateWithCooldown = {
+    ...initialTargetState(target.name, new Date(t0).toISOString()),
+    lifecycle: "cooldown" as const,
+    cooldownUntil: new Date(t0 + 60_000).toISOString(),
+  };
+
+  const briefHealthy = classifyEvent({
+    target,
+    state: stateWithCooldown,
+    probe: probeResult(true, t0 + 5000),
+    nowMs: t0 + 5000,
+  });
+  assert.equal(briefHealthy.decision, "healthy");
+  assert.equal(briefHealthy.nextState.cooldownUntil, stateWithCooldown.cooldownUntil);
+
+  const flappedDown = classifyEvent({
+    target,
+    state: briefHealthy.nextState,
+    probe: probeResult(false, t0 + 10_000),
+    nowMs: t0 + 10_000,
+  });
+  assert.equal(flappedDown.decision, "cooldown");
+  assert.equal(flappedDown.nextState.lifecycle, "cooldown");
+
+  const afterCooldown = classifyEvent({
+    target,
+    state: flappedDown.nextState,
+    probe: probeResult(false, t0 + 61_000),
+    nowMs: t0 + 61_000,
+  });
+  assert.equal(afterCooldown.decision, "confirmed");
+  assert.equal(afterCooldown.nextState.cooldownUntil, undefined);
+});
+
+test("enforces sliding-window retry budget and expires old attempts", () => {
+  const target = buildTarget({ confirmFailures: 1, maxAttempts: 2, windowMs: 10_000 });
+  const t0 = 1_700_000_000_000;
+  const state = {
+    ...initialTargetState(target.name, new Date(t0).toISOString()),
+    attemptTimestamps: [new Date(t0 - 8000).toISOString(), new Date(t0 - 2000).toISOString()],
+  };
+
+  const exhausted = classifyEvent({ target, state, probe: probeResult(false, t0), nowMs: t0 });
+  assert.equal(exhausted.decision, "budget_exhausted");
+  assert.equal(exhausted.attemptsInWindow, 2);
+
+  const later = t0 + 3000; // t0 - 8000 is now 11_000ms old -> pruned
+  const allowed = classifyEvent({ target, state, probe: probeResult(false, later), nowMs: later });
+  assert.equal(allowed.decision, "confirmed");
+  assert.equal(allowed.attemptsInWindow, 1);
+});
+
+test("blocks retries on unknown_guard until a healthy probe clears lastUnknownAt", () => {
+  const target = buildTarget({ confirmFailures: 1 });
+  const t0 = 1_700_000_000_000;
+  const unknownState = {
+    ...initialTargetState(target.name, new Date(t0).toISOString()),
+    lifecycle: "escalated" as const,
+    lastUnknownAt: new Date(t0).toISOString(),
+    openIncidentId: "inc-1",
+  };
+
+  const blocked = classifyEvent({
+    target,
+    state: unknownState,
+    probe: probeResult(false, t0 + 1000),
+    nowMs: t0 + 1000,
+  });
+  assert.equal(blocked.decision, "unknown_guard");
+  assert.equal(blocked.openIncidentId, "inc-1");
+
+  const cleared = classifyEvent({
+    target,
+    state: blocked.nextState,
+    probe: probeResult(true, t0 + 2000),
+    nowMs: t0 + 2000,
+  });
+  assert.equal(cleared.decision, "healthy");
+  assert.equal(cleared.nextState.lastUnknownAt, undefined);
+  assert.equal(cleared.nextState.openIncidentId, undefined);
+});
