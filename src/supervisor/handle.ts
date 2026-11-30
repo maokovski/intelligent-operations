@@ -37,7 +37,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     startedAt,
     endedAt: "",
     outcome: "healthy",
-    evidence: { initialProbe: await probeOnce(target) },
+    evidence: { initialProbe: await probeOnce(target, { signal: options.signal }) },
   };
 
   const finish = async (): Promise<IncidentRecord> => {

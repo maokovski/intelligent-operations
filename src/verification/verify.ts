@@ -31,7 +31,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * Independent verification. It never reads the action result; it only trusts
  * fresh probe evidence gathered after the action returned. When cancelled, it
- * performs at most one final observation without waiting through retry delays.
+ * performs one final independently bounded observation before returning.
  */
 export async function verifyRecovery(
   target: TargetConfig,
@@ -44,21 +44,27 @@ export async function verifyRecovery(
   const observed: ProbeEvent[] = [];
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const abortedBeforeProbe = isAborted(options.signal);
     const result = await probeFn(target, { signal: options.signal });
     observed.push(result);
     if (result.ok) {
-      return { ok: true, attempts: attempt, at: new Date().toISOString(), observed };
+      return { ok: true, attempts: observed.length, at: new Date().toISOString(), observed };
+    }
+    if (abortedBeforeProbe) {
+      return { ok: false, attempts: observed.length, at: new Date().toISOString(), observed };
     }
     if (isAborted(options.signal)) {
-      return { ok: false, attempts: attempt, at: new Date().toISOString(), observed };
+      const finalResult = await probeFn(target, { signal: options.signal });
+      observed.push(finalResult);
+      return { ok: finalResult.ok, attempts: observed.length, at: new Date().toISOString(), observed };
     }
     if (attempt < attempts) {
       await sleep(delayMs, options.signal);
       if (isAborted(options.signal)) {
-        return { ok: false, attempts: attempt, at: new Date().toISOString(), observed };
+        return { ok: false, attempts: observed.length, at: new Date().toISOString(), observed };
       }
     }
   }
 
-  return { ok: false, attempts, at: new Date().toISOString(), observed };
+  return { ok: false, attempts: observed.length, at: new Date().toISOString(), observed };
 }

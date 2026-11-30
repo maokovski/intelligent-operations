@@ -313,3 +313,40 @@ test("bounds verification retries promptly when aborted during verification dela
   assert.ok(probeCount <= 2);
   assert.ok(elapsedMs < 1500, `expected bounded verification under 1500ms, got ${elapsedMs}ms`);
 });
+
+test("forwards signal to initial probe and performs final observation if verify probe aborts", async () => {
+  const controller = new AbortController();
+  let initialSignalSeen = false;
+  let verifyCalls = 0;
+  const target: TargetConfig = {
+    name: "abort-during-verify-probe",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 5000 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 3, delayMs: 1000 },
+  };
+
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async (_t, probeOpts) => {
+      if (verifyCalls === 0 && !initialSignalSeen) {
+        initialSignalSeen = probeOpts?.signal === controller.signal;
+        verifyCalls = 1;
+        return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "down" };
+      }
+      if (verifyCalls === 1) {
+        verifyCalls = 2;
+        controller.abort();
+        return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "AbortError: aborted" };
+      }
+      verifyCalls += 1;
+      return { ok: true, status: 200, latencyMs: 1, at: new Date().toISOString() };
+    },
+  });
+
+  assert.equal(initialSignalSeen, true);
+  assert.equal(verifyCalls, 3);
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.verification?.ok, true);
+  assert.equal(record.evidence.verification?.attempts, 2);
+});
