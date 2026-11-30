@@ -4,15 +4,22 @@ import { appendIncident, defaultStateDir } from "../incidents/store.ts";
 import { probe } from "../monitor/probe.ts";
 import { deterministicRecoveryHandler } from "../recovery/deterministic.ts";
 import type {
+  ActionEvent,
   ActionExecutor,
+  AlertNotifier,
+  EscalateOutcome,
+  HandlerPolicy,
   IncidentRecord,
   ProbeFn,
   RecoveryHandler,
+  RouterFn,
   TargetConfig,
   TargetState,
 } from "../types.ts";
+import { createAlertRecord, createFileAlertNotifier } from "../verification/notifier.ts";
 import { verifyRecovery } from "../verification/verify.ts";
 import { classifyEvent } from "./classifier.ts";
+import { routeIncident } from "./router.ts";
 import {
   acquireTargetLock,
   DEFAULT_STALE_LOCK_MS,
@@ -29,9 +36,14 @@ export type HandleOptions = {
   persist?: boolean;
   executor?: ActionExecutor;
   recoveryHandler?: RecoveryHandler;
+  handlers?: Partial<Record<HandlerPolicy, RecoveryHandler>>;
+  router?: RouterFn;
+  notifier?: AlertNotifier;
   signal?: AbortSignal;
   now?: () => number;
 };
+
+const DEFAULT_ESCALATE_ON: readonly EscalateOutcome[] = ["escalated", "unknown"];
 
 function computeStaleLockMs(target: TargetConfig): number {
   const probeTimeoutMs = target.probe.timeoutMs ?? 3000;
@@ -54,10 +66,44 @@ function compactClassification(classification: ReturnType<typeof classifyEvent>)
   };
 }
 
+function isEscalateOutcome(outcome: IncidentRecord["outcome"]): outcome is EscalateOutcome {
+  return outcome === "escalated" || outcome === "unknown";
+}
+
+function shouldEnqueueAlert(
+  target: TargetConfig,
+  outcome: IncidentRecord["outcome"],
+  state: TargetState,
+  incidentId: string,
+): outcome is EscalateOutcome {
+  if (!isEscalateOutcome(outcome)) {
+    return false;
+  }
+  const escalateOn = target.policy?.escalateOn ?? DEFAULT_ESCALATE_ON;
+  if (!escalateOn.includes(outcome)) {
+    return false;
+  }
+  if (state.lastAlertedIncidentId === incidentId && state.lastAlertedOutcome === outcome) {
+    return false;
+  }
+  return true;
+}
+
+function resolveHandler(route: HandlerPolicy, options: HandleOptions): RecoveryHandler | undefined {
+  if (route === "deterministic") {
+    return options.handlers?.deterministic ?? options.recoveryHandler ?? deterministicRecoveryHandler;
+  }
+  if (route === "local-agent") {
+    return options.handlers?.["local-agent"];
+  }
+  return undefined;
+}
+
 /**
  * Incident handling loop: acquires per-target lock first, probes the target,
- * evaluates guardrails, persists in-flight state prior to side-effectful recovery,
- * executes authorized recovery if confirmed, and verifies health independently.
+ * evaluates guardrails, routes confirmed incidents via extensible router &
+ * handler registry, verifies health independently, and queues deduplicated
+ * offline alerts without dropping incident records if notification fails.
  */
 export async function handleTarget(target: TargetConfig, options: HandleOptions = {}): Promise<IncidentRecord> {
   const probeOnce = options.probeImpl ?? probe;
@@ -95,156 +141,242 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       evidence: { initialProbe },
     };
 
-    const finish = async (): Promise<IncidentRecord> => {
-      record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
-      if (persist) {
-        await appendIncident(record, stateDir);
-      }
-      return record;
-    };
-
-    const saveNext = async (nextState: TargetState): Promise<void> => {
-      if (persist) {
-        await saveTargetState(nextState, stateDir);
-      }
-    };
-
     const state = persist
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
     const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
-    record.evidence.classification = compactClassification(classification);
+    const compactClass = compactClassification(classification);
+    record.evidence.classification = compactClass;
+
+    const finish = async (nextState: TargetState): Promise<IncidentRecord> => {
+      record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
+      const alertIncidentId = nextState.openIncidentId ?? state.openIncidentId ?? record.id;
+      let stateToSave: TargetState =
+        record.outcome === "healthy" || record.outcome === "recovered"
+          ? nextState
+          : {
+              ...nextState,
+              ...(state.lastAlertedIncidentId !== undefined
+                ? { lastAlertedIncidentId: state.lastAlertedIncidentId }
+                : {}),
+              ...(state.lastAlertedOutcome !== undefined
+                ? { lastAlertedOutcome: state.lastAlertedOutcome }
+                : {}),
+            };
+      let alertError: unknown;
+
+      if (
+        (persist || options.notifier !== undefined) &&
+        shouldEnqueueAlert(target, record.outcome, state, alertIncidentId)
+      ) {
+        const notifier = options.notifier ?? createFileAlertNotifier(stateDir);
+        const alert = createAlertRecord(record, {
+          severity: record.evidence.route?.severity ?? target.policy?.severity ?? "medium",
+          priority: record.evidence.route?.priority ?? target.policy?.priority ?? "P2",
+          incidentId: alertIncidentId,
+        });
+        try {
+          await notifier.enqueue(alert);
+          record.evidence.alertId = alert.id;
+          stateToSave = {
+            ...stateToSave,
+            lastAlertedIncidentId: alertIncidentId,
+            lastAlertedOutcome: record.outcome,
+          };
+        } catch (error) {
+          alertError = error;
+        }
+      }
+
+      if (persist) {
+        await saveTargetState(stateToSave, stateDir);
+        await appendIncident(record, stateDir);
+      }
+
+      if (alertError !== undefined) {
+        throw alertError;
+      }
+      return record;
+    };
 
     if (classification.decision === "healthy") {
       record.outcome = "healthy";
-      await saveNext({ ...classification.nextState, lastOutcome: "healthy" });
-      return await finish();
+      return await finish({ ...classification.nextState, lastOutcome: "healthy" });
     }
 
     if (classification.decision === "suspected" || classification.decision === "cooldown") {
       record.outcome = "stopped";
       record.evidence.reason = classification.reason;
-      await saveNext({ ...classification.nextState, lastOutcome: "stopped" });
-      return await finish();
+      return await finish({ ...classification.nextState, lastOutcome: "stopped" });
     }
+
+    const openIncidentId = state.openIncidentId ?? record.id;
 
     if (classification.decision === "unknown_guard") {
       record.outcome = "unknown";
       record.evidence.reason = classification.reason;
-      await saveNext({ ...classification.nextState, lastOutcome: "unknown" });
-      return await finish();
+      return await finish({
+        ...classification.nextState,
+        openIncidentId,
+        lastOutcome: "unknown",
+      });
     }
 
-    const openIncidentId = state.openIncidentId ?? record.id;
     const cooldownMs = target.guardrails?.cooldownMs ?? 0;
 
     if (classification.decision === "budget_exhausted") {
       record.outcome = "escalated";
       record.evidence.reason = classification.reason;
-      await saveNext({
+      return await finish({
         ...classification.nextState,
         openIncidentId,
         lastOutcome: "escalated",
       });
-      return await finish();
     }
 
-    if (target.recovery?.allowed !== true) {
+    const router = options.router ?? routeIncident;
+    const route = router(target, { state, classification: compactClass });
+    record.evidence.route = route;
+
+    if (route.route === "observe") {
+      record.outcome = "stopped";
+      record.evidence.reason = route.reason;
+      return await finish({
+        ...classification.nextState,
+        lifecycle: "suspected",
+        openIncidentId,
+        lastOutcome: "stopped",
+      });
+    }
+
+    if (route.route === "escalate") {
       record.outcome = "escalated";
-      record.evidence.reason = "no authorized recovery action";
-      await saveNext({
+      record.evidence.reason = route.reason;
+      return await finish({
         ...classification.nextState,
         lifecycle: "escalated",
         openIncidentId,
         lastOutcome: "escalated",
       });
-      return await finish();
     }
 
-    const executor = options.executor ?? defaultActionExecutor;
-    const recoveryHandler = options.recoveryHandler ?? deterministicRecoveryHandler;
+    const recoveryHandler = resolveHandler(route.route, options);
+    if (recoveryHandler === undefined) {
+      record.outcome = "escalated";
+      record.evidence.reason = `no recovery handler registered for route: ${route.route}`;
+      return await finish({
+        ...classification.nextState,
+        lifecycle: "escalated",
+        openIncidentId,
+        lastOutcome: "escalated",
+      });
+    }
+
+    const baseExecutor = options.executor ?? defaultActionExecutor;
+    let lastExecutedAction: ActionEvent | undefined;
+    const trackedExecutor: ActionExecutor = {
+      async execute(execTarget, execOptions) {
+        const action = await baseExecutor.execute(execTarget, execOptions);
+        lastExecutedAction = action;
+        return action;
+      },
+    };
     record.evidence.handler = recoveryHandler.name;
 
-    // Persist an in-flight unknown marker before invoking side-effectful recovery so
-    // a crash or forced kill cannot trigger a blind retry on the next cycle.
+    // Persist an in-flight unknown marker before invoking recovery so a crash or
+    // forced kill cannot trigger a blind retry on the next cycle.
     const preAttemptIso = new Date(options.now?.() ?? Date.now()).toISOString();
     const preAttemptTimestamps = [...classification.nextState.attemptTimestamps, preAttemptIso];
-    await saveNext({
-      ...classification.nextState,
-      lifecycle: "executing",
-      openIncidentId,
-      lastUnknownAt: preAttemptIso,
-      attemptTimestamps: preAttemptTimestamps,
-      updatedAt: preAttemptIso,
-    });
+    if (persist) {
+      await saveTargetState(
+        {
+          ...classification.nextState,
+          lifecycle: "executing",
+          openIncidentId,
+          lastUnknownAt: preAttemptIso,
+          attemptTimestamps: preAttemptTimestamps,
+          updatedAt: preAttemptIso,
+        },
+        stateDir,
+      );
+    }
 
     let result;
     try {
       result = await recoveryHandler.recover({
+        incidentId: openIncidentId,
         target,
         initialProbe,
-        executor,
+        state,
+        classification: compactClass,
+        route,
+        executor: trackedExecutor,
         signal: options.signal,
       });
     } catch (error) {
-      if (error instanceof ActionNotPermittedError) {
+      if (error instanceof ActionNotPermittedError && lastExecutedAction === undefined) {
         record.outcome = "escalated";
         record.evidence.reason = error.message;
-        await saveNext({
+        return await finish({
           ...classification.nextState,
           lifecycle: "escalated",
           openIncidentId,
           lastOutcome: "escalated",
         });
-        return await finish();
       }
       record.outcome = "unknown";
       record.evidence.reason = error instanceof Error ? error.message : String(error);
-      await saveNext({
-        ...classification.nextState,
-        lifecycle: "escalated",
-        openIncidentId,
-        lastUnknownAt: preAttemptIso,
-        attemptTimestamps: preAttemptTimestamps,
-        lastOutcome: "unknown",
-        updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
-      });
-      await finish();
+      try {
+        await finish({
+          ...classification.nextState,
+          lifecycle: "escalated",
+          openIncidentId,
+          lastUnknownAt: preAttemptIso,
+          attemptTimestamps: preAttemptTimestamps,
+          lastOutcome: "unknown",
+          updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+        });
+      } catch {
+        // Original recovery error takes precedence after state & incident persistence.
+      }
       throw error;
     }
 
-    if (result.action === undefined) {
+    const resolvedAction = result.action ?? lastExecutedAction;
+    if (resolvedAction === undefined) {
       record.outcome = "escalated";
       record.evidence.reason = result.skippedReason ?? "recovery skipped without action";
-      await saveNext({
+      return await finish({
         ...classification.nextState,
         lifecycle: "escalated",
         openIncidentId,
         lastOutcome: "escalated",
       });
-      return await finish();
     }
 
-    record.evidence.action = result.action;
+    record.evidence.action = resolvedAction;
     try {
       record.evidence.verification = await verifyRecovery(target, probeOnce, { signal: options.signal });
     } catch (error) {
       record.outcome = "unknown";
       record.evidence.reason = error instanceof Error ? error.message : String(error);
-      await saveNext({
-        ...classification.nextState,
-        lifecycle: "escalated",
-        openIncidentId,
-        lastUnknownAt: preAttemptIso,
-        attemptTimestamps: preAttemptTimestamps,
-        lastOutcome: "unknown",
-        updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
-      });
-      await finish();
+      try {
+        await finish({
+          ...classification.nextState,
+          lifecycle: "escalated",
+          openIncidentId,
+          lastUnknownAt: preAttemptIso,
+          attemptTimestamps: preAttemptTimestamps,
+          lastOutcome: "unknown",
+          updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+        });
+      } catch {
+        // Original verification error takes precedence after state & incident persistence.
+      }
       throw error;
     }
 
-    const actionAttempted = result.action.skipped !== true;
+    const actionAttempted = resolvedAction.skipped !== true;
     const actionMs = options.now?.() ?? Date.now();
     const actionIso = new Date(actionMs).toISOString();
     const attemptTimestamps = actionAttempted
@@ -257,7 +389,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
     if (record.evidence.verification.ok) {
       record.outcome = actionAttempted ? "recovered" : "healthy";
-      await saveNext({
+      return await finish({
         target: target.name,
         lifecycle: cooldownUntil !== undefined ? "cooldown" : "idle",
         consecutiveFailures: 0,
@@ -267,10 +399,12 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         updatedAt: actionIso,
         ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
       });
-    } else if (result.action.uncertain) {
+    }
+
+    if (resolvedAction.uncertain) {
       record.outcome = "unknown";
       record.evidence.reason = "action outcome uncertain and verification failed";
-      await saveNext({
+      return await finish({
         target: target.name,
         lifecycle: "escalated",
         consecutiveFailures: classification.consecutiveFailures,
@@ -282,10 +416,12 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         updatedAt: actionIso,
         ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
       });
-    } else if (!actionAttempted) {
+    }
+
+    if (!actionAttempted) {
       record.outcome = "stopped";
-      record.evidence.reason = result.action.error ?? "action cancelled before start";
-      await saveNext({
+      record.evidence.reason = resolvedAction.error ?? "action cancelled before start";
+      return await finish({
         target: target.name,
         lifecycle: "suspected",
         consecutiveFailures: classification.consecutiveFailures,
@@ -297,24 +433,28 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         ...(classification.nextState.cooldownUntil !== undefined
           ? { cooldownUntil: classification.nextState.cooldownUntil }
           : {}),
-      });
-    } else {
-      record.outcome = "escalated";
-      record.evidence.reason = "verification failed after action";
-      await saveNext({
-        target: target.name,
-        lifecycle: cooldownUntil !== undefined ? "cooldown" : "escalated",
-        consecutiveFailures: classification.consecutiveFailures,
-        openIncidentId,
-        attemptTimestamps,
-        lastProbeAt: record.evidence.verification.at,
-        lastOutcome: "escalated",
-        updatedAt: actionIso,
-        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+        ...(state.lastAlertedIncidentId !== undefined
+          ? { lastAlertedIncidentId: state.lastAlertedIncidentId }
+          : {}),
+        ...(state.lastAlertedOutcome !== undefined
+          ? { lastAlertedOutcome: state.lastAlertedOutcome }
+          : {}),
       });
     }
 
-    return await finish();
+    record.outcome = "escalated";
+    record.evidence.reason = "verification failed after action";
+    return await finish({
+      target: target.name,
+      lifecycle: cooldownUntil !== undefined ? "cooldown" : "escalated",
+      consecutiveFailures: classification.consecutiveFailures,
+      openIncidentId,
+      attemptTimestamps,
+      lastProbeAt: record.evidence.verification.at,
+      lastOutcome: "escalated",
+      updatedAt: actionIso,
+      ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+    });
   } finally {
     await lock?.release();
   }

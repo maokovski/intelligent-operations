@@ -1,7 +1,18 @@
 import { readFile } from "node:fs/promises";
-import type { Config, TargetConfig } from "./types.ts";
+import type {
+  Config,
+  EscalateOutcome,
+  HandlerPolicy,
+  Priority,
+  Severity,
+  TargetConfig,
+} from "./types.ts";
 
 const MAX_TIMEOUT_MS = 60_000;
+const SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info"]);
+const PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
+const HANDLERS = new Set<HandlerPolicy>(["observe", "deterministic", "local-agent", "escalate"]);
+const ESCALATE_OUTCOMES = new Set<EscalateOutcome>(["escalated", "unknown"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -130,6 +141,47 @@ function validateTarget(value: unknown, index: number): TargetConfig {
         guardrails.windowMs === undefined
           ? 300_000
           : boundedInt(guardrails.windowMs, `${where}.guardrails.windowMs`, 1000, 86_400_000),
+    };
+  }
+
+  if (value.policy !== undefined) {
+    const policy = value.policy;
+    if (!isRecord(policy)) {
+      throw new Error(`${where}.policy must be an object`);
+    }
+    const severity = policy.severity === undefined ? "medium" : policy.severity;
+    if (typeof severity !== "string" || !SEVERITIES.has(severity as Severity)) {
+      throw new Error(`${where}.policy.severity must be one of critical, high, medium, low, info`);
+    }
+    const priority = policy.priority === undefined ? "P2" : policy.priority;
+    if (typeof priority !== "string" || !PRIORITIES.has(priority as Priority)) {
+      throw new Error(`${where}.policy.priority must be one of P0, P1, P2, P3, P4`);
+    }
+    const handler = policy.handler === undefined ? "deterministic" : policy.handler;
+    if (typeof handler !== "string" || !HANDLERS.has(handler as HandlerPolicy)) {
+      throw new Error(
+        `${where}.policy.handler must be one of observe, deterministic, local-agent, escalate`,
+      );
+    }
+    let escalateOn: EscalateOutcome[] | undefined;
+    if (policy.escalateOn !== undefined) {
+      if (!Array.isArray(policy.escalateOn)) {
+        throw new Error(`${where}.policy.escalateOn must be an array`);
+      }
+      const seen = new Set<EscalateOutcome>();
+      for (const item of policy.escalateOn) {
+        if (typeof item !== "string" || !ESCALATE_OUTCOMES.has(item as EscalateOutcome)) {
+          throw new Error(`${where}.policy.escalateOn entries must be "escalated" or "unknown"`);
+        }
+        seen.add(item as EscalateOutcome);
+      }
+      escalateOn = [...seen];
+    }
+    target.policy = {
+      severity: severity as Severity,
+      priority: priority as Priority,
+      handler: handler as HandlerPolicy,
+      ...(escalateOn !== undefined ? { escalateOn } : {}),
     };
   }
 

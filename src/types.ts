@@ -2,7 +2,7 @@ export type Severity = "critical" | "high" | "medium" | "low" | "info";
 
 export type Priority = "P0" | "P1" | "P2" | "P3" | "P4";
 
-export type HandlerPolicy = "observe" | "deterministic" | "escalate";
+export type HandlerPolicy = "observe" | "deterministic" | "local-agent" | "escalate";
 
 export type LifecycleState =
   | "idle"
@@ -39,12 +39,22 @@ export type GuardrailSettings = {
   windowMs?: number;
 };
 
+export type EscalateOutcome = "escalated" | "unknown";
+
+export type PolicySettings = {
+  severity?: Severity;
+  priority?: Priority;
+  handler?: HandlerPolicy;
+  escalateOn?: EscalateOutcome[];
+};
+
 export type TargetConfig = {
   name: string;
   probe: ProbeSettings;
   recovery?: RecoverySettings;
   verification?: VerificationSettings;
   guardrails?: GuardrailSettings;
+  policy?: PolicySettings;
 };
 
 export type Config = {
@@ -107,7 +117,32 @@ export type TargetState = {
   lastUnknownAt?: string;
   lastProbeAt?: string;
   lastOutcome?: IncidentOutcome;
+  lastAlertedIncidentId?: string;
+  lastAlertedOutcome?: EscalateOutcome;
   updatedAt: string;
+};
+
+export type RouteDecision = {
+  route: HandlerPolicy;
+  severity: Severity;
+  priority: Priority;
+  reason: string;
+};
+
+export type AlertRecord = {
+  id: string;
+  incidentId: string;
+  target: string;
+  severity: Severity;
+  priority: Priority;
+  outcome: IncidentOutcome;
+  reason: string;
+  createdAt: string;
+  status: "pending";
+};
+
+export type AlertNotifier = {
+  enqueue(alert: AlertRecord): Promise<string>;
 };
 
 export type IncidentRecord = {
@@ -119,9 +154,11 @@ export type IncidentRecord = {
   evidence: {
     initialProbe?: ProbeEvent;
     classification?: ClassificationEvidence;
+    route?: RouteDecision;
     handler?: string;
     action?: ActionEvent;
     verification?: VerificationEvent;
+    alertId?: string;
     reason?: string;
   };
 };
@@ -142,11 +179,20 @@ export type ActionExecutor = {
 };
 
 export type RecoveryContext = {
+  incidentId?: string;
   target: TargetConfig;
   initialProbe: ProbeEvent;
+  state?: TargetState;
+  classification?: ClassificationEvidence;
+  route?: RouteDecision;
   executor: ActionExecutor;
   signal?: AbortSignal;
 };
+
+export type RouterFn = (
+  target: TargetConfig,
+  context?: { state: TargetState; classification: ClassificationEvidence },
+) => RouteDecision;
 
 export type RecoveryResult = {
   action?: ActionEvent;
