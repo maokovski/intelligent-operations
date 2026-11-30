@@ -114,6 +114,7 @@ export async function executeRestartAction(
       at: new Date().toISOString(),
       error: "action cancelled before start",
       uncertain: false,
+      skipped: true,
     };
   }
 

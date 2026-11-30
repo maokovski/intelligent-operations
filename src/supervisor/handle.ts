@@ -88,10 +88,13 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
   record.evidence.action = result.action;
   record.evidence.verification = await verifyRecovery(target, probeOnce);
   if (record.evidence.verification.ok) {
-    record.outcome = "recovered";
+    record.outcome = result.action.skipped === true ? "healthy" : "recovered";
   } else if (result.action.uncertain) {
     record.outcome = "unknown";
     record.evidence.reason = "action outcome uncertain and verification failed";
+  } else if (result.action.skipped === true) {
+    record.outcome = "stopped";
+    record.evidence.reason = result.action.error ?? "action cancelled before start";
   } else {
     record.outcome = "escalated";
     record.evidence.reason = "verification failed after action";

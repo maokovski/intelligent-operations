@@ -61,6 +61,7 @@ export type ActionEvent = {
   at: string;
   error?: string;
   uncertain: boolean;
+  skipped?: boolean;
 };
 
 export type VerificationEvent = {

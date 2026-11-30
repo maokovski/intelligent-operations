@@ -192,3 +192,31 @@ test("marks recovered when independent verification succeeds despite uncertain f
   assert.equal(record.evidence.action?.uncertain, true);
   assert.equal(record.evidence.verification?.ok, true);
 });
+
+test("records outcome stopped when cancelled before recovery action starts", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const target: TargetConfig = {
+    name: "cancel-before-start-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async () => ({
+      ok: false,
+      latencyMs: 1,
+      at: new Date().toISOString(),
+      error: "down",
+    }),
+  });
+
+  assert.equal(record.outcome, "stopped");
+  assert.equal(record.evidence.action?.skipped, true);
+  assert.equal(record.evidence.action?.uncertain, false);
+  assert.equal(record.evidence.verification?.ok, false);
+  assert.equal(record.evidence.reason, "action cancelled before start");
+});
