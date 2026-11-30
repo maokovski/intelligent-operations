@@ -2,8 +2,11 @@
 
 本文件约束所有在本仓库工作的编码 Agent（DSH、Pi、Codex 或其他）。先读它，再动手。
 
-- **Part 1 — Shared Engineering Approach**：多项目共用的基础工程方法，保持英文原文，便于跨仓库同步；不要在本仓库内单独改写，需修改时先改共用模板再同步。
-- **Part 2 — IOA 项目规则**：本项目的阶段、不变量、红线、命令与工作流。与 Part 1 冲突时以 Part 2 为准。
+- **Part 1 — Shared Engineering Approach**：通用基础工程方法，适用于任何仓库。
+- **Part 2 — Git & PR Workflow**：个人维护、AI 主导仓库共用的 Git 与 PR 规范。
+- **Part 3 — IOA 项目规则**：本项目的阶段、不变量、红线、命令与参数。
+
+Part 1、Part 2 是跨仓库共用模板，保持英文原文，不要在本仓库单独改写；需修改时先改共用模板再同步。优先级：Part 3 > Part 2 > Part 1。
 
 ---
 
@@ -145,7 +148,128 @@ engineering approach.
 
 ---
 
-# Part 2 — IOA 项目规则
+# Part 2 — Git & PR Workflow
+
+Shared Git and pull request rules for long-term, solo-maintained,
+AI-led repositories. Project-specific parameters (check commands,
+protection status, tagging scheme exceptions) belong in the project
+rules.
+
+## Authority
+
+- The repository is maintained by a single owner with AI-led
+  development: the agent implements, verifies, self-reviews, and
+  records its work. Execution authority comes from the user's
+  instructions and the runtime environment's constraints; no
+  additional human reviewer is required.
+- **This part is the repository authorization referred to in Part 1
+  "Safety and Authority".** Within the user's instructions, agents may
+  commit, push, open pull requests, and merge them by following this
+  workflow.
+- **`main` is a read-only release line: it accepts PR merges only,
+  never direct commits.** This applies to everyone, including agents
+  and the repository owner.
+
+## Every Change Follows One Path
+
+```text
+fetch origin → branch from latest main → implement → check → commit → push branch → open PR → self-review and record → squash merge → delete branch
+```
+
+Forbidden: `git commit` on `main`, `git push origin main`, force-pushing
+or deleting `main`, and "commit now, open the PR later". Documentation,
+one-line fixes, and version bumps go through PRs as well.
+
+## Branches
+
+- Name branches `feat/<slug>`, `fix/<slug>`, `docs/<slug>`,
+  `chore/<slug>`, `test/<slug>`, or `refactor/<slug>`; `<slug>` is
+  lowercase, hyphen-separated, and at most 40 characters.
+- Always start new work from the latest `origin/main`
+  (`git fetch origin && git switch -c <name> origin/main`). Avoid
+  stacking on unmerged feature branches, and do not reuse an old branch
+  for a new topic.
+- Fix issues found during the work, including review feedback, on the
+  same branch and in the same PR; do not open stacked sub-branches.
+- Only tidy the history of your own branches that are unreviewed and
+  have no collaborators. Before rewriting a pushed branch, confirm it
+  will not overwrite others' work and use `--force-with-lease`. Never
+  rewrite reviewed or shared branches.
+
+## Commits
+
+- Atomic and revertible: one logical change per commit, without
+  unrelated formatting or refactoring.
+- Use the message format below; the body states motivation, boundary,
+  and verification evidence.
+- Run the repository's defined check script before committing. If the
+  project has no lint or format script, do not invent one; once added,
+  run what the project actually defines, and report checks that failed
+  or could not run.
+- Stage specific files with `git add <path>`; never `git add .`.
+  Inspect the staged content before committing.
+- Never commit secrets, logs, model weights or other large binaries,
+  generated artifacts, or `.DS_Store`.
+
+Commit message format:
+
+```text
+<type>: <imperative summary>
+
+<why, boundary, evidence>
+```
+
+`type` is one of `feat` / `fix` / `docs` / `test` / `chore` /
+`refactor`. Avoid uninformative messages such as "update files".
+
+## Pull Requests
+
+- **One PR does one thing**: one feature, one fix, or one improvement.
+  Do not mix `feat` with `refactor`, formatting, or dependency upgrades.
+  Documentation-only changes get their own PR without code. Record
+  incidental findings as issues instead of fixing them in the PR,
+  unless they block it.
+- Titles follow the commit format. Keep PRs small and reviewable; split
+  when a PR exceeds roughly 400 lines or spans multiple modules.
+- The description starts with what the PR does and does not do, then
+  explains why, the verification commands and results, and, where
+  relevant, risks and rollback. Link related issues.
+- Before merging, review the complete diff: no debug leftovers,
+  accidental deletions, or unrelated changes.
+- Every PR, code or documentation, is self-reviewed by the agent, and
+  the result is recorded in the PR: requirements and scope, complete
+  diff, test results, risks and rollback. Self-review is not an
+  independent review; never claim approval by someone else.
+- Independent review by a human or another agent may be added when
+  available; its absence does not block. Merge according to the
+  user's authorization and environment permissions.
+- Merge with squash (keeping `main` linear) and delete the branch
+  afterwards; do not use merge commits.
+- If a stacked PR is truly unavoidable: **before** squash-merging and
+  deleting the parent branch, retarget every unmerged child PR based on
+  it to `main` (otherwise GitHub closes child PRs when the parent branch
+  is deleted). After the parent merges, rebase each child with
+  `git rebase --onto origin/main <old-base>` and update it with
+  `--force-with-lease`.
+- Do not merge a PR whose checks failed, whose self-review is
+  incomplete, or that has unresolved blocking issues. When checks
+  cannot run, record why; never describe them as passed.
+
+## Branch Protection and Tags
+
+- `main` should be protected: PRs required, force pushes and deletion
+  forbidden, administrators included; solo maintenance requires no
+  other approver. When CI exists, make applicable and stable checks
+  required. Report protection or checks that are not configured; never
+  treat them as in effect.
+- There is no emergency exception for committing or pushing directly to
+  `main`. If something cannot wait for the normal PR flow, stop and
+  report.
+- Tag release milestones as `vX.Y.Z`; never move a tag once pushed.
+
+---
+
+# Part 3 — IOA 项目规则
 
 ## 0. 先读什么
 
@@ -194,57 +318,17 @@ engineering approach.
 - **命令**：`npm run check`（= `tsc --noEmit` + `node --test tests/*.test.ts`）；CLI 行为按 README「开发与运行」复现。Node.js ≥ 24，直接运行 `.ts`，无构建步骤。
 - **测试**：涉及进程与 HTTP 的行为优先用 `tests/fixtures` 下的真实子进程验证。已知差距：`tests/executor.test.ts` 仍有固定时长等待，修改相关测试时优先改为等待可观察状态。
 
-## 5. Git 工作流（强制）
+## 5. Git 参数
 
-本仓库采用长期单人维护、AI 主导开发：Agent 负责实现、验证、自查和记录；执行权限以用户指令及运行环境约束为准，不要求额外的人类审核人。**本节即 Part 1「Safety and Authority」所指的仓库授权**：在用户指令范围内，Agent 可按下述流程提交、推送、开 PR 与合并。
+遵循 Part 2，本项目参数如下：
 
-**main 是只读发布线：只接受 PR 合并，不接受任何直接 commit。** 这条规则适用于所有人，包括 Agent 与仓库所有者。
-
-### 5.1 每次改动走同一路径
-
-```text
-fetch origin → 从最新 main 开分支 → 实现 → 检查 → 提交 → push 分支 → 开 PR → 自查并记录 → squash 合并 → 删除分支
-```
-
-禁止：在 main 上 `git commit`、`git push origin main`、对 main 强推或删除，以及「先提交稍后补 PR」。文档、单行修复、版本号同样走 PR。
-
-### 5.2 分支
-
-- 命名：`feat/<slug>`、`fix/<slug>`、`docs/<slug>`、`chore/<slug>`、`test/<slug>`、`refactor/<slug>`；`<slug>` 小写连字符，不超过 40 字符。
-- 新开发一律从最新 `origin/main` 开分支（`git fetch origin && git switch -c <name> origin/main`）；避免在未合并的功能分支上继续叠分支，也不复用旧分支做新主题。
-- 分支内发现的问题与 review 修复直接在本分支（同一个 PR）内解决，不另开子分支堆叠。
-- 仅可整理自己尚未评审、无人协作的分支历史；改写已推送分支前确认不会覆盖他人工作，使用 `--force-with-lease`。已评审或多人协作的分支不改写历史。
-
-### 5.3 提交
-
-- 原子且可回滚：一个逻辑变更一个提交，不混入无关格式化或重构。
-- 信息格式见 §10；正文写清动机、边界与验证证据。
-- 提交前运行仓库定义的检查脚本（当前为 `npm run check`，包含类型检查和测试）。当前项目没有 lint 或格式化脚本；新增后按项目实际脚本执行，并报告未通过或无法运行的检查。
-- 使用 `git add <具体文件>` 暂存目标文件，禁止 `git add .`；提交前检查暂存内容。
-- 不提交密钥、日志、模型权重、生成物与 `.DS_Store`。
-
-### 5.4 PR
-
-- **一个 PR 只做一件事**：一个功能、一个修复或一个优化。不把 `feat` 与 `refactor`、格式化、依赖升级混在一起；纯文档改动单独成 PR，不夹带代码；发现的顺带问题记 issue，除阻塞外不在本 PR 修。
-- 标题同提交规范；小而可审，超过约 400 行或跨多个模块时拆分。
-- 描述开头写明本 PR 做什么、不做什么；说明修改原因、验证命令与结果，以及适用时的风险与回滚方式；有相关 issue 时予以关联。
-- 合并前自查完整 diff：无调试残留、无意外删除、无无关改动。
-- 所有 PR（包括代码和文档）由 Agent 自查并在 PR 中记录检查结果：需求与范围、完整 diff、测试结果、风险与回滚方式；自查不是独立审核，不得声称已获得他人批准。
-- 如有独立审核资源，可增加人工或其他 Agent 的审核；没有独立审核人不阻塞。按用户授权及运行环境权限执行合并，检查失败或发现未解决的阻塞问题时不得合并。
-- 合并方式：squash merge（保持 main 线性），合并后删除分支；不使用 merge commit。
-- 若确有不可避免的堆叠 PR：在 squash 合并并删除父 PR 分支**之前**，必须先把所有以该分支为 base 的未合并子 PR 改指向 `main`（否则 GitHub 在删除父分支时会自动关闭子 PR）；父 PR 合并后，子分支须执行 `git rebase --onto origin/main <old-base>` 并 `--force-with-lease` 更新。
-- 不合并检查未通过、未完成自查或存在未解决阻塞问题的 PR；检查无法运行时记录原因，不能将其描述为通过。
-
-### 5.5 分支保护
-
-- main 应开启分支保护：要求 PR，禁止 force push 与删除，管理员同样受限；单人维护不要求其他人批准。存在 CI 时，将适用且稳定的检查设为必需；未配置的保护或检查应报告，不得当作已生效。
-- 不设置直接提交或推送 main 的紧急例外；遇到无法等待正常 PR 流程的情况，应停下并报告。
-- 版本里程碑打 tag `vX.Y.Z`；标签一旦推送不移动。
+- 提交前检查脚本：`npm run check`（类型检查 + 测试）。当前没有 lint 或格式化脚本。
+- 当前保护状态（2026-11-30 经 GitHub API 核对）：`main` 已开启分支保护——要求 PR、无需审批、管理员同样受限、禁止 force push 与删除；仓库仅允许 squash merge，合并后自动删除分支。**尚无 CI，也未配置必需状态检查**，检查以本地 `npm run check` 结果为准并在 PR 中记录。
 
 ## 6. 代码与文档风格
 
 - 语言：TypeScript / Node.js 为当前实现，不为统一技术栈牺牲可靠性；确需其他语言时先给理由。
-- 文档用中文，代码、标识符、提交信息用英文；命令与路径保持原样。例外：本文件 Part 1 为跨项目共用内容，保持英文原文。
+- 文档用中文，代码、标识符、提交信息用英文；命令与路径保持原样。例外：本文件 Part 1、Part 2 为跨项目共用内容，保持英文原文。
 - 依赖优先上游包与扩展接口，确有必要再 fork；引入依赖需说明离线行为与许可。
 - 目录按实际实现增加，不预建空目录；不为每项职责拆独立进程。
 
@@ -269,13 +353,3 @@ fetch origin → 从最新 main 开分支 → 实现 → 检查 → 提交 → p
 - 模型卸载（`keep_alive: 0`）与并发任务下的协调。
 - 取消、超时、部分执行失败与副作用复核。
 - 4B 模型在受限工具下的净增益，以及与直调 API 最小循环的对照。
-
-## 10. 提交信息
-
-```text
-<type>: <imperative summary>
-
-<why, boundary, evidence>
-```
-
-type 使用 `feat` / `fix` / `docs` / `test` / `chore` / `refactor`。不写「update files」这类无信息量的信息。
