@@ -117,7 +117,7 @@ export type IncidentRecord = {
   endedAt: string;
   outcome: IncidentOutcome;
   evidence: {
-    initialProbe: ProbeEvent;
+    initialProbe?: ProbeEvent;
     classification?: ClassificationEvidence;
     handler?: string;
     action?: ActionEvent;

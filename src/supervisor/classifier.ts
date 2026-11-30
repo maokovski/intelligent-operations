@@ -21,7 +21,7 @@ function pruneAttempts(timestamps: string[], nowMs: number, windowMs: number): s
   const cutoff = nowMs - windowMs;
   return timestamps.filter((ts) => {
     const parsed = Date.parse(ts);
-    return Number.isFinite(parsed) && parsed >= cutoff && parsed <= nowMs;
+    return Number.isFinite(parsed) && parsed >= cutoff;
   });
 }
 
@@ -50,7 +50,7 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
   if (input.probe.ok) {
     const nextState: TargetState = {
       target: input.target.name,
-      lifecycle: "idle",
+      lifecycle: cooldownUntil !== undefined ? "cooldown" : "idle",
       consecutiveFailures: 0,
       attemptTimestamps: prunedAttempts,
       lastProbeAt: input.probe.at,
