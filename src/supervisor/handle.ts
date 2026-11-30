@@ -32,6 +32,7 @@ export type { ProbeFn };
 
 export type HandleOptions = {
   stateDir?: string;
+  allTargets?: readonly TargetConfig[];
   probeImpl?: ProbeFn;
   persist?: boolean;
   executor?: ActionExecutor;
@@ -91,6 +92,18 @@ function shouldEnqueueAlert(
     return false;
   }
   return true;
+}
+
+function countAttemptsInWindow(timestamps: readonly string[], nowMs: number, windowMs: number): number {
+  const cutoff = nowMs - windowMs;
+  let count = 0;
+  for (const ts of timestamps) {
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed) && parsed >= cutoff) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function resolveHandler(route: HandlerPolicy, options: HandleOptions): RecoveryHandler | undefined {
@@ -161,9 +174,6 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     const state = persist
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
-    const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
-    const compactClass = compactClassification(classification);
-    record.evidence.classification = compactClass;
 
     const finish = async (nextState: TargetState): Promise<IncidentRecord> => {
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
@@ -215,6 +225,62 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
       return record;
     };
+
+    if (
+      !initialProbe.ok &&
+      target.dependsOn !== undefined &&
+      target.dependsOn.length > 0 &&
+      options.allTargets !== undefined
+    ) {
+      const targetsByName = new Map(options.allTargets.map((candidate) => [candidate.name, candidate]));
+      for (const parentName of target.dependsOn) {
+        const parentTarget = targetsByName.get(parentName);
+        if (parentTarget === undefined) {
+          continue;
+        }
+        const parentProbe = await probeOnce(parentTarget, { signal: options.signal });
+        if (!abortedBeforeProbe && isAborted(options.signal)) {
+          record.outcome = "stopped";
+          record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
+          record.evidence.reason = "probe cancelled before classification";
+          if (persist) {
+            await appendIncident(record, stateDir);
+          }
+          return record;
+        }
+        if (!parentProbe.ok) {
+          const suppressedNowMs = options.now?.() ?? Date.now();
+          const suppressedNowIso = new Date(suppressedNowMs).toISOString();
+          const windowMs = target.guardrails?.windowMs ?? 300_000;
+          const attemptsInWindow = countAttemptsInWindow(
+            state.attemptTimestamps,
+            suppressedNowMs,
+            windowMs,
+          );
+          const reason = `suppressed by unhealthy dependency: ${parentName}`;
+          record.outcome = "stopped";
+          record.evidence.reason = reason;
+          record.evidence.dependencyCheck = { parent: parentName, probe: parentProbe };
+          record.evidence.classification = {
+            decision: "suppressed",
+            reason,
+            consecutiveFailures: state.consecutiveFailures,
+            attemptsInWindow,
+            ...(state.openIncidentId !== undefined ? { openIncidentId: state.openIncidentId } : {}),
+          };
+          return await finish({
+            ...state,
+            lastProbeAt: initialProbe.at,
+            lastOutcome: "stopped",
+            updatedAt: suppressedNowIso,
+          });
+        }
+      }
+    }
+
+    const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
+    const compactClass = compactClassification(classification);
+    record.evidence.classification = compactClass;
 
     if (classification.decision === "healthy") {
       record.outcome = "healthy";

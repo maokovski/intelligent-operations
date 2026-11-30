@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { handleTarget } from "../src/supervisor/handle.ts";
-import { listTargetStates } from "../src/supervisor/state.ts";
+import { initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { TargetConfig } from "../src/types.ts";
 import { readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, httpHealthy, waitFor } from "./helpers.ts";
@@ -1138,4 +1138,155 @@ test("mid-probe cancellation returns stopped without mutating target state or al
   assert.equal(record.evidence.alertId, undefined);
   assert.deepEqual(await readPendingAlerts(stateDir), []);
   assert.deepEqual(await listTargetStates(stateDir), []);
+});
+
+test("dependsOn: unhealthy live parent suppresses child recovery, alerts, and state failure counters", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-depends-suppress-"));
+  const stateDir = join(dir, "state");
+  const parent: TargetConfig = {
+    name: "gateway-nic",
+    probe: { kind: "interface", interface: "en1" },
+  };
+  const child: TargetConfig = {
+    name: "proxy-egress",
+    probe: { url: "http://127.0.0.1:9/health" },
+    dependsOn: ["gateway-nic"],
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    policy: { severity: "critical", priority: "P0", handler: "deterministic" },
+  };
+
+  await saveTargetState(
+    {
+      ...initialTargetState("proxy-egress", "2026-11-30T00:00:00.000Z"),
+      lifecycle: "escalated",
+      consecutiveFailures: 2,
+      openIncidentId: "inc-open",
+      lastUnknownAt: "2026-11-30T00:00:00.000Z",
+    },
+    stateDir,
+  );
+
+  let recoveryCalled = false;
+  const probedNames: string[] = [];
+  const record = await handleTarget(child, {
+    stateDir,
+    allTargets: [parent, child],
+    probeImpl: async (target) => {
+      probedNames.push(target.name);
+      return {
+        ok: false,
+        kind: target.probe.kind ?? "http",
+        latencyMs: 2,
+        at: "2026-11-30T00:01:00.000Z",
+        error: `${target.name} down`,
+      };
+    },
+    executor: {
+      execute: async () => {
+        recoveryCalled = true;
+        throw new Error("should not execute recovery");
+      },
+    },
+  });
+
+  assert.deepEqual(probedNames, ["proxy-egress", "gateway-nic"]);
+  assert.equal(recoveryCalled, false);
+  assert.equal(record.outcome, "stopped");
+  assert.equal(record.evidence.classification?.decision, "suppressed");
+  assert.equal(record.evidence.dependencyCheck?.parent, "gateway-nic");
+  assert.equal(record.evidence.dependencyCheck?.probe.ok, false);
+  assert.equal(record.evidence.alertId, undefined);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+
+  const saved = await loadTargetState("proxy-egress", stateDir);
+  assert.equal(saved.consecutiveFailures, 2);
+  assert.equal(saved.lastUnknownAt, "2026-11-30T00:00:00.000Z");
+  assert.equal(saved.openIncidentId, "inc-open");
+  assert.equal(saved.lastOutcome, "stopped");
+});
+
+test("dependsOn: healthy live parent allows child recovery to proceed normally", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-depends-healthy-parent-"));
+  const stateDir = join(dir, "state");
+  const parent: TargetConfig = {
+    name: "gateway-nic",
+    probe: { kind: "interface", interface: "en1" },
+  };
+  const child: TargetConfig = {
+    name: "proxy-service",
+    probe: { url: "http://127.0.0.1:9/health" },
+    dependsOn: ["gateway-nic"],
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 0 },
+  };
+
+  let childCalls = 0;
+  let recoveryCalled = false;
+  const record = await handleTarget(child, {
+    stateDir,
+    allTargets: [parent, child],
+    probeImpl: async (target) => {
+      if (target.name === "gateway-nic") {
+        return { ok: true, kind: "interface", latencyMs: 1, at: new Date().toISOString() };
+      }
+      childCalls += 1;
+      return {
+        ok: childCalls >= 2,
+        kind: "http",
+        latencyMs: 1,
+        at: new Date().toISOString(),
+      };
+    },
+    executor: {
+      execute: async () => {
+        recoveryCalled = true;
+        return {
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          stdout: "",
+          stderr: "",
+          durationMs: 1,
+          at: new Date().toISOString(),
+          uncertain: false,
+        };
+      },
+    },
+  });
+
+  assert.equal(recoveryCalled, true);
+  assert.equal(record.outcome, "recovered");
+});
+
+test("dependsOn: cancellation during parent re-probe stops without mutating state or alerting", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-depends-abort-"));
+  const stateDir = join(dir, "state");
+  const controller = new AbortController();
+  const parent: TargetConfig = {
+    name: "gateway-nic",
+    probe: { kind: "interface", interface: "en1" },
+  };
+  const child: TargetConfig = {
+    name: "proxy-service",
+    probe: { url: "http://127.0.0.1:9/health" },
+    dependsOn: ["gateway-nic"],
+    policy: { severity: "critical", priority: "P0", handler: "escalate" },
+  };
+
+  const record = await handleTarget(child, {
+    stateDir,
+    allTargets: [parent, child],
+    signal: controller.signal,
+    probeImpl: async (target) => {
+      if (target.name === "gateway-nic") {
+        controller.abort();
+      }
+      return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "down" };
+    },
+  });
+
+  assert.equal(record.outcome, "stopped");
+  assert.equal(record.evidence.reason, "probe cancelled before classification");
+  assert.deepEqual(await listTargetStates(stateDir), []);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
 });

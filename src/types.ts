@@ -13,13 +13,66 @@ export type LifecycleState =
   | "cooldown"
   | "escalated";
 
-export type ProbeSettings = {
+export type ProbeKind = "http" | "tcp" | "launchd" | "interface" | "dns" | "command";
+
+export type HttpProbeSettings = {
+  kind?: "http";
   url: string;
   method?: "GET" | "HEAD";
   timeoutMs?: number;
   expectedStatus?: number;
   intervalMs?: number;
 };
+
+export type TcpProbeSettings = {
+  kind: "tcp";
+  host: string;
+  port: number;
+  timeoutMs?: number;
+  intervalMs?: number;
+};
+
+export type LaunchdProbeSettings = {
+  kind: "launchd";
+  label: string;
+  domain?: string;
+  requireRunning?: boolean;
+  timeoutMs?: number;
+  intervalMs?: number;
+};
+
+export type InterfaceProbeSettings = {
+  kind: "interface";
+  interface: string;
+  requireIpv4?: boolean;
+  timeoutMs?: number;
+  intervalMs?: number;
+};
+
+export type DnsProbeSettings = {
+  kind: "dns";
+  hostname: string;
+  family?: 4 | 6;
+  timeoutMs?: number;
+  intervalMs?: number;
+};
+
+export type CommandProbeSettings = {
+  kind: "command";
+  argv: string[];
+  expectedExitCode?: number;
+  matchStdout?: string;
+  timeoutMs?: number;
+  intervalMs?: number;
+};
+
+export type ProbeSettings =
+  | HttpProbeSettings
+  | TcpProbeSettings
+  | LaunchdProbeSettings
+  | InterfaceProbeSettings
+  | DnsProbeSettings
+  | CommandProbeSettings;
 
 export type RecoverySettings = {
   kind: "restart";
@@ -52,6 +105,7 @@ export type PolicySettings = {
 export type TargetConfig = {
   name: string;
   probe: ProbeSettings;
+  dependsOn?: string[];
   recovery?: RecoverySettings;
   verification?: VerificationSettings;
   guardrails?: GuardrailSettings;
@@ -64,7 +118,9 @@ export type Config = {
 
 export type ProbeEvent = {
   ok: boolean;
+  kind?: ProbeKind;
   status?: number;
+  summary?: string;
   error?: string;
   latencyMs: number;
   at: string;
@@ -94,6 +150,7 @@ export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "escalated" 
 
 export type ClassificationDecision =
   | "healthy"
+  | "suppressed"
   | "suspected"
   | "cooldown"
   | "budget_exhausted"
@@ -154,6 +211,10 @@ export type IncidentRecord = {
   outcome: IncidentOutcome;
   evidence: {
     initialProbe?: ProbeEvent;
+    dependencyCheck?: {
+      parent: string;
+      probe: ProbeEvent;
+    };
     classification?: ClassificationEvidence;
     route?: RouteDecision;
     handler?: string;
@@ -164,9 +225,32 @@ export type IncidentRecord = {
   };
 };
 
+export type CommandProbeRunResult = {
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  spawnError?: string;
+};
+
 export type ProbeOptions = {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  dnsLookupImpl?: (
+    hostname: string,
+    options: { family?: 4 | 6; all: true },
+  ) => Promise<Array<{ address: string; family: number }>>;
+  commandRunner?: (
+    argv: readonly string[],
+    options: { timeoutMs: number; signal?: AbortSignal },
+  ) => Promise<CommandProbeRunResult>;
+  platform?: NodeJS.Platform;
+  networkInterfacesImpl?: () => Record<
+    string,
+    Array<{ address: string; family: string | number; internal: boolean }> | undefined
+  >;
 };
 
 export type ProbeFn = (target: TargetConfig, options?: ProbeOptions) => Promise<ProbeEvent>;

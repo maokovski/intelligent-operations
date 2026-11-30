@@ -14,7 +14,7 @@ import { watchTargets } from "../src/monitor/watcher.ts";
 import { initialTargetState, listTargetStates, saveTargetState } from "../src/supervisor/state.ts";
 import type { Config, IncidentRecord } from "../src/types.ts";
 import { createAlertRecord, enqueueAlert, readPendingAlerts } from "../src/verification/notifier.ts";
-import { waitFor } from "./helpers.ts";
+import { freePort, waitFor } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
 const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -460,4 +460,165 @@ test("watchTargets early-return guards, defaultStateDir whitespace fallback, and
   await appendIncident(makeRecord("svc-nan"), stateDir);
   const res = await readRecentIncidents(stateDir, { limit: Number.NaN });
   assert.equal(res.length, 1);
+});
+
+test("watchTargets passes allTargets so filtered child watch still checks parent dependency", async () => {
+  const parent: Config["targets"][number] = {
+    name: "parent-nic",
+    probe: { kind: "interface", interface: "en1" },
+  };
+  const child: Config["targets"][number] = {
+    name: "child-svc",
+    probe: { url: "http://127.0.0.1:9/health", intervalMs: 100 },
+    dependsOn: ["parent-nic"],
+  };
+
+  let receivedAllTargets: readonly Config["targets"][number][] | undefined;
+  await watchTargets(
+    { targets: [child] },
+    {
+      allTargets: [parent, child],
+      maxCycles: 1,
+      handleImpl: async (target, options) => {
+        receivedAllTargets = options.allTargets;
+        return makeRecord(target.name);
+      },
+    },
+  );
+
+  assert.deepEqual(
+    receivedAllTargets?.map((t) => t.name),
+    ["parent-nic", "child-svc"],
+  );
+});
+
+test("CLI validate, list, and status support mixed capability probes read-only", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-validate-"));
+  const stateDir = join(dir, "never-created");
+  const configPath = join(dir, "targets.json");
+  const badConfigPath = join(dir, "bad.json");
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        targets: [
+          {
+            name: "web-ok",
+            probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 1000 },
+          },
+          {
+            name: "tcp-ok",
+            probe: { kind: "tcp", host: "127.0.0.1", port, timeoutMs: 1000 },
+            dependsOn: ["web-ok"],
+          },
+          {
+            name: "cmd-ok",
+            probe: {
+              kind: "command",
+              argv: [process.execPath, "-e", "process.stdout.write('ok\\n')"],
+              matchStdout: "ok",
+              timeoutMs: 2000,
+            },
+          },
+        ],
+      }),
+    );
+
+    await writeFile(
+      badConfigPath,
+      JSON.stringify({
+        targets: [
+          {
+            name: "bad-shell",
+            probe: { kind: "command", argv: ["/bin/sh", "-c", "true"] },
+          },
+        ],
+      }),
+    );
+
+    const validateOut = await execFileAsync(process.execPath, [cliPath, "validate", "-c", configPath], {
+      env: { ...process.env, IOA_STATE_DIR: stateDir },
+    });
+    const validateJson = JSON.parse(validateOut.stdout) as {
+      valid: boolean;
+      targetCount: number;
+      targets: Array<{ target: string; probeKind: string; probe: string; dependsOn: string[] }>;
+    };
+    assert.equal(validateJson.valid, true);
+    assert.equal(validateJson.targetCount, 3);
+    assert.equal(validateJson.targets[1]?.probeKind, "tcp");
+    assert.equal(validateJson.targets[1]?.probe, `tcp://127.0.0.1:${port}`);
+    assert.deepEqual(validateJson.targets[1]?.dependsOn, ["web-ok"]);
+
+    const validateProbeOut = await execFileAsync(
+      process.execPath,
+      [cliPath, "validate", "-c", configPath, "--probe"],
+      { env: { ...process.env, IOA_STATE_DIR: stateDir } },
+    );
+    const validateProbeJson = JSON.parse(validateProbeOut.stdout) as {
+      valid: boolean;
+      probesOk: boolean;
+      targets: Array<{ probeResult: { ok: boolean } }>;
+    };
+    assert.equal(validateProbeJson.valid, true);
+    assert.equal(validateProbeJson.probesOk, true);
+    assert.equal(validateProbeJson.targets.every((t) => t.probeResult.ok), true);
+
+    const listOut = await execFileAsync(process.execPath, [cliPath, "list", "-c", configPath], {
+      env: { ...process.env, IOA_STATE_DIR: stateDir },
+    });
+    assert.match(listOut.stdout, /tcp-ok\ttcp:\/\/127\.0\.0\.1:/);
+
+    const statusOut = await execFileAsync(process.execPath, [cliPath, "status", "-c", configPath], {
+      env: { ...process.env, IOA_STATE_DIR: stateDir },
+    });
+    const statusJson = JSON.parse(statusOut.stdout) as {
+      targets: Array<{ target: string; probeKind: string; probe: string; url?: string }>;
+    };
+    assert.equal(statusJson.targets[0]?.probeKind, "http");
+    assert.ok(typeof statusJson.targets[0]?.url === "string");
+    assert.equal(statusJson.targets[1]?.probeKind, "tcp");
+    assert.equal(statusJson.targets[1]?.url, undefined);
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [cliPath, "validate", "-c", badConfigPath], {
+        env: { ...process.env, IOA_STATE_DIR: stateDir },
+      }),
+      (err: unknown) => (err as { code?: unknown }).code === 1,
+    );
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [cliPath, "validate", "-c", configPath, "-t", "missing"], {
+        env: { ...process.env, IOA_STATE_DIR: stateDir },
+      }),
+      (err: unknown) => (err as { code?: unknown }).code === 2,
+    );
+
+    const downPort = await freePort();
+    const downConfigPath = join(dir, "down.json");
+    await writeFile(
+      downConfigPath,
+      JSON.stringify({
+        targets: [{ name: "tcp-down", probe: { kind: "tcp", host: "127.0.0.1", port: downPort, timeoutMs: 300 } }],
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [cliPath, "validate", "-c", downConfigPath, "--probe"], {
+        env: { ...process.env, IOA_STATE_DIR: stateDir },
+      }),
+      (err: unknown) => (err as { code?: unknown }).code === 1,
+    );
+
+    await assert.rejects(access(stateDir));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
