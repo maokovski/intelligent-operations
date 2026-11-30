@@ -1,4 +1,4 @@
-import type { ProbeEvent, TargetConfig } from "../types.ts";
+import type { ProbeEvent, ProbeOptions, TargetConfig } from "../types.ts";
 
 function describeError(error: unknown): string {
   if (error instanceof Error) {
@@ -18,16 +18,24 @@ function describeError(error: unknown): string {
  * Read-only health probe. A target is healthy only when the response status
  * matches the configured expectation inside the timeout budget.
  */
-export async function probe(target: TargetConfig, fetchImpl: typeof fetch = fetch): Promise<ProbeEvent> {
+export async function probe(target: TargetConfig, options: ProbeOptions = {}): Promise<ProbeEvent> {
+  const fetchImpl = options.fetchImpl ?? fetch;
   const started = Date.now();
-  const timeoutMs = target.probe.timeoutMs ?? 3000;
+  const configuredTimeoutMs = target.probe.timeoutMs ?? 3000;
+  const timeoutMs =
+    options.signal?.aborted === true ? Math.min(configuredTimeoutMs, 1000) : configuredTimeoutMs;
   const expectedStatus = target.probe.expectedStatus ?? 200;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const requestSignal =
+    options.signal !== undefined && !options.signal.aborted
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : timeoutSignal;
 
   try {
     const response = await fetchImpl(target.probe.url, {
       method: target.probe.method ?? "GET",
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: requestSignal,
     });
     const latencyMs = Date.now() - started;
     const body = response.body;

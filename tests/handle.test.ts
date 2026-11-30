@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { access, mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -106,4 +106,280 @@ test("records a healthy check without running recovery", async () => {
   } finally {
     await killChild(child);
   }
+});
+
+test("records outcome unknown when action is uncertain and verification fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-handle-unknown-"));
+  const stateDir = join(dir, "state");
+  const target: TargetConfig = {
+    name: "uncertain-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+
+  const record = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({
+      ok: false,
+      latencyMs: 1,
+      at: new Date().toISOString(),
+      error: "down",
+    }),
+    executor: {
+      execute: async () => ({
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        stdout: "",
+        stderr: "",
+        durationMs: 100,
+        at: new Date().toISOString(),
+        error: "action timed out after 100ms",
+        uncertain: true,
+      }),
+    },
+  });
+
+  assert.equal(record.outcome, "unknown");
+  assert.equal(record.evidence.handler, "deterministic");
+  assert.equal(record.evidence.action?.uncertain, true);
+  assert.equal(record.evidence.verification?.ok, false);
+  assert.equal(record.evidence.reason, "action outcome uncertain and verification failed");
+
+  const incidentFile = join(stateDir, "incidents", `${record.startedAt.slice(0, 10)}.jsonl`);
+  const stored = JSON.parse((await readFile(incidentFile, "utf8")).trim()) as { outcome?: string };
+  assert.equal(stored.outcome, "unknown");
+});
+
+test("marks recovered when independent verification succeeds despite uncertain failed action", async () => {
+  let probeCount = 0;
+  const target: TargetConfig = {
+    name: "verify-wins-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 2, delayMs: 1 },
+  };
+
+  const record = await handleTarget(target, {
+    persist: false,
+    probeImpl: async () => {
+      probeCount += 1;
+      return {
+        ok: probeCount > 1,
+        status: probeCount > 1 ? 200 : 503,
+        latencyMs: 1,
+        at: new Date().toISOString(),
+      };
+    },
+    executor: {
+      execute: async () => ({
+        ok: false,
+        exitCode: null,
+        signal: "SIGTERM",
+        stdout: "",
+        stderr: "",
+        durationMs: 100,
+        at: new Date().toISOString(),
+        error: "action timed out after 100ms",
+        uncertain: true,
+      }),
+    },
+  });
+
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.action?.ok, false);
+  assert.equal(record.evidence.action?.uncertain, true);
+  assert.equal(record.evidence.verification?.ok, true);
+});
+
+test("records outcome stopped when cancelled before recovery action starts", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const target: TargetConfig = {
+    name: "cancel-before-start-target",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async () => ({
+      ok: false,
+      latencyMs: 1,
+      at: new Date().toISOString(),
+      error: "down",
+    }),
+  });
+
+  assert.equal(record.outcome, "stopped");
+  assert.equal(record.evidence.action?.skipped, true);
+  assert.equal(record.evidence.action?.uncertain, false);
+  assert.equal(record.evidence.verification?.ok, false);
+  assert.equal(record.evidence.reason, "action cancelled before start");
+});
+
+test("CLI handle forwards SIGINT to cancel detached recovery before late side effects", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-sigint-"));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+  const readyFile = join(dir, "ready");
+  const lateFile = join(dir, "late");
+  const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+  const code = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(readyFile)}, "1"); setTimeout(() => fs.writeFileSync(${JSON.stringify(lateFile)}, "1"), 700);`;
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [
+        {
+          name: "cli-cancel-target",
+          probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+          recovery: {
+            kind: "restart",
+            allowed: true,
+            command: `"${process.execPath}" -e ${JSON.stringify(code)}`,
+            timeoutMs: 5000,
+          },
+          verification: { attempts: 1, delayMs: 1 },
+        },
+      ],
+    }),
+  );
+
+  const cli = spawn(process.execPath, [cliPath, "handle", "-c", configPath, "-t", "cli-cancel-target"], {
+    env: { ...process.env, IOA_STATE_DIR: stateDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let stdout = "";
+  cli.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+
+  await waitFor(async () => {
+    try {
+      await access(readyFile);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  cli.kill("SIGINT");
+  const exitCode = await new Promise<number | null>((resolve) => {
+    cli.once("close", (codeOut) => resolve(codeOut));
+  });
+
+  assert.equal(exitCode, 1);
+  const parsed = JSON.parse(stdout) as { outcome?: string; evidence?: { action?: { uncertain?: boolean } } };
+  assert.equal(parsed.outcome, "unknown");
+  assert.equal(parsed.evidence?.action?.uncertain, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await assert.rejects(access(lateFile));
+
+  const day = new Date().toISOString().slice(0, 10);
+  const incidentLines = (await readFile(join(stateDir, "incidents", `${day}.jsonl`), "utf8")).trim().split("\n");
+  assert.equal(incidentLines.length, 1);
+});
+
+test("bounds verification retries promptly when aborted during verification delay", async () => {
+  const controller = new AbortController();
+  let probeCount = 0;
+  const target: TargetConfig = {
+    name: "abort-during-verify",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 10, delayMs: 5000 },
+  };
+
+  setTimeout(() => controller.abort(), 50);
+  const started = Date.now();
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async () => {
+      probeCount += 1;
+      return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "down" };
+    },
+  });
+  const elapsedMs = Date.now() - started;
+
+  assert.equal(record.outcome, "escalated");
+  assert.equal(record.evidence.verification?.ok, false);
+  assert.ok(probeCount <= 3);
+  assert.ok(elapsedMs < 1500, `expected bounded verification under 1500ms, got ${elapsedMs}ms`);
+});
+
+test("performs final observation and marks recovered when health recovers before abort during verify delay", async () => {
+  const controller = new AbortController();
+  let healthy = false;
+  let verifyCalls = 0;
+  const target: TargetConfig = {
+    name: "recover-during-verify-delay",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 10, delayMs: 5000 },
+  };
+
+  setTimeout(() => {
+    healthy = true;
+    controller.abort();
+  }, 60);
+
+  const started = Date.now();
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async () => {
+      verifyCalls += 1;
+      return { ok: healthy, latencyMs: 1, at: new Date().toISOString() };
+    },
+  });
+  const elapsedMs = Date.now() - started;
+
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.verification?.ok, true);
+  assert.equal(verifyCalls, 3);
+  assert.ok(elapsedMs < 1500, `expected bounded verification under 1500ms, got ${elapsedMs}ms`);
+});
+
+test("forwards signal to initial probe and performs final observation if verify probe aborts", async () => {
+  const controller = new AbortController();
+  let initialSignalSeen = false;
+  let verifyCalls = 0;
+  const target: TargetConfig = {
+    name: "abort-during-verify-probe",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 5000 },
+    recovery: { kind: "restart", allowed: true, command: "true" },
+    verification: { attempts: 3, delayMs: 1000 },
+  };
+
+  const record = await handleTarget(target, {
+    persist: false,
+    signal: controller.signal,
+    probeImpl: async (_t, probeOpts) => {
+      if (verifyCalls === 0 && !initialSignalSeen) {
+        initialSignalSeen = probeOpts?.signal === controller.signal;
+        verifyCalls = 1;
+        return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "down" };
+      }
+      if (verifyCalls === 1) {
+        verifyCalls = 2;
+        controller.abort();
+        return { ok: false, latencyMs: 1, at: new Date().toISOString(), error: "AbortError: aborted" };
+      }
+      verifyCalls += 1;
+      return { ok: true, status: 200, latencyMs: 1, at: new Date().toISOString() };
+    },
+  });
+
+  assert.equal(initialSignalSeen, true);
+  assert.equal(verifyCalls, 3);
+  assert.equal(record.outcome, "recovered");
+  assert.equal(record.evidence.verification?.ok, true);
+  assert.equal(record.evidence.verification?.attempts, 2);
 });
