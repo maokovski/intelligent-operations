@@ -120,3 +120,29 @@ test("marks an in-flight aborted command as uncertain", async () => {
   assert.equal(action.uncertain, true);
   assert.equal(action.error, "action cancelled");
 });
+
+test("waits for bounded cleanup and force-kills SIGTERM-ignoring process on abort", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-exec-sigkill-"));
+  const marker = join(dir, "late-effect");
+  const code = `process.on("SIGTERM", () => {}); setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"); }, 700);`;
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 80);
+
+  const action = await executeRestartAction(
+    target({
+      recovery: {
+        kind: "restart",
+        allowed: true,
+        command: `exec "${process.execPath}" -e ${JSON.stringify(code)}`,
+        timeoutMs: 3000,
+      },
+    }),
+    { signal: controller.signal },
+  );
+
+  assert.equal(action.ok, false);
+  assert.equal(action.uncertain, true);
+  assert.equal(action.error, "action cancelled");
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await assert.rejects(access(marker));
+});

@@ -1,9 +1,11 @@
-import { exec } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import type { ActionEvent, ActionExecutionOptions, ActionExecutor, TargetConfig } from "../types.ts";
 
-const execAsync = promisify(exec);
 const MAX_ACTION_TIMEOUT_MS = 60_000;
+const MAX_BUFFER_BYTES = 64 * 1024;
+const FORCE_KILL_GRACE_MS = 300;
+const POST_KILL_CAP_MS = 500;
 
 export class ActionNotPermittedError extends Error {
   constructor(message: string) {
@@ -12,22 +14,44 @@ export class ActionNotPermittedError extends Error {
   }
 }
 
-type ExecFailure = {
-  code?: number | string;
-  signal?: NodeJS.Signals | null;
-  stdout?: string;
-  stderr?: string;
-  killed?: boolean;
-  message?: string;
-};
-
 function isSignalAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true;
 }
 
+function appendBounded(current: string, chunk: Buffer, limit: number): { text: string; truncated: boolean } {
+  const incoming = chunk.toString("utf8");
+  const combined = current + incoming;
+  if (Buffer.byteLength(combined, "utf8") <= limit) {
+    return { text: combined, truncated: false };
+  }
+  const buf = Buffer.from(combined, "utf8").subarray(0, limit);
+  return { text: buf.toString("utf8"), truncated: true };
+}
+
+function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (pid === undefined) {
+    return;
+  }
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall back to direct child signal if process group is already gone.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Child already exited.
+  }
+}
+
 /**
  * Policy-enforcing restart executor. Validates authorization outside any caller
- * or model and marks timeouts, cancellations, or signal terminations as uncertain.
+ * or model, waits for bounded subprocess cleanup (SIGTERM then SIGKILL) on
+ * timeout or cancellation, and marks uncertain outcomes explicitly.
  */
 export async function executeRestartAction(
   target: TargetConfig,
@@ -63,53 +87,153 @@ export async function executeRestartAction(
 
   const timeoutMs = Math.min(recovery.timeoutMs ?? 15_000, MAX_ACTION_TIMEOUT_MS);
   const started = Date.now();
-  const at = () => new Date().toISOString();
 
-  try {
-    const { stdout, stderr } = await execAsync(recovery.command, {
-      timeout: timeoutMs,
-      maxBuffer: 64 * 1024,
-      killSignal: "SIGTERM",
-      signal: options.signal,
+  return new Promise<ActionEvent>((resolve) => {
+    const child = spawn(recovery.command, {
+      shell: true,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    return {
-      ok: true,
-      exitCode: 0,
-      signal: null,
-      stdout,
-      stderr,
-      durationMs: Date.now() - started,
-      at: at(),
-      uncertain: false,
-    };
-  } catch (error) {
-    const failure = error as ExecFailure;
-    const aborted =
-      isSignalAborted(options.signal) ||
-      failure.code === "ABORT_ERR" ||
-      (error instanceof Error && error.name === "AbortError");
-    const timedOut = failure.killed === true && !aborted;
-    const exitCode = typeof failure.code === "number" ? failure.code : null;
-    const signal = failure.signal ?? null;
-    const uncertain = aborted || timedOut || signal !== null || exitCode === null;
-    const errorMessage = aborted
-      ? "action cancelled"
-      : timedOut
-        ? `action timed out after ${timeoutMs}ms`
-        : (failure.message ?? (error instanceof Error ? error.message : String(error)));
 
-    return {
-      ok: false,
-      exitCode,
-      signal,
-      stdout: failure.stdout ?? "",
-      stderr: failure.stderr ?? "",
-      durationMs: Date.now() - started,
-      at: at(),
-      error: errorMessage,
-      uncertain,
+    let stdout = "";
+    let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let timedOut = false;
+    let aborted = false;
+    let terminating = false;
+    let settled = false;
+    let spawnError: Error | undefined;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let graceTimer: NodeJS.Timeout | undefined;
+    let postKillTimer: NodeJS.Timeout | undefined;
+
+    const cleanup = () => {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (postKillTimer !== undefined) clearTimeout(postKillTimer);
+      options.signal?.removeEventListener("abort", onAbort);
     };
-  }
+
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+
+      const durationMs = Date.now() - started;
+      const at = new Date().toISOString();
+      if (!aborted && !timedOut && spawnError === undefined && exitCode === 0 && signal === null && !stdoutTruncated && !stderrTruncated) {
+        resolve({
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          stdout,
+          stderr,
+          durationMs,
+          at,
+          uncertain: false,
+        });
+        return;
+      }
+
+      const uncertain =
+        aborted ||
+        timedOut ||
+        signal !== null ||
+        exitCode === null ||
+        stdoutTruncated ||
+        stderrTruncated;
+
+      let errorMessage: string | undefined;
+      if (aborted) {
+        errorMessage = "action cancelled";
+      } else if (timedOut) {
+        errorMessage = `action timed out after ${timeoutMs}ms`;
+      } else if (spawnError !== undefined) {
+        errorMessage = spawnError.message;
+      } else if (stdoutTruncated || stderrTruncated) {
+        errorMessage = "action output exceeded maxBuffer";
+      } else if (signal !== null) {
+        errorMessage = `action terminated by signal ${signal}`;
+      } else if (exitCode !== 0) {
+        errorMessage = `action exited with code ${exitCode}`;
+      }
+
+      resolve({
+        ok: false,
+        exitCode,
+        signal,
+        stdout,
+        stderr,
+        durationMs,
+        at,
+        error: errorMessage,
+        uncertain,
+      });
+    };
+
+    const beginTermination = () => {
+      if (terminating || settled) {
+        return;
+      }
+      terminating = true;
+      signalProcessTree(child, "SIGTERM");
+      graceTimer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        signalProcessTree(child, "SIGKILL");
+        postKillTimer = setTimeout(() => {
+          finish(null, "SIGKILL");
+        }, POST_KILL_CAP_MS);
+      }, FORCE_KILL_GRACE_MS);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      beginTermination();
+    };
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      beginTermination();
+    }, timeoutMs);
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (!stdoutTruncated) {
+        const next = appendBounded(stdout, chunk, MAX_BUFFER_BYTES);
+        stdout = next.text;
+        if (next.truncated) {
+          stdoutTruncated = true;
+          beginTermination();
+        }
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (!stderrTruncated) {
+        const next = appendBounded(stderr, chunk, MAX_BUFFER_BYTES);
+        stderr = next.text;
+        if (next.truncated) {
+          stderrTruncated = true;
+          beginTermination();
+        }
+      }
+    });
+
+    child.once("error", (error) => {
+      spawnError = error;
+      finish(null, null);
+    });
+
+    child.once("close", (code, signal) => {
+      finish(code, signal);
+    });
+  });
 }
 
 export const defaultActionExecutor: ActionExecutor = {
