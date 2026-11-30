@@ -18,6 +18,20 @@ function optionalInt(value: unknown, field: string, max: number, fallback: numbe
   return value === undefined ? fallback : positiveInt(value, field, max);
 }
 
+function nonNegativeInt(value: unknown, field: string, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) {
+    throw new Error(`${field} must be an integer between 0 and ${max}`);
+  }
+  return value;
+}
+
+function boundedInt(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${field} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
 function validateTarget(value: unknown, index: number): TargetConfig {
   const where = `targets[${index}]`;
   if (!isRecord(value)) {
@@ -89,6 +103,33 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     target.verification = {
       attempts: optionalInt(verification.attempts, `${where}.verification.attempts`, 20, 5),
       delayMs: optionalInt(verification.delayMs, `${where}.verification.delayMs`, 10_000, 1000),
+    };
+  }
+
+  if (value.guardrails !== undefined) {
+    const guardrails = value.guardrails;
+    if (!isRecord(guardrails)) {
+      throw new Error(`${where}.guardrails must be an object`);
+    }
+    target.guardrails = {
+      confirmFailures: optionalInt(
+        guardrails.confirmFailures,
+        `${where}.guardrails.confirmFailures`,
+        20,
+        1,
+      ),
+      cooldownMs:
+        guardrails.cooldownMs === undefined
+          ? 0
+          : nonNegativeInt(guardrails.cooldownMs, `${where}.guardrails.cooldownMs`, 86_400_000),
+      maxAttempts:
+        guardrails.maxAttempts === undefined
+          ? undefined
+          : positiveInt(guardrails.maxAttempts, `${where}.guardrails.maxAttempts`, 100),
+      windowMs:
+        guardrails.windowMs === undefined
+          ? 300_000
+          : boundedInt(guardrails.windowMs, `${where}.guardrails.windowMs`, 1000, 86_400_000),
     };
   }
 
