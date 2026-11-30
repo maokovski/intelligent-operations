@@ -45,6 +45,10 @@ export type HandleOptions = {
 
 const DEFAULT_ESCALATE_ON: readonly EscalateOutcome[] = ["escalated", "unknown"];
 
+function isAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true;
+}
+
 function computeStaleLockMs(target: TargetConfig): number {
   const probeTimeoutMs = target.probe.timeoutMs ?? 3000;
   const recoveryTimeoutMs = target.recovery?.timeoutMs ?? 15_000;
@@ -128,6 +132,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
   }
 
   try {
+    const abortedBeforeProbe = isAborted(options.signal);
     const initialProbe = await probeOnce(target, { signal: options.signal });
     const nowMs = options.now?.() ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -140,6 +145,18 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       outcome: "healthy",
       evidence: { initialProbe },
     };
+
+    // If cancellation arrived mid-probe, do not feed the aborted probe error into
+    // failure counters, state mutations, or alerts.
+    if (!abortedBeforeProbe && isAborted(options.signal) && !initialProbe.ok) {
+      record.outcome = "stopped";
+      record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
+      record.evidence.reason = "probe cancelled before classification";
+      if (persist) {
+        await appendIncident(record, stateDir);
+      }
+      return record;
+    }
 
     const state = persist
       ? await loadTargetState(target.name, stateDir, nowIso)
