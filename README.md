@@ -5,7 +5,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-**状态：设计基线 V0.1 · Phase 1 · 单目标确定性恢复闭环（无模型）**
+**状态：设计基线 V0.1 · Phase 1 · 守护进程监控与确定性恢复闭环（无模型）**
 
 ---
 
@@ -47,7 +47,7 @@ flowchart LR
 
 业务服务与可靠性服务运行时独立：智能运维的基本探测、确定性恢复、记录及启动路径不依赖 PSA 或其主 Agent。
 
-## 当前状态（2026-11-29）
+## 当前状态（2026-11-30）
 
 | 项 | 状态 |
 |---|---|
@@ -55,9 +55,10 @@ flowchart LR
 | 本地推理 | Ollama 0.40.19，launchd 常驻，仅回环监听 |
 | 本地模型 | Qwen3.5 4B / Q4_K_M，3.3 GB 权重，32K 上下文 |
 | 恢复循环候选 | Pi 源码运行，已跑通工具调用闭环 |
-| 单目标闭环 | 已实现：探针、白名单重启、独立验证、JSONL 记录、CLI |
-| 事件分类、去抖、路由、并发控制 | 未开始 |
-| 本地模型接入恢复循环 | 未开始 |
+| 单目标闭环 | 已实现：HTTP 探针、白名单重启、独立验证、JSONL 记录、CLI |
+| 事件分类、去抖、路由、并发控制 | 已实现：去抖确认、冷却、滑窗重试预算、文件排他锁、策略路由、离线告警出箱 |
+| 多目标守护与巡检 CLI | 已实现：`watch` 周期循环、`status` / `incidents` 查询、`launchd` 模板 |
+| 本地模型接入恢复循环 | 未开始（Phase 2 待实现） |
 
 实测记录：4B 模型加载后约占 4.3 GB 统一内存；一次「读日志并判断是否报错」的完整 Agent 往返，冷启动约 15 s，模型常驻后约 10 s。
 
@@ -70,28 +71,37 @@ npm install         # 仅 typescript 与 @types/node
 npm run check       # tsc --noEmit + node --test
 
 cp config/targets.example.json config/targets.json   # 本地配置不进仓库
-node src/cli.ts list   -c config/targets.json
-node src/cli.ts probe  -c config/targets.json -t <name>   # 只读，健康退出 0
-node src/cli.ts handle -c config/targets.json -t <name>   # 闭环；escalated 退出 1
+node src/cli.ts list      -c config/targets.json
+node src/cli.ts probe     -c config/targets.json -t <name>   # 只读，健康退出 0
+node src/cli.ts handle    -c config/targets.json -t <name>   # 闭环；escalated/unknown 退出 1
+node src/cli.ts watch     -c config/targets.json [-t <name>] # 多目标周期巡检，SIGINT/SIGTERM 退出
+node src/cli.ts status    -c config/targets.json [-t <name>] # 查看持久化状态与待发告警
+node src/cli.ts incidents [-t <name>] [-n 20]                # 查看近期事故记录
 ```
 
 恢复命令只在目标的 `recovery.allowed` 为 `true` 时执行；未授权时记录 `escalated` 并退出 1。事故记录默认写入 `~/.intelligent-operations/incidents/<date>.jsonl`，可用 `IOA_STATE_DIR` 覆盖。
 
-## 目录（当前 / 规划）
+## 目录
 
 ```text
 .
 ├── README.md
 ├── AGENTS.md                                    # 编码 Agent 工作约定
-└── Intelligent_Operations_Architecture_V0.1.md  # 架构与验证基线
-
-# 规划（按实际实现增加，不预建空目录）
-src/
-├── monitor/        # 探针、健康检测、成熟工具接入
-├── supervisor/     # 事件、路由、生命周期
-├── recovery/       # 确定性恢复、本地模型适配
-├── executor/       # 权限与工具反馈
-└── verification/   # 独立核验、记录与通知
+├── Intelligent_Operations_Architecture_V0.1.md  # 架构与验证基线
+├── config/                                      # 示例配置（真实配置不进仓库）
+├── deploy/                                      # launchd 示例模板
+├── docs/                                        # 需求规格与后续拆分文档
+├── src/
+│   ├── cli.ts                                   # CLI 入口
+│   ├── config.ts                                # 配置加载与校验
+│   ├── types.ts                                 # 核心契约类型
+│   ├── monitor/                                 # 探针、watch 周期循环
+│   ├── supervisor/                              # 事件分类、路由、状态与锁、主循环
+│   ├── recovery/                                # 确定性恢复（Phase 2 本地模型待接入）
+│   ├── executor/                                # 权限校验与受控执行器
+│   ├── incidents/                               # JSONL 事故流水账
+│   └── verification/                            # 独立核验与离线告警出箱
+└── tests/                                       # 单元与 CLI 集成测试
 ```
 
 ## 文档
