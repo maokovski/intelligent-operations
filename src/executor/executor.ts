@@ -170,10 +170,13 @@ export async function executeRestartAction(
         spawnError === undefined &&
         exitCode === 0 &&
         signal === null;
-      const uncertain = aborted || timedOut || signal !== null || exitCode === null;
+      const notStarted = spawnError !== undefined && child.pid === undefined;
+      const uncertain = !notStarted && (aborted || timedOut || signal !== null || exitCode === null);
 
       let errorMessage: string | undefined;
-      if (aborted) {
+      if (notStarted && spawnError !== undefined) {
+        errorMessage = spawnError.message;
+      } else if (aborted) {
         errorMessage = "action cancelled";
       } else if (timedOut) {
         errorMessage = `action timed out after ${timeoutMs}ms`;
@@ -195,6 +198,7 @@ export async function executeRestartAction(
         at,
         ...(errorMessage !== undefined ? { error: errorMessage } : {}),
         uncertain,
+        ...(notStarted ? { notStarted: true } : {}),
         ...(stdoutAcc.truncated || stderrAcc.truncated ? { outputTruncated: true } : {}),
       });
     };

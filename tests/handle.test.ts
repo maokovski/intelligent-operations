@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ActionNotPermittedError } from "../src/executor/executor.ts";
+import { readRecentIncidents } from "../src/incidents/store.ts";
 import { handleTarget } from "../src/supervisor/handle.ts";
 import { initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { ActionEvent, TargetConfig } from "../src/types.ts";
@@ -15,6 +16,44 @@ import { freePort, httpHealthy, waitFor } from "./helpers.ts";
 
 const servicePath = fileURLToPath(new URL("./fixtures/service.mjs", import.meta.url));
 const restartPath = fileURLToPath(new URL("./fixtures/restart-service.mjs", import.meta.url));
+
+test("confirmed launch failures do not consume attempts or block a repaired action", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-start-failure-"));
+  const executable = join(stateDir, "restart");
+  const target: TargetConfig = {
+    name: "start-failure",
+    probe: { url: "http://127.0.0.1:9" },
+    recovery: { kind: "restart", allowed: true, executable, args: [] },
+    guardrails: { maxAttempts: 1, cooldownMs: 1000 },
+  };
+  const run = () => handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: false, at: new Date().toISOString(), latencyMs: 0 }),
+  });
+  assert.match((await run()).evidence.action?.error ?? "", /ENOENT/);
+  const repeated = await run();
+  assert.equal(repeated.evidence.action?.notStarted, true);
+  assert.equal(repeated.evidence.action?.uncertain, false);
+  assert.equal((await readRecentIncidents(stateDir)).length, 1);
+
+  await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+  assert.match((await run()).evidence.action?.error ?? "", /EACCES/);
+  const state = await loadTargetState(target.name, stateDir);
+  assert.equal(state.lastUnknownAt, undefined);
+  assert.equal(state.cooldownUntil, undefined);
+  assert.deepEqual(state.attemptTimestamps, []);
+  assert.equal((await readPendingAlerts(stateDir)).length, 1);
+
+  await chmod(executable, 0o700);
+  let probeCount = 0;
+  const recovered = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: ++probeCount > 1, at: new Date().toISOString(), latencyMs: 0 }),
+  });
+  assert.equal(recovered.outcome, "recovered");
+  assert.equal(recovered.evidence.action?.exitCode, 0);
+  assert.equal(recovered.evidence.verification?.ok, true);
+});
 
 function buildTarget(port: number, pidFile: string, allowed = true): TargetConfig {
   return {

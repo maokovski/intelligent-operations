@@ -205,7 +205,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
 
-    const finish = async (nextState: TargetState): Promise<IncidentRecord> => {
+    const finish = async (nextState: TargetState, recordIncident = true): Promise<IncidentRecord> => {
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
       const alertIncidentId = nextState.openIncidentId ?? state.openIncidentId ?? record.id;
       let stateToSave: TargetState =
@@ -247,7 +247,9 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
       if (persist) {
         await saveTargetState(stateToSave, stateDir);
-        await appendIncident(record, stateDir);
+        if (recordIncident || record.evidence.alertId !== undefined || alertError !== undefined) {
+          await appendIncident(record, stateDir);
+        }
       }
 
       if (alertError !== undefined) {
@@ -508,6 +510,19 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     }
 
     record.evidence.action = resolvedAction;
+    if (lastExecutedAction?.notStarted === true && !lastExecutedAction.uncertain) {
+      const reason = lastExecutedAction.error ?? "recovery process did not start";
+      record.outcome = "escalated";
+      record.evidence.reason = reason;
+      return await finish({
+        ...classification.nextState,
+        lifecycle: "escalated",
+        openIncidentId,
+        lastOutcome: "escalated",
+        lastStartFailure: reason,
+      }, state.lastStartFailure !== reason || state.openIncidentId !== openIncidentId);
+    }
+
     try {
       record.evidence.verification = await verifyRecovery(target, probeOnce, { signal: options.signal });
     } catch (error) {

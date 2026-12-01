@@ -137,6 +137,7 @@ export type ActionEvent = {
   at: string;
   error?: string;
   uncertain: boolean;
+  notStarted?: true;
   outputTruncated?: boolean;
   skipped?: boolean;
 };
@@ -178,6 +179,7 @@ export type TargetState = {
   pausedUntil?: string;
   attemptTimestamps: string[];
   lastUnknownAt?: string;
+  lastStartFailure?: string;
   lastProbeAt?: string;
   lastOutcome?: IncidentOutcome;
   lastAlertedIncidentId?: string;
