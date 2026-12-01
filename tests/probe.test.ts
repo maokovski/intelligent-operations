@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { runBoundedCommand } from "../src/monitor/probe-adapters.ts";
+import { runBoundedCommand, sanitizeSummary } from "../src/monitor/probe-adapters.ts";
 import { describeProbe, probe } from "../src/monitor/probe.ts";
 import type { TargetConfig } from "../src/types.ts";
 import { freePort } from "./helpers.ts";
@@ -417,9 +417,483 @@ test("command matching uses the full bounded output and reports overflow as inde
 
 test("describes configured probe targets", () => {
   assert.equal(describeProbe({ url: "http://127.0.0.1:80/h" }), "http://127.0.0.1:80/h");
+  assert.equal(describeProbe({ kind: "http", url: "https://127.0.0.1:8443/h" }), "https://127.0.0.1:8443/h");
   assert.equal(describeProbe({ kind: "tcp", host: "127.0.0.1", port: 7890 }), "tcp://127.0.0.1:7890");
   assert.equal(describeProbe({ kind: "launchd", label: "com.a", domain: "gui/501" }), "launchd://gui/501/com.a");
+  assert.equal(describeProbe({ kind: "launchd", label: "com.a" }), "launchd://com.a");
   assert.equal(describeProbe({ kind: "interface", interface: "en1" }), "interface://en1");
   assert.equal(describeProbe({ kind: "dns", hostname: "localhost" }), "dns://localhost");
   assert.equal(describeProbe({ kind: "command", argv: ["/usr/sbin/scutil", "--dns"] }), "command:/usr/sbin/scutil");
+});
+
+test("http probe honors method, expectedStatus, manual redirects, timeout, abort, and error classification", async (t) => {
+  let lastMethod: string | undefined;
+  let mode: "ok" | "redirect" | "stall" = "ok";
+  const sockets = new Set<net.Socket>();
+  const server = http.createServer((req, res) => {
+    lastMethod = req.method;
+    if (mode === "stall") {
+      return;
+    }
+    if (mode === "redirect") {
+      res.writeHead(302, { Location: "/other" });
+      res.end();
+      return;
+    }
+    res.writeHead(204);
+    res.end();
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const headOk = await probe({
+    name: "http-head",
+    probe: { kind: "http", url: `http://127.0.0.1:${port}/health`, method: "HEAD", expectedStatus: 204, timeoutMs: 500 },
+  });
+  assert.equal(headOk.ok, true);
+  assert.equal(headOk.status, 204);
+  assert.equal(lastMethod, "HEAD");
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const finalObs = await probe(
+    { name: "http-final-obs", probe: { url: `http://127.0.0.1:${port}/health`, expectedStatus: 204, timeoutMs: 500 } },
+    { signal: preAborted.signal },
+  );
+  assert.equal(finalObs.ok, true);
+
+  mode = "redirect";
+  const redirected = await probe({
+    name: "http-redirect",
+    probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 500 },
+  });
+  assert.equal(redirected.ok, false);
+  assert.equal(redirected.status, 302);
+  assert.equal(redirected.indeterminate, undefined);
+
+  mode = "stall";
+  const timedOut = await probe({
+    name: "http-timeout",
+    probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 60 },
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.indeterminate, undefined);
+  assert.ok((timedOut.error ?? "").length > 0);
+
+  const abortCtrl = new AbortController();
+  setTimeout(() => abortCtrl.abort(), 30);
+  const aborted = await probe(
+    { name: "http-abort", probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 2000 } },
+    { signal: abortCtrl.signal },
+  );
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.indeterminate, true);
+
+  const econnRefused = Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+  const aggEndpoint = await probe(targetFor("http://127.0.0.1:9/health"), {
+    fetchImpl: async () => {
+      throw new AggregateError([econnRefused], "all failed");
+    },
+  });
+  assert.equal(aggEndpoint.ok, false);
+  assert.equal(aggEndpoint.indeterminate, undefined);
+
+  const aggEmpty = await probe(targetFor("http://127.0.0.1:9/health"), {
+    fetchImpl: async () => {
+      throw new AggregateError([], "empty");
+    },
+  });
+  assert.equal(aggEmpty.ok, false);
+  assert.equal(aggEmpty.indeterminate, true);
+
+  const aggMixed = await probe(targetFor("http://127.0.0.1:9/health"), {
+    fetchImpl: async () => {
+      throw new AggregateError([econnRefused, new Error("other")], "mixed");
+    },
+  });
+  assert.equal(aggMixed.ok, false);
+  assert.equal(aggMixed.indeterminate, true);
+
+  const causeEndpoint = await probe(targetFor("http://127.0.0.1:9/health"), {
+    fetchImpl: async () => {
+      throw new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+    },
+  });
+  assert.equal(causeEndpoint.ok, false);
+  assert.equal(causeEndpoint.indeterminate, undefined);
+  assert.match(causeEndpoint.error ?? "", /ECONNRESET/);
+
+  const causeIndeterminate = await probe(targetFor("http://127.0.0.1:9/health"), {
+    fetchImpl: async () => {
+      throw new TypeError("fetch failed", { cause: Object.assign(new Error("not found"), { code: "ENOTFOUND" }) });
+    },
+  });
+  assert.equal(causeIndeterminate.ok, false);
+  assert.equal(causeIndeterminate.indeterminate, true);
+  assert.match(causeIndeterminate.error ?? "", /ENOTFOUND/);
+
+  const nonError = await probe(targetFor("http://127.0.0.1:9/health"), {
+    fetchImpl: async () => {
+      throw "raw\nfailure\x00text";
+    },
+  });
+  assert.equal(nonError.ok, false);
+  assert.equal(nonError.indeterminate, true);
+  assert.equal(nonError.error, "raw failure text");
+});
+
+test("tcp probe handles synchronous abort as indeterminate and marks invalid port indeterminate", async (t) => {
+  const server = net.createServer((socket) => socket.end());
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const controller = new AbortController();
+  const pending = probe(
+    { name: "tcp-abort", probe: { kind: "tcp", host: "127.0.0.1", port, timeoutMs: 2000 } },
+    { signal: controller.signal },
+  );
+  controller.abort();
+  const aborted = await pending;
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.indeterminate, true);
+  assert.equal(aborted.kind, "tcp");
+  assert.equal(aborted.error, "tcp probe cancelled");
+
+  const invalidPort = await probe({
+    name: "tcp-invalid-port",
+    probe: { kind: "tcp", host: "127.0.0.1", port: 70_000, timeoutMs: 500 },
+  });
+  assert.equal(invalidPort.ok, false);
+  assert.equal(invalidPort.indeterminate, true);
+});
+
+test("dns probe distinguishes definite vs indeterminate errors, abort, non-array, and family 6", async () => {
+  for (const code of ["ENOTFOUND", "ENODATA"]) {
+    const res = await probe(
+      { name: "dns-definite", probe: { kind: "dns", hostname: "missing.invalid", timeoutMs: 500 } },
+      {
+        dnsLookupImpl: async () => {
+          throw Object.assign(new Error(code), { code });
+        },
+      },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.indeterminate, undefined);
+  }
+
+  for (const err of [Object.assign(new Error("temp"), { code: "EAI_AGAIN" }), new Error("generic")]) {
+    const res = await probe(
+      { name: "dns-indet", probe: { kind: "dns", hostname: "temp.invalid", timeoutMs: 500 } },
+      {
+        dnsLookupImpl: async () => {
+          throw err;
+        },
+      },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.indeterminate, true);
+  }
+
+  const timeoutRes = await probe(
+    { name: "dns-timeout", probe: { kind: "dns", hostname: "slow.invalid", timeoutMs: 25 } },
+    { dnsLookupImpl: () => new Promise(() => undefined) },
+  );
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.indeterminate, true);
+
+  const abortCtrl = new AbortController();
+  const abortPending = probe(
+    { name: "dns-abort", probe: { kind: "dns", hostname: "abort.invalid", timeoutMs: 2000 } },
+    { signal: abortCtrl.signal, dnsLookupImpl: () => new Promise(() => undefined) },
+  );
+  abortCtrl.abort();
+  const aborted = await abortPending;
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.indeterminate, true);
+  assert.match(aborted.error ?? "", /cancelled/);
+
+  const nonArray = await probe(
+    { name: "dns-nonarray", probe: { kind: "dns", hostname: "bad.invalid", timeoutMs: 500 } },
+    { dnsLookupImpl: (async () => "bad" as unknown as Array<{ address: string; family: number }>) },
+  );
+  assert.equal(nonArray.ok, false);
+  assert.equal(nonArray.indeterminate, true);
+
+  let seenFamily: number | undefined;
+  const family6 = await probe(
+    { name: "dns-v6", probe: { kind: "dns", hostname: "localhost", family: 6, timeoutMs: 500 } },
+    {
+      dnsLookupImpl: async (_host, opts) => {
+        seenFamily = opts.family;
+        return [{ address: "::1", family: 6 }];
+      },
+    },
+  );
+  assert.equal(family6.ok, true);
+  assert.equal(seenFamily, 6);
+});
+
+test("launchd probe handles platform guard, default domain, parser variants, and runner failures", async () => {
+  const nonDarwin = await probe(
+    { name: "launchd-linux", probe: { kind: "launchd", label: "com.test.svc" } },
+    { platform: "linux" },
+  );
+  assert.equal(nonDarwin.ok, false);
+  assert.equal(nonDarwin.indeterminate, true);
+  assert.match(nonDarwin.error ?? "", /only supported on darwin/);
+
+  let seenArgv: readonly string[] = [];
+  const defaultDomain = await probe(
+    { name: "launchd-default-domain", probe: { kind: "launchd", label: "com.test.svc" } },
+    {
+      platform: "darwin",
+      commandRunner: async (argv) => {
+        seenArgv = argv;
+        return {
+          exitCode: 0, signal: null, stdout: "\tpid = 4242\n", stderr: "", timedOut: false, aborted: false,
+        };
+      },
+    },
+  );
+  const expectedDomain = typeof process.getuid === "function" ? `gui/${process.getuid()}` : "system";
+  assert.deepEqual(seenArgv, ["launchctl", "print", `${expectedDomain}/com.test.svc`]);
+  assert.equal(defaultDomain.ok, true);
+
+  const pidZero = await probe(
+    { name: "launchd-pid0", probe: { kind: "launchd", label: "com.test.svc", domain: "system", requireRunning: true } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "\tpid = 0\n", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(pidZero.ok, false);
+  assert.equal(pidZero.indeterminate, undefined);
+
+  const missingStateAndPid = await probe(
+    { name: "launchd-empty", probe: { kind: "launchd", label: "com.test.svc", domain: "system" } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "no fields here", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(missingStateAndPid.ok, false);
+  assert.equal(missingStateAndPid.indeterminate, true);
+
+  for (const runResult of [
+    { exitCode: 1, signal: null, stdout: "", stderr: "permission denied", timedOut: false, aborted: false },
+    { exitCode: 113, signal: null, stdout: "", stderr: "unrelated error", timedOut: false, aborted: false },
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: true },
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: true, aborted: false },
+    { exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false, outputOverflow: true as const },
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false, spawnError: "ENOENT" },
+    { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: false, aborted: false },
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false },
+  ]) {
+    const res = await probe(
+      { name: "launchd-fail", probe: { kind: "launchd", label: "com.test.svc", domain: "system" } },
+      { platform: "darwin", commandRunner: async () => runResult },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.indeterminate, true);
+  }
+});
+
+test("interface probe handles darwin ifconfig edge cases and non-darwin networkInterfaces fallback", async () => {
+  const notFound = await probe(
+    { name: "if-missing", probe: { kind: "interface", interface: "en9" } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 1, signal: null, stdout: "", stderr: "ifconfig: interface en9 does not exist", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(notFound.ok, false);
+  assert.equal(notFound.indeterminate, undefined);
+  assert.equal(notFound.error, "interface not found");
+
+  const unexpectedErr = await probe(
+    { name: "if-err", probe: { kind: "interface", interface: "en1" } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 2, signal: null, stdout: "", stderr: "unknown failure", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(unexpectedErr.ok, false);
+  assert.equal(unexpectedErr.indeterminate, true);
+
+  const noFlags = await probe(
+    { name: "if-noflags", probe: { kind: "interface", interface: "en1" } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "invalid output", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(noFlags.ok, false);
+  assert.equal(noFlags.indeterminate, true);
+
+  const downIface = await probe(
+    { name: "if-down", probe: { kind: "interface", interface: "en1" } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "en1: flags=8802<BROADCAST> mtu 1500\n", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(downIface.ok, false);
+  assert.equal(downIface.indeterminate, undefined);
+  assert.match(downIface.summary ?? "", /down,not-running/);
+
+  const loopback = await probe(
+    { name: "if-lo", probe: { kind: "interface", interface: "lo0" } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(loopback.ok, true);
+
+  const missingIpv4 = await probe(
+    { name: "if-no-v4", probe: { kind: "interface", interface: "en1", requireIpv4: true } },
+    {
+      platform: "darwin",
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "en1: flags=8863<UP,RUNNING> mtu 1500\n\tstatus: active\n", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(missingIpv4.ok, false);
+  assert.equal(missingIpv4.indeterminate, undefined);
+  assert.equal(missingIpv4.error, "interface has no IPv4 address");
+
+  const linuxMissing = await probe(
+    { name: "if-linux-missing", probe: { kind: "interface", interface: "eth0" } },
+    { platform: "linux", networkInterfacesImpl: () => ({}) },
+  );
+  assert.equal(linuxMissing.ok, false);
+  assert.equal(linuxMissing.indeterminate, undefined);
+
+  const linuxV4 = await probe(
+    { name: "if-linux-v4", probe: { kind: "interface", interface: "eth0", requireIpv4: true } },
+    {
+      platform: "linux",
+      networkInterfacesImpl: () => ({
+        eth0: [{ address: "192.0.2.10", family: 4, internal: false }],
+      }),
+    },
+  );
+  assert.equal(linuxV4.ok, true);
+  assert.equal(linuxV4.summary, "up,ipv4=present");
+
+  const linuxV6OnlyAllowed = await probe(
+    { name: "if-linux-v6", probe: { kind: "interface", interface: "eth0", requireIpv4: false } },
+    {
+      platform: "linux",
+      networkInterfacesImpl: () => ({
+        eth0: [{ address: "fe80::1", family: "IPv6", internal: false }],
+      }),
+    },
+  );
+  assert.equal(linuxV6OnlyAllowed.ok, true);
+  assert.equal(linuxV6OnlyAllowed.summary, "up,ipv4=absent");
+
+  const linuxV6OnlyRequired = await probe(
+    { name: "if-linux-v6-req", probe: { kind: "interface", interface: "eth0", requireIpv4: true } },
+    {
+      platform: "linux",
+      networkInterfacesImpl: () => ({
+        eth0: [{ address: "fe80::1", family: "IPv6", internal: false }],
+      }),
+    },
+  );
+  assert.equal(linuxV6OnlyRequired.ok, false);
+  assert.equal(linuxV6OnlyRequired.error, "interface has no IPv4 address");
+});
+
+test("command probe, runBoundedCommand, and sanitizeSummary handle edge cases", async () => {
+  const exitMismatch = await probe(
+    { name: "cmd-exit-mismatch", probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"] } },
+    {
+      commandRunner: async () => ({
+        exitCode: 2, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(exitMismatch.ok, false);
+  assert.equal(exitMismatch.indeterminate, undefined);
+  assert.equal(exitMismatch.status, 2);
+
+  const customExitOk = await probe(
+    { name: "cmd-exit-2", probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], expectedExitCode: 2 } },
+    {
+      commandRunner: async () => ({
+        exitCode: 2, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false,
+      }),
+    },
+  );
+  assert.equal(customExitOk.ok, true);
+  assert.equal(customExitOk.status, 2);
+
+  for (const runResult of [
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: true },
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: true, aborted: false },
+    { exitCode: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false, spawnError: "ENOENT" },
+    { exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", timedOut: false, aborted: false },
+  ]) {
+    const res = await probe(
+      { name: "cmd-indet", probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"] } },
+      { commandRunner: async () => runResult },
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.indeterminate, true);
+  }
+
+  for (const emptyArgv of [[], ["   "]] as const) {
+    const emptyRes = await runBoundedCommand(emptyArgv, { timeoutMs: 500 });
+    assert.equal(emptyRes.spawnError, "empty command argv");
+  }
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const abortedRes = await runBoundedCommand([process.execPath, "--version"], {
+    timeoutMs: 500,
+    signal: preAborted.signal,
+  });
+  assert.equal(abortedRes.aborted, true);
+  assert.equal(abortedRes.exitCode, null);
+
+  const missingExe = await runBoundedCommand(["/nonexistent/ioa-probe-missing-bin"], { timeoutMs: 500 });
+  assert.equal(missingExe.exitCode, null);
+  assert.ok((missingExe.spawnError ?? "").length > 0);
+
+  const stderrOverflow = await runBoundedCommand(
+    [process.execPath, "-e", "process.stderr.write('e'.repeat(70_000))"],
+    { timeoutMs: 2000 },
+  );
+  assert.equal(stderrOverflow.outputOverflow, true);
+
+  assert.equal(sanitizeSummary("  hello\x00\n\tworld\x7f  "), "hello world");
+  assert.equal(sanitizeSummary("abcdefghij", 7), "abcd...");
 });
