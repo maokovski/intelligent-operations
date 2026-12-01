@@ -91,6 +91,7 @@ function isValidTargetState(value: unknown): value is TargetState {
     (candidate.pausedUntil === undefined ||
       (typeof candidate.pausedUntil === "string" && Number.isFinite(Date.parse(candidate.pausedUntil)))) &&
     isOptionalString(candidate.lastUnknownAt) &&
+    isOptionalString(candidate.lastStartFailure) &&
     isOptionalString(candidate.lastProbeAt) &&
     isOptionalString(candidate.lastAlertedIncidentId) &&
     (candidate.lastAlertedOutcome === undefined ||
