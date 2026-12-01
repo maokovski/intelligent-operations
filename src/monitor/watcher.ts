@@ -8,6 +8,7 @@ export type WatchOptions = {
   allTargets?: readonly TargetConfig[];
   handleImpl?: (target: TargetConfig, options: HandleOptions) => Promise<IncidentRecord>;
   onRecord?: (record: IncidentRecord) => void;
+  onIncident?: HandleOptions["onIncident"];
   onError?: (target: TargetConfig, error: unknown) => void;
   maxCycles?: number;
 };
@@ -64,6 +65,8 @@ export async function watchTargets(config: Config, options: WatchOptions = {}): 
           stateDir: options.stateDir,
           signal: options.signal,
           allTargets: options.allTargets ?? config.targets,
+          recordHealthyHeartbeat: false,
+          onIncident: options.onIncident,
         });
         options.onRecord?.(record);
       } catch (error) {
