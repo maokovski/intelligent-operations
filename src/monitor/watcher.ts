@@ -5,6 +5,7 @@ import type { Config, IncidentRecord, TargetConfig } from "../types.ts";
 export type WatchOptions = {
   stateDir?: string;
   signal?: AbortSignal;
+  allTargets?: readonly TargetConfig[];
   handleImpl?: (target: TargetConfig, options: HandleOptions) => Promise<IncidentRecord>;
   onRecord?: (record: IncidentRecord) => void;
   onError?: (target: TargetConfig, error: unknown) => void;
@@ -62,6 +63,7 @@ export async function watchTargets(config: Config, options: WatchOptions = {}): 
         const record = await handleFn(target, {
           stateDir: options.stateDir,
           signal: options.signal,
+          allTargets: options.allTargets ?? config.targets,
         });
         options.onRecord?.(record);
       } catch (error) {

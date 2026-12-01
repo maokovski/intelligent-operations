@@ -180,3 +180,132 @@ test("validates probe.intervalMs defaults and bounds", () => {
     );
   }
 });
+
+test("validates capability probe catalog kinds and rejects invalid definitions or unlisted commands", () => {
+  const cfg = validateConfig({
+    targets: [
+      {
+        name: "http-explicit",
+        probe: { kind: "http", url: "https://127.0.0.1:8443/health", method: "HEAD" },
+      },
+      {
+        name: "tcp-proxy",
+        probe: { kind: "tcp", host: "127.0.0.1", port: 7890 },
+      },
+      {
+        name: "launchd-ollama",
+        probe: { kind: "launchd", label: "com.example.ollama", domain: "gui/501", requireRunning: false },
+      },
+      {
+        name: "iface-wifi",
+        probe: { kind: "interface", interface: "en1", requireIpv4: true },
+      },
+      {
+        name: "dns-core",
+        probe: { kind: "dns", hostname: "localhost", family: 4 },
+      },
+      {
+        name: "cmd-dns-settings",
+        probe: {
+          kind: "command",
+          argv: ["/usr/sbin/scutil", "--dns"],
+          expectedExitCode: 0,
+          matchStdout: "ok",
+        },
+      },
+    ],
+  });
+
+  assert.equal(cfg.targets.length, 6);
+  assert.equal(cfg.targets[0]?.probe.kind, "http");
+  assert.equal(cfg.targets[1]?.probe.kind, "tcp");
+  assert.equal(cfg.targets[2]?.probe.kind, "launchd");
+  assert.equal(cfg.targets[3]?.probe.kind, "interface");
+  assert.equal(cfg.targets[4]?.probe.kind, "dns");
+  assert.equal(cfg.targets[5]?.probe.kind, "command");
+
+  const invalidProbes: unknown[] = [
+    { kind: "unknown-kind" },
+    { kind: "tcp", host: "  ", port: 80 },
+    { kind: "tcp", host: "bad host", port: 80 },
+    { kind: "tcp", host: "127.0.0.1", port: 0 },
+    { kind: "tcp", host: "127.0.0.1", port: 70000 },
+    { kind: "launchd", label: "bad label!" },
+    { kind: "launchd", label: "-bad" },
+    { kind: "launchd", label: ".." },
+    { kind: "launchd", label: "com.ok", domain: "invalid" },
+    { kind: "interface", interface: "en 0" },
+    { kind: "interface", interface: "-a" },
+    { kind: "dns", hostname: ".bad.host" },
+    { kind: "dns", hostname: "-bad" },
+    { kind: "dns", hostname: "bad..host" },
+    { kind: "dns", hostname: "localhost", family: 5 },
+    { kind: "command", argv: [] },
+    { kind: "command", argv: ["   "] },
+    { kind: "command", argv: ["/bin/sh", "-c", "true"] },
+    { kind: "command", argv: [process.execPath, "--version"] },
+    { kind: "command", argv: ["scutil", "--dns"] },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--proxy"] },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns", "extra"] },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], expectedExitCode: 256 },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], matchStdout: "" },
+  ];
+
+  for (const probe of invalidProbes) {
+    assert.throws(() =>
+      validateConfig({
+        targets: [{ name: "bad-probe", probe }],
+      }),
+    );
+  }
+});
+
+test("validates dependsOn deduplication, missing parents, self-deps, and cycles", () => {
+  const valid = validateConfig({
+    targets: [
+      { name: "nic", probe: { kind: "interface", interface: "lo0" } },
+      { name: "dns", probe: { kind: "dns", hostname: "localhost" }, dependsOn: ["nic", "nic"] },
+      { name: "api", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["dns"] },
+    ],
+  });
+  assert.deepEqual(valid.targets[1]?.dependsOn, ["nic"]);
+
+  // Unknown parent
+  assert.throws(() =>
+    validateConfig({
+      targets: [{ name: "api", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["missing"] }],
+    }),
+    /unknown target/,
+  );
+
+  // Self dependency
+  assert.throws(() =>
+    validateConfig({
+      targets: [{ name: "self", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["self"] }],
+    }),
+    /cannot depend on itself/,
+  );
+
+  // 2-node cycle
+  assert.throws(() =>
+    validateConfig({
+      targets: [
+        { name: "a", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["b"] },
+        { name: "b", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["a"] },
+      ],
+    }),
+    /cycle/,
+  );
+
+  // 3-node cycle
+  assert.throws(() =>
+    validateConfig({
+      targets: [
+        { name: "a", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["b"] },
+        { name: "b", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["c"] },
+        { name: "c", probe: { url: "http://127.0.0.1:8080/health" }, dependsOn: ["a"] },
+      ],
+    }),
+    /cycle/,
+  );
+});

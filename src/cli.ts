@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { loadConfig } from "./config.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
-import { probe } from "./monitor/probe.ts";
+import { describeProbe, probe } from "./monitor/probe.ts";
 import { watchTargets } from "./monitor/watcher.ts";
 import { handleTarget } from "./supervisor/handle.ts";
 import { listTargetStates } from "./supervisor/state.ts";
@@ -11,6 +11,7 @@ import { readPendingAlerts } from "./verification/notifier.ts";
 const USAGE = `intelligent-operations
 
 Usage:
+  node src/cli.ts validate  --config <path> [--probe] [--target <name>]
   node src/cli.ts list      --config <path>
   node src/cli.ts probe     --config <path> --target <name>
   node src/cli.ts handle    --config <path> --target <name>
@@ -19,6 +20,7 @@ Usage:
   node src/cli.ts incidents [--target <name>] [--limit <n>]
 
 Commands:
+  validate   Validate config schema, capability catalog, and optional read-only probes.
   list       Show configured targets and whether recovery is authorized.
   probe      Run one read-only health probe; exit 0 when healthy.
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
@@ -30,6 +32,7 @@ Commands:
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
   -t, --target <name>   Target name filter
+      --probe           Run one read-only probe per selected target during validate
   -n, --limit <n>       Maximum incident records to show (1-500, default: 20)
   -h, --help            Show this help
 
@@ -65,6 +68,7 @@ async function main(argv: string[]): Promise<number> {
     options: {
       config: { type: "string", short: "c" },
       target: { type: "string", short: "t" },
+      probe: { type: "boolean" },
       limit: { type: "string", short: "n" },
       help: { type: "boolean", short: "h" },
     },
@@ -93,10 +97,85 @@ async function main(argv: string[]): Promise<number> {
   const configPath = values.config ?? "config/targets.json";
   const config = await loadConfig(configPath);
 
+  if (command === "validate") {
+    const selected = selectTargets(config.targets, values.target);
+    if (selected === null) {
+      process.stderr.write(`unknown target: ${values.target}\n`);
+      return 2;
+    }
+
+    if (values.probe !== true) {
+      const summary = selected.map((target) => ({
+        target: target.name,
+        probeKind: target.probe.kind ?? "http",
+        probe: describeProbe(target.probe),
+        dependsOn: target.dependsOn ?? [],
+        authorized: target.recovery?.allowed === true,
+      }));
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            valid: true,
+            configPath,
+            targetCount: selected.length,
+            targets: summary,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
+
+    const controller = new AbortController();
+    const onSignal = () => controller.abort();
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    try {
+      const results = [];
+      let probesOk = true;
+      for (const target of selected) {
+        if (controller.signal.aborted) {
+          probesOk = false;
+          break;
+        }
+        const probeResult = await probe(target, { signal: controller.signal });
+        if (!probeResult.ok) {
+          probesOk = false;
+        }
+        results.push({
+          target: target.name,
+          probeKind: target.probe.kind ?? "http",
+          probe: describeProbe(target.probe),
+          dependsOn: target.dependsOn ?? [],
+          authorized: target.recovery?.allowed === true,
+          probeResult,
+        });
+      }
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            valid: true,
+            configPath,
+            targetCount: selected.length,
+            probesOk,
+            targets: results,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return probesOk ? 0 : 1;
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
+  }
+
   if (command === "list") {
     for (const target of config.targets) {
       const mode = target.recovery?.allowed === true ? "restart:authorized" : "read-only";
-      process.stdout.write(`${target.name}\t${target.probe.url}\t${mode}\n`);
+      process.stdout.write(`${target.name}\t${describeProbe(target.probe)}\t${mode}\n`);
     }
     return 0;
   }
@@ -115,9 +194,15 @@ async function main(argv: string[]): Promise<number> {
     const stateMap = new Map(persistedStates.map((entry) => [entry.target, entry]));
     const targets = selected.map((target) => {
       const state = stateMap.get(target.name);
+      const probeKind = target.probe.kind ?? "http";
       return {
         target: target.name,
-        url: target.probe.url,
+        probeKind,
+        probe: describeProbe(target.probe),
+        ...(target.probe.kind === undefined || target.probe.kind === "http"
+          ? { url: target.probe.url }
+          : {}),
+        dependsOn: target.dependsOn ?? [],
         intervalMs: target.probe.intervalMs ?? 30_000,
         authorized: target.recovery?.allowed === true,
         policy: {
@@ -171,6 +256,7 @@ async function main(argv: string[]): Promise<number> {
       await watchTargets(
         { targets: selected },
         {
+          allTargets: config.targets,
           signal: controller.signal,
           onRecord: (record) => {
             process.stdout.write(`${JSON.stringify(record)}\n`);
@@ -211,7 +297,10 @@ async function main(argv: string[]): Promise<number> {
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     try {
-      const record = await handleTarget(target, { signal: controller.signal });
+      const record = await handleTarget(target, {
+        allTargets: config.targets,
+        signal: controller.signal,
+      });
       process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
       return record.outcome === "escalated" || record.outcome === "unknown" ? 1 : 0;
     } finally {
