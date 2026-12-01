@@ -57,6 +57,17 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
 
   const cooldownUntil = activeDeadline(input.state.cooldownUntil, nowMs);
 
+  if (input.probe.indeterminate === true) {
+    return {
+      decision: "indeterminate",
+      reason: input.probe.error ?? "probe could not determine health",
+      consecutiveFailures: input.state.consecutiveFailures,
+      attemptsInWindow: prunedAttempts.length,
+      ...(input.state.openIncidentId !== undefined ? { openIncidentId: input.state.openIncidentId } : {}),
+      nextState: { ...input.state, lastProbeAt: input.probe.at, updatedAt: nowIso },
+    };
+  }
+
   if (input.probe.ok) {
     const nextState: TargetState = {
       target: input.target.name,

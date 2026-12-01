@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ActionNotPermittedError } from "../src/executor/executor.ts";
+import { probe } from "../src/monitor/probe.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
 import { handleTarget } from "../src/supervisor/handle.ts";
 import { initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
@@ -53,6 +54,57 @@ test("confirmed launch failures do not consume attempts or block a repaired acti
   assert.equal(recovered.outcome, "recovered");
   assert.equal(recovered.evidence.action?.exitCode, 0);
   assert.equal(recovered.evidence.verification?.ok, true);
+});
+
+test("indeterminate probes freeze failures and cannot start recovery at the default threshold", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-indeterminate-"));
+  const target: TargetConfig = {
+    name: "indeterminate",
+    probe: { url: "http://127.0.0.1:9" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    verification: { attempts: 1 },
+  };
+  const base = { ok: false, at: new Date().toISOString(), latencyMs: 0 };
+  const unknown = { ...base, indeterminate: true as const };
+  const launchdTarget: TargetConfig = { ...target, probe: { kind: "launchd", label: "com.test.service" } };
+  const first = await handleTarget(launchdTarget, {
+    stateDir,
+    probeImpl: (candidate) => probe(candidate, {
+      commandRunner: async () => ({
+        exitCode: 0, signal: null, stdout: "missing fields", stderr: "", timedOut: false, aborted: false,
+      }),
+    }),
+  });
+  assert.equal(first.evidence.classification?.decision, "indeterminate");
+  assert.equal(first.evidence.action, undefined);
+
+  const parent: TargetConfig = { name: "parent", probe: target.probe };
+  const dependent = await handleTarget({ ...target, dependsOn: [parent.name] }, {
+    stateDir,
+    allTargets: [parent, target],
+    probeImpl: async (candidate) => candidate.name === parent.name ? unknown : base,
+  });
+  assert.equal(dependent.evidence.dependencyCheck?.probe.indeterminate, true);
+  assert.match(dependent.evidence.reason ?? "", /dependency health is indeterminate/);
+  assert.equal(dependent.evidence.action, undefined);
+
+  const thresholdTarget = { ...target, guardrails: { confirmFailures: 2 } };
+  await handleTarget(thresholdTarget, { stateDir, probeImpl: async () => base });
+  const middle = await handleTarget(thresholdTarget, { stateDir, probeImpl: async () => unknown });
+  assert.equal(middle.evidence.classification?.consecutiveFailures, 1);
+  let calls = 0;
+  const final = await handleTarget(thresholdTarget, {
+    stateDir,
+    probeImpl: async () => ++calls === 1 ? base : unknown,
+  });
+  assert.equal(final.evidence.classification?.decision, "confirmed");
+  assert.equal(final.evidence.action?.ok, true);
+  assert.equal(final.outcome, "unknown");
+  const guarded = await loadTargetState(target.name, stateDir);
+  await handleTarget(target, { stateDir, probeImpl: async () => unknown });
+  const state = await loadTargetState(target.name, stateDir);
+  assert.equal(state.lastUnknownAt, guarded.lastUnknownAt);
+  assert.equal(state.openIncidentId, guarded.openIncidentId);
 });
 
 function buildTarget(port: number, pidFile: string, allowed = true): TargetConfig {
@@ -268,6 +320,7 @@ test("CLI handle forwards SIGINT to cancel detached recovery before late side ef
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-sigint-"));
   const stateDir = join(dir, "state");
   const configPath = join(dir, "targets.json");
+  const port = await freePort();
   const readyFile = join(dir, "ready");
   const lateFile = join(dir, "late");
   const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -279,7 +332,7 @@ test("CLI handle forwards SIGINT to cancel detached recovery before late side ef
       targets: [
         {
           name: "cli-cancel-target",
-          probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+          probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 200 },
           recovery: {
             kind: "restart",
             allowed: true,

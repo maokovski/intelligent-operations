@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import type { CommandProbeRunResult } from "../types.ts";
 
-const MAX_CAPTURE_BYTES = 4 * 1024;
 const MAX_STREAM_BYTES = 64 * 1024;
 const FORCE_KILL_GRACE_MS = 250;
 const POST_KILL_CAP_MS = 500;
@@ -16,7 +15,7 @@ type OutputBuffer = {
 
 function appendBounded(buf: OutputBuffer, chunk: Buffer): boolean {
   buf.totalBytes += chunk.length;
-  const remaining = MAX_CAPTURE_BYTES - buf.capturedBytes;
+  const remaining = MAX_STREAM_BYTES - buf.capturedBytes;
   if (remaining > 0) {
     const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
     buf.chunks.push(slice);
@@ -147,11 +146,8 @@ export async function runBoundedCommand(
         stderr: decodeOutput(stderrBuf),
         timedOut,
         aborted,
-        ...(spawnError !== undefined
-          ? { spawnError }
-          : outputOverflow
-            ? { spawnError: "probe command output exceeded 64KB limit" }
-            : {}),
+        ...(spawnError !== undefined ? { spawnError } : {}),
+        ...(outputOverflow ? { outputOverflow: true } : {}),
       });
     };
 
@@ -235,7 +231,7 @@ export async function runBoundedCommand(
 export function parseLaunchctlPrint(
   stdout: string,
   requireRunning: boolean,
-): { ok: boolean; summary: string; error?: string } {
+): { ok: boolean; indeterminate?: true; summary: string; error?: string } {
   const stateMatch = stdout.match(/^\s*state\s*=\s*([^\r\n]+)/m);
   const pidMatch = stdout.match(/^\s*pid\s*=\s*(\d+)/m);
   const state = stateMatch?.[1]?.trim();
@@ -244,6 +240,7 @@ export function parseLaunchctlPrint(
   if (state === undefined && pid === undefined) {
     return {
       ok: false,
+      indeterminate: true,
       summary: "launchd state unavailable",
       error: "launchctl output did not contain service state",
     };
@@ -271,11 +268,12 @@ export function parseLaunchctlPrint(
 export function parseIfconfigOutput(
   stdout: string,
   requireIpv4: boolean,
-): { ok: boolean; summary: string; error?: string } {
+): { ok: boolean; indeterminate?: true; summary: string; error?: string } {
   const flagsMatch = stdout.match(/^\S+:\s+flags=\d+<([^>]*)>/m);
   if (flagsMatch === null) {
     return {
       ok: false,
+      indeterminate: true,
       summary: "interface output invalid",
       error: "ifconfig output did not contain interface flags",
     };

@@ -241,6 +241,7 @@ test("CLI status and incidents inspect persisted state, alerts, and incident his
 test("CLI watch emits JSONL incident lines and exits cleanly on SIGTERM", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-watch-"));
   const stateDir = join(dir, "state");
+  const port = await freePort();
   const configPath = join(dir, "targets.json");
 
   await writeFile(
@@ -249,7 +250,7 @@ test("CLI watch emits JSONL incident lines and exits cleanly on SIGTERM", async 
       targets: [
         {
           name: "watch-target",
-          probe: { url: "http://127.0.0.1:9/health", timeoutMs: 100, intervalMs: 5000 },
+          probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 100, intervalMs: 5000 },
         },
       ],
     }),

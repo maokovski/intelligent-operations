@@ -119,6 +119,7 @@ export type Config = {
 
 export type ProbeEvent = {
   ok: boolean;
+  indeterminate?: true;
   kind?: ProbeKind;
   status?: number;
   summary?: string;
@@ -153,6 +154,7 @@ export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "escalated" 
 
 export type ClassificationDecision =
   | "healthy"
+  | "indeterminate"
   | "paused"
   | "suppressed"
   | "suspected"
@@ -240,6 +242,7 @@ export type CommandProbeRunResult = {
   timedOut: boolean;
   aborted: boolean;
   spawnError?: string;
+  outputOverflow?: true;
 };
 
 export type ProbeOptions = {
