@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import type {
   Config,
   EscalateOutcome,
@@ -11,6 +12,7 @@ import type {
 } from "./types.ts";
 
 const MAX_TIMEOUT_MS = 60_000;
+const DEFAULT_RECOVERY_TIMEOUT_MS = 15_000;
 const SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info"]);
 const PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
 const HANDLERS = new Set<HandlerPolicy>(["observe", "deterministic", "local-agent", "escalate"]);
@@ -44,6 +46,31 @@ function positiveInt(value: unknown, field: string, max: number): number {
 
 function optionalInt(value: unknown, field: string, max: number, fallback: number): number {
   return value === undefined ? fallback : positiveInt(value, field, max);
+}
+
+export function validateRestartCommand(
+  recovery: Record<string, unknown>,
+  where: string,
+): { executable: string; args: string[]; timeoutMs: number } {
+  if (recovery.command !== undefined) {
+    throw new Error(`${where}.command is a legacy shell command. Migrate it to executable and args, or set allowed to false`);
+  }
+  const executable = recovery.executable;
+  if (typeof executable !== "string" || !isAbsolute(executable) || executable.includes("\0")) {
+    throw new Error(`${where}.executable must be an absolute path without NUL bytes`);
+  }
+  if (!Array.isArray(recovery.args)) {
+    throw new Error(`${where}.args must be an array of strings without NUL bytes`);
+  }
+  const args: unknown[] = [...recovery.args];
+  if (!args.every((arg): arg is string => typeof arg === "string" && !arg.includes("\0"))) {
+    throw new Error(`${where}.args must be an array of strings without NUL bytes`);
+  }
+  return {
+    executable,
+    args,
+    timeoutMs: optionalInt(recovery.timeoutMs, `${where}.timeoutMs`, MAX_TIMEOUT_MS, DEFAULT_RECOVERY_TIMEOUT_MS),
+  };
 }
 
 function nonNegativeInt(value: unknown, field: string, max: number): number {
@@ -281,15 +308,23 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (typeof recovery.allowed !== "boolean") {
       throw new Error(`${where}.recovery.allowed must be a boolean`);
     }
-    if (typeof recovery.command !== "string" || recovery.command.trim() === "") {
-      throw new Error(`${where}.recovery.command must be a non-empty string`);
+    const field = `${where}.recovery`;
+    if (!recovery.allowed && (
+      typeof recovery.command === "string" ||
+      (recovery.executable === undefined && recovery.args === undefined)
+    )) {
+      target.recovery = {
+        kind: "restart",
+        allowed: false,
+        timeoutMs: optionalInt(recovery.timeoutMs, `${field}.timeoutMs`, MAX_TIMEOUT_MS, DEFAULT_RECOVERY_TIMEOUT_MS),
+      };
+    } else {
+      target.recovery = {
+        kind: "restart",
+        allowed: recovery.allowed,
+        ...validateRestartCommand(recovery, field),
+      };
     }
-    target.recovery = {
-      kind: "restart",
-      allowed: recovery.allowed,
-      command: recovery.command,
-      timeoutMs: optionalInt(recovery.timeoutMs, `${where}.recovery.timeoutMs`, MAX_TIMEOUT_MS, 15_000),
-    };
   }
 
   if (value.verification !== undefined) {

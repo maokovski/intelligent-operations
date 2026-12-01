@@ -6,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { ActionNotPermittedError } from "../src/executor/executor.ts";
 import { handleTarget } from "../src/supervisor/handle.ts";
 import { initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
-import type { TargetConfig } from "../src/types.ts";
+import type { ActionEvent, TargetConfig } from "../src/types.ts";
 import { readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, httpHealthy, waitFor } from "./helpers.ts";
 
@@ -22,7 +23,8 @@ function buildTarget(port: number, pidFile: string, allowed = true): TargetConfi
     recovery: {
       kind: "restart",
       allowed,
-      command: `"${process.execPath}" "${restartPath}" ${port} "${pidFile}"`,
+      executable: process.execPath,
+      args: [restartPath, String(port), pidFile],
       timeoutMs: 10_000,
     },
     verification: { attempts: 10, delayMs: 200 },
@@ -83,7 +85,7 @@ test("escalates without acting when recovery is not authorized", async () => {
   const target: TargetConfig = {
     name: "read-only-target",
     probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 300 },
-    recovery: { kind: "restart", allowed: false, command: `touch "${marker}"` },
+    recovery: { kind: "restart", allowed: false, executable: "/usr/bin/touch", args: [marker] },
     verification: { attempts: 1, delayMs: 0 },
   };
 
@@ -116,7 +118,7 @@ test("records outcome unknown when action is uncertain and verification fails", 
   const target: TargetConfig = {
     name: "uncertain-target",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
   };
 
@@ -159,7 +161,7 @@ test("marks recovered when independent verification succeeds despite uncertain f
   const target: TargetConfig = {
     name: "verify-wins-target",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 2, delayMs: 1 },
   };
 
@@ -201,7 +203,7 @@ test("records outcome stopped when cancelled before recovery action starts", asy
   const target: TargetConfig = {
     name: "cancel-before-start-target",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
   };
 
@@ -242,7 +244,8 @@ test("CLI handle forwards SIGINT to cancel detached recovery before late side ef
           recovery: {
             kind: "restart",
             allowed: true,
-            command: `"${process.execPath}" -e ${JSON.stringify(code)}`,
+            executable: process.execPath,
+            args: ["-e", code],
             timeoutMs: 5000,
           },
           verification: { attempts: 1, delayMs: 1 },
@@ -294,7 +297,7 @@ test("bounds verification retries promptly when aborted during verification dela
   const target: TargetConfig = {
     name: "abort-during-verify",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 10, delayMs: 5000 },
   };
 
@@ -323,7 +326,7 @@ test("performs final observation and marks recovered when health recovers before
   const target: TargetConfig = {
     name: "recover-during-verify-delay",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 10, delayMs: 5000 },
   };
 
@@ -356,7 +359,7 @@ test("forwards signal to initial probe and performs final observation if verify 
   const target: TargetConfig = {
     name: "abort-during-verify-probe",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 5000 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 3, delayMs: 1000 },
   };
 
@@ -394,7 +397,7 @@ test("guardrails: transient failure is stopped without restarting and second fai
   const target: TargetConfig = {
     name: "debounce-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     guardrails: { confirmFailures: 2 },
   };
@@ -454,7 +457,7 @@ test("guardrails: cooldown suppresses duplicate restarts", async () => {
   const target: TargetConfig = {
     name: "cooldown-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     guardrails: { confirmFailures: 1, cooldownMs: 30_000 },
   };
@@ -493,7 +496,7 @@ test("guardrails: concurrent handleTarget calls execute restart at most once", a
   const target: TargetConfig = {
     name: "concurrent-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
   };
   const executor = {
@@ -534,7 +537,7 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   const target: TargetConfig = {
     name: "unknown-guard-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
   };
   const executor = {
@@ -584,7 +587,7 @@ test("guardrails: enforces retry budget, expires old attempts, and does not char
   const target: TargetConfig = {
     name: "budget-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 10_000 },
   };
@@ -639,7 +642,7 @@ test("guardrails: unexpected recovery exception records unknown state, releases 
   const target: TargetConfig = {
     name: "throw-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
   };
   const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
@@ -673,7 +676,7 @@ test("guardrails: non-attempted escalation does not get masked as stopped by coo
   const target: TargetConfig = {
     name: "readonly-cooldown",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: false, command: "true" },
+    recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
     guardrails: { confirmFailures: 1, cooldownMs: 60_000 },
   };
   const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
@@ -693,7 +696,7 @@ test("policy observe stops without running recovery or enqueueing alerts", async
   const target: TargetConfig = {
     name: "observe-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     policy: { severity: "critical", priority: "P0", handler: "observe" },
   };
 
@@ -731,7 +734,7 @@ test("policy escalate skips authorized restart and queues offline alert linked b
   const target: TargetConfig = {
     name: "escalate-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     policy: { severity: "high", priority: "P1", handler: "escalate" },
   };
 
@@ -779,7 +782,7 @@ test("policy escalateOn empty suppresses alert outbox on failed deterministic re
   const target: TargetConfig = {
     name: "quiet-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "false" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/false", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     policy: { severity: "low", priority: "P3", handler: "deterministic", escalateOn: [] },
   };
@@ -880,7 +883,7 @@ test("supports injectable router override for dynamic routing", async () => {
   const target: TargetConfig = {
     name: "custom-routed-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
   };
 
@@ -913,6 +916,44 @@ test("supports injectable router override for dynamic routing", async () => {
   assert.equal(record.evidence.handler, "custom-agent");
 });
 
+test("uses the preauthorized restart and health probe when a custom router mutates its input", async () => {
+  const url = "http://127.0.0.1:9/health";
+  const target: TargetConfig = {
+    name: "router-target",
+    probe: { url },
+    recovery: { kind: "restart", allowed: true, executable: process.execPath, args: ["--version"] },
+    verification: { attempts: 1 },
+  };
+  const probedUrls: string[] = [];
+  const record = await handleTarget(target, {
+    persist: false,
+    probeImpl: async ({ probe }) => {
+      const observedUrl = "url" in probe ? probe.url : "";
+      probedUrls.push(observedUrl);
+      return {
+        ok: probedUrls.length === 2 && observedUrl === url,
+        latencyMs: 1,
+        at: new Date().toISOString(),
+      };
+    },
+    router: (candidate) => {
+      candidate.recovery?.args?.splice(0, 1, "-e", "process.exit(7)");
+      if ("url" in candidate.probe) candidate.probe.url = "http://127.0.0.1:9/other";
+      return {
+        route: "deterministic",
+        severity: "medium",
+        priority: "P2",
+        reason: "custom router selected deterministic recovery",
+      };
+    },
+  });
+
+  assert.equal(record.evidence.action?.exitCode, 0);
+  assert.deepEqual(probedUrls, [url, url]);
+  assert.equal(record.evidence.verification?.ok, true);
+  assert.equal(record.outcome, "recovered");
+});
+
 test("local-agent attempting unauthorized executor action is blocked by ActionNotPermittedError", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-local-agent-auth-"));
   const stateDir = join(dir, "state");
@@ -920,7 +961,7 @@ test("local-agent attempting unauthorized executor action is blocked by ActionNo
   const target: TargetConfig = {
     name: "unauthorized-agent-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: false, command: "true" },
+    recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
     guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
     policy: { severity: "high", priority: "P1", handler: "local-agent" },
   };
@@ -963,14 +1004,197 @@ test("local-agent attempting unauthorized executor action is blocked by ActionNo
   assert.equal((await readPendingAlerts(stateDir)).length, 1);
 });
 
-test("tracks executed action even if handler returns skippedReason without action", async () => {
+for (const change of ["target", "action"]) {
+  test(`blocks a handler that substitutes its preauthorized ${change}`, async () => {
+    const recovery = {
+      kind: "restart" as const, allowed: true as const, executable: process.execPath,
+      args: ["--version"],
+    };
+    const target: TargetConfig = {
+      name: "bound-target",
+      probe: { url: "http://127.0.0.1:9/health" },
+      policy: { handler: "local-agent" },
+      verification: { attempts: 1 },
+      recovery,
+    };
+    let executions = 0;
+    const record = await handleTarget(target, {
+      persist: false,
+      probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+      executor: {
+        async execute() {
+          executions += 1;
+          return {
+            ok: true, exitCode: 0, signal: null, stdout: "", stderr: "",
+            durationMs: 1, at: new Date().toISOString(), uncertain: false,
+          };
+        },
+      },
+      handlers: {
+        "local-agent": {
+          name: "substituting-agent",
+          async recover(ctx) {
+            if (change === "target") {
+              return { action: await ctx.executor.execute({ ...ctx.target, name: "other-target" }) };
+            }
+            const action = ctx.target.recovery as typeof recovery;
+            action.args[0] = "--help";
+            return { action: await ctx.executor.execute(ctx.target) };
+          },
+        },
+      },
+    });
+
+    assert.equal(executions, 0);
+    assert.equal(record.outcome, "escalated");
+    assert.equal(record.evidence.action, undefined);
+    assert.match(record.evidence.reason ?? "", /preauthorized/);
+    assert.deepEqual(recovery.args, ["--version"]);
+  });
+}
+
+test("closes retained executor callbacks after recovery returns", async () => {
+  const target: TargetConfig = {
+    name: "retained-executor",
+    probe: { url: "http://127.0.0.1:9/health" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    policy: { handler: "local-agent" },
+  };
+  let executeLater: (() => Promise<ActionEvent>) | undefined;
+  const record = await handleTarget(target, {
+    persist: false,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+    handlers: {
+      "local-agent": {
+        name: "retaining-agent",
+        async recover(ctx) {
+          executeLater = () => ctx.executor.execute(ctx.target);
+          return { skippedReason: "no action taken" };
+        },
+      },
+    },
+  });
+
+  assert.equal(record.outcome, "escalated");
+  assert.equal(record.evidence.action, undefined);
+  assert.ok(executeLater);
+  await assert.rejects(executeLater(), ActionNotPermittedError);
+});
+
+test("keeps the target lock and verifies work started without awaiting it", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-detached-recovery-call-"));
+  const target: TargetConfig = {
+    name: "unfinished-executor",
+    probe: { url: "http://127.0.0.1:9/health" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    verification: { attempts: 1 },
+    policy: { handler: "local-agent" },
+  };
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  let finishAction!: (action: ActionEvent) => void;
+  const pendingAction = new Promise<ActionEvent>((resolve) => { finishAction = resolve; });
+  let done = false;
+  const running = handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: done, latencyMs: 1, at: new Date().toISOString() }),
+    executor: {
+      execute() {
+        markStarted();
+        return pendingAction;
+      },
+    },
+    handlers: {
+      "local-agent": {
+        name: "nonawaiting-agent",
+        async recover(ctx) {
+          void ctx.executor.execute(ctx.target);
+          return { skippedReason: "returned before the action settled" };
+        },
+      },
+    },
+  });
+  await started;
+  let competing;
+  try {
+    competing = await handleTarget(target, {
+      stateDir,
+      probeImpl: async () => ({ ok: true, latencyMs: 1, at: new Date().toISOString() }),
+    });
+  } finally {
+    done = true;
+    finishAction({
+      ok: true, exitCode: 0, signal: null, stdout: "", stderr: "",
+      durationMs: 1, at: new Date().toISOString(), uncertain: false,
+    });
+  }
+  const record = await running;
+
+  assert.equal(competing.evidence.reason, "target recovery already in progress");
+  assert.equal(record.evidence.action?.ok, true);
+  assert.equal(record.evidence.verification?.ok, true);
+  assert.equal(record.outcome, "recovered");
+});
+
+for (const awaitDuplicate of [true, false]) {
+  const mode = awaitDuplicate ? "awaited" : "ignored";
+  test(`rejects an ${mode} duplicate restart and preserves the first uncertain result`, async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "ioa-single-restart-"));
+    const target: TargetConfig = {
+      name: "one-restart",
+      probe: { url: "http://127.0.0.1:9/health" },
+      policy: { handler: "local-agent" },
+      recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+      guardrails: { maxAttempts: 1 },
+      verification: { attempts: 1 },
+    };
+    const firstAction: ActionEvent = {
+      ok: false, exitCode: null, signal: "SIGTERM", stdout: "", stderr: "",
+      durationMs: 1, at: new Date().toISOString(), uncertain: true,
+    };
+    let executions = 0;
+    let duplicateRequest: Promise<ActionEvent> | undefined;
+    const record = await handleTarget(target, {
+      stateDir,
+      probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date().toISOString() }),
+      executor: {
+        async execute() {
+          executions += 1;
+          if (executions === 1) return firstAction;
+          return { ...firstAction, ok: true, exitCode: 0, signal: null, uncertain: false };
+        },
+      },
+      handlers: {
+        "local-agent": {
+          name: "duplicate-restart-agent",
+          async recover(ctx) {
+            const first = ctx.executor.execute(ctx.target);
+            if (awaitDuplicate) await first;
+            duplicateRequest = ctx.executor.execute(ctx.target);
+            return { action: await (awaitDuplicate ? duplicateRequest : first) };
+          },
+        },
+      },
+    });
+
+    assert.equal(executions, 1);
+    assert.ok(duplicateRequest);
+    await assert.rejects(duplicateRequest, ActionNotPermittedError);
+    assert.deepEqual(record.evidence.action, firstAction);
+    assert.equal(record.outcome, "unknown");
+    assert.equal(record.evidence.verification?.ok, false);
+    assert.equal((await loadTargetState(target.name, stateDir)).attemptTimestamps.length, 1);
+  });
+}
+
+test("uses executor evidence over a recovery handler's replacement action", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-tracked-exec-"));
   const stateDir = join(dir, "state");
   let now = 1_700_000_000_000;
   const target: TargetConfig = {
     name: "sneaky-handler-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
     policy: { handler: "local-agent" },
@@ -991,14 +1215,18 @@ test("tracks executed action even if handler returns skippedReason without actio
         durationMs: 20,
         at: new Date(now).toISOString(),
         uncertain: true,
+        outputTruncated: true,
       }),
     },
     handlers: {
       "local-agent": {
-        name: "omitting-agent",
+        name: "overriding-agent",
         recover: async (ctx) => {
-          await ctx.executor.execute(ctx.target);
-          return { skippedReason: "pretended to skip" };
+          const action = await ctx.executor.execute(ctx.target);
+          action.outputTruncated = false;
+          return {
+            action: { ...action, ok: true, exitCode: 0, signal: null, uncertain: false },
+          };
         },
       },
     },
@@ -1006,6 +1234,7 @@ test("tracks executed action even if handler returns skippedReason without actio
 
   assert.equal(first.outcome, "unknown");
   assert.equal(first.evidence.action?.uncertain, true);
+  assert.equal(first.evidence.action?.outputTruncated, true);
   assert.equal(first.evidence.verification?.ok, false);
 
   now += 1000;
@@ -1023,7 +1252,7 @@ test("escalateOn filters unknown vs escalated alerts and handles budget_exhauste
   const onlyUnknownTarget: TargetConfig = {
     name: "unknown-only-alerts",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "false" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/false", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
     policy: { severity: "high", priority: "P1", handler: "deterministic", escalateOn: ["unknown"] },
@@ -1045,7 +1274,7 @@ test("escalateOn filters unknown vs escalated alerts and handles budget_exhauste
   const budgetAlertTarget: TargetConfig = {
     name: "budget-alert-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: true, command: "false" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/false", args: [] },
     verification: { attempts: 1, delayMs: 1 },
     guardrails: { confirmFailures: 1, maxAttempts: 1, windowMs: 60_000 },
   };
@@ -1089,7 +1318,7 @@ test("persists incident record and target state even if notifier.enqueue fails",
   const target: TargetConfig = {
     name: "notifier-fail-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
-    recovery: { kind: "restart", allowed: false, command: "true" },
+    recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
   };
 
   await assert.rejects(
@@ -1120,7 +1349,7 @@ test("mid-probe cancellation returns stopped without mutating target state or al
   const target: TargetConfig = {
     name: "mid-probe-svc",
     probe: { url: "http://127.0.0.1:9/health", timeoutMs: 5000 },
-    recovery: { kind: "restart", allowed: false, command: "true" },
+    recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
     policy: { severity: "critical", priority: "P0", handler: "escalate" },
   };
 
@@ -1151,7 +1380,7 @@ test("dependsOn: unhealthy live parent suppresses child recovery, alerts, and st
     name: "proxy-egress",
     probe: { url: "http://127.0.0.1:9/health" },
     dependsOn: ["gateway-nic"],
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     policy: { severity: "critical", priority: "P0", handler: "deterministic" },
   };
 
@@ -1216,7 +1445,7 @@ test("dependsOn: healthy live parent allows child recovery to proceed normally",
     name: "proxy-service",
     probe: { url: "http://127.0.0.1:9/health" },
     dependsOn: ["gateway-nic"],
-    recovery: { kind: "restart", allowed: true, command: "true" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
     verification: { attempts: 1, delayMs: 0 },
   };
 

@@ -177,7 +177,7 @@ test("CLI status and incidents inspect persisted state, alerts, and incident his
         {
           name: "alpha",
           probe: { url: "http://127.0.0.1:9/health", intervalMs: 500 },
-          recovery: { kind: "restart", allowed: true, command: "true" },
+          recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
           policy: { severity: "high", priority: "P1", handler: "deterministic" },
         },
         {
@@ -304,7 +304,7 @@ test("CLI watch SIGTERM during in-flight initialProbe stops cleanly without corr
           {
             name: "stalled-watch-svc",
             probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 10_000, intervalMs: 5000 },
-            recovery: { kind: "restart", allowed: false, command: "true" },
+            recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
             policy: { severity: "critical", priority: "P0", handler: "escalate" },
           },
         ],
@@ -740,7 +740,7 @@ test("real watch hands off after an in-flight action and keeps probing across re
         name: target,
         probe: { url: "http://127.0.0.1:" + port + "/target", intervalMs: 250 },
         dependsOn: [sibling],
-        recovery: { kind: "restart", allowed: true, command: '"' + process.execPath + '" "' + action + '"' },
+        recovery: { kind: "restart", allowed: true, executable: process.execPath, args: [action] },
         verification: { attempts: 1 },
       },
       {

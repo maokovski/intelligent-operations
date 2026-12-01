@@ -21,7 +21,7 @@ test("defaults to medium/P2 deterministic when authorized and escalate when unau
   });
 
   const allowed = routeIncident(
-    baseTarget({ recovery: { kind: "restart", allowed: true, command: "true" } }),
+    baseTarget({ recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] } }),
   );
   assert.deepEqual(allowed, {
     route: "deterministic",
@@ -34,7 +34,7 @@ test("defaults to medium/P2 deterministic when authorized and escalate when unau
 test("high priority P0 never overrides observe-only policy or grants restart permission", () => {
   const observe = routeIncident(
     baseTarget({
-      recovery: { kind: "restart", allowed: true, command: "true" },
+      recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
       policy: { severity: "critical", priority: "P0", handler: "observe" },
     }),
   );
@@ -47,7 +47,7 @@ test("high priority P0 never overrides observe-only policy or grants restart per
 
   const unauthorizedP0 = routeIncident(
     baseTarget({
-      recovery: { kind: "restart", allowed: false, command: "true" },
+      recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
       policy: { severity: "critical", priority: "P0", handler: "deterministic" },
     }),
   );
@@ -58,7 +58,7 @@ test("high priority P0 never overrides observe-only policy or grants restart per
 test("escalate policy skips deterministic recovery even when allowed is true", () => {
   const decision = routeIncident(
     baseTarget({
-      recovery: { kind: "restart", allowed: true, command: "true" },
+      recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
       policy: { severity: "high", priority: "P1", handler: "escalate" },
     }),
   );
@@ -73,7 +73,7 @@ test("escalate policy skips deterministic recovery even when allowed is true", (
 test("local-agent policy routes to local-agent even when restart authorization is false", () => {
   const decision = routeIncident(
     baseTarget({
-      recovery: { kind: "restart", allowed: false, command: "true" },
+      recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
       policy: { severity: "medium", priority: "P2", handler: "local-agent" },
     }),
   );

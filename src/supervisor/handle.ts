@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { ActionNotPermittedError, defaultActionExecutor } from "../executor/executor.ts";
+import { isDeepStrictEqual } from "node:util";
+import {
+  ActionNotPermittedError,
+  defaultActionExecutor,
+  requireAuthorizedRestart,
+} from "../executor/executor.ts";
 import { appendIncident, defaultStateDir } from "../incidents/store.ts";
 import { probe } from "../monitor/probe.ts";
 import { deterministicRecoveryHandler } from "../recovery/deterministic.ts";
@@ -340,8 +345,10 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       });
     }
 
+    const authorizedTarget = structuredClone(target);
     const router = options.router ?? routeIncident;
-    const route = router(target, { state, classification: compactClass });
+    const routingTarget = options.router === undefined ? authorizedTarget : structuredClone(authorizedTarget);
+    const route = router(routingTarget, { state, classification: compactClass });
     record.evidence.route = route;
 
     if (route.route === "observe") {
@@ -379,12 +386,44 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     }
 
     const baseExecutor = options.executor ?? defaultActionExecutor;
+    let handlerActive = true;
+    let execution: Promise<ActionEvent> | undefined;
     let lastExecutedAction: ActionEvent | undefined;
+    let duplicateDenial: ActionNotPermittedError | undefined;
     const trackedExecutor: ActionExecutor = {
-      async execute(execTarget, execOptions) {
-        const action = await baseExecutor.execute(execTarget, execOptions);
-        lastExecutedAction = action;
-        return action;
+      execute(execTarget, execOptions) {
+        let request: Promise<ActionEvent>;
+        try {
+          if (!handlerActive) {
+            throw new ActionNotPermittedError(`recovery handler is no longer active for target ${authorizedTarget.name}`);
+          }
+          if (execution !== undefined) {
+            duplicateDenial ??= new ActionNotPermittedError(
+              `recovery handler already requested restart for target ${authorizedTarget.name}`,
+            );
+            throw duplicateDenial;
+          }
+          if (
+            execTarget?.name !== authorizedTarget.name ||
+            !isDeepStrictEqual(execTarget.recovery, authorizedTarget.recovery)
+          ) {
+            throw new ActionNotPermittedError(
+              `restart must match the preauthorized action for target ${authorizedTarget.name}`,
+            );
+          }
+          requireAuthorizedRestart(authorizedTarget);
+          execution = Promise.resolve().then(async () => {
+            const action = await baseExecutor.execute(authorizedTarget, execOptions);
+            lastExecutedAction = { ...action };
+            return action;
+          });
+          request = execution;
+        } catch (error) {
+          request = Promise.reject(error);
+        }
+        // The handler can ignore the request without creating an unhandled rejection.
+        void request.catch(() => {});
+        return request;
       },
     };
     record.evidence.handler = recoveryHandler.name;
@@ -409,16 +448,24 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
     let result;
     try {
-      result = await recoveryHandler.recover({
-        incidentId: openIncidentId,
-        target,
-        initialProbe,
-        state,
-        classification: compactClass,
-        route,
-        executor: trackedExecutor,
-        signal: options.signal,
-      });
+      try {
+        result = await recoveryHandler.recover({
+          incidentId: openIncidentId,
+          target: structuredClone(authorizedTarget),
+          initialProbe,
+          state,
+          classification: compactClass,
+          route,
+          executor: trackedExecutor,
+          signal: options.signal,
+        });
+      } catch (error) {
+        if (duplicateDenial === undefined || error !== duplicateDenial) throw error;
+      } finally {
+        handlerActive = false;
+        // Finish work the handler already started before moving on or releasing the lock.
+        await execution;
+      }
     } catch (error) {
       if (error instanceof ActionNotPermittedError && lastExecutedAction === undefined) {
         record.outcome = "escalated";
@@ -448,10 +495,10 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       throw error;
     }
 
-    const resolvedAction = result.action ?? lastExecutedAction;
+    const resolvedAction = lastExecutedAction ?? result?.action;
     if (resolvedAction === undefined) {
       record.outcome = "escalated";
-      record.evidence.reason = result.skippedReason ?? "recovery skipped without action";
+      record.evidence.reason = result?.skippedReason ?? "recovery skipped without action";
       return await finish({
         ...classification.nextState,
         lifecycle: "escalated",

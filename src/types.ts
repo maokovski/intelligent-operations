@@ -76,10 +76,11 @@ export type ProbeSettings =
 
 export type RecoverySettings = {
   kind: "restart";
-  allowed: boolean;
-  command: string;
   timeoutMs?: number;
-};
+} & (
+  | { allowed: boolean; executable: string; args: string[] }
+  | { allowed: false; executable?: never; args?: never }
+);
 
 export type VerificationSettings = {
   attempts?: number;
@@ -136,6 +137,7 @@ export type ActionEvent = {
   at: string;
   error?: string;
   uncertain: boolean;
+  outputTruncated?: boolean;
   skipped?: boolean;
 };
 
