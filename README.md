@@ -1,85 +1,100 @@
 # Intelligent Operations
 
-> 事件驱动、离线优先的个人计算环境智能运维服务。
-> Event-driven, offline-first operations for personal computing environments.
+事件驱动、离线优先的个人计算环境智能运维服务。
+
+Event-driven, offline-first operations for personal computing environments.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-**状态：设计基线 V0.1 · Phase 1 · 守护进程监控与确定性恢复闭环（无模型）**
+**当前阶段 · Phase 1 进行中，基础监控与确定性恢复闭环已实现。**
 
----
+IOA 定期探测本机服务，用预授权的确定性策略处理已知故障，再重新探测确认恢复结果。无法恢复或结果未知时，可将告警保存在本地出箱，并留下事故记录。后续将验证按需调用本地小模型能否降低复杂故障的诊断与流程组合成本。
 
-## 这是什么
+## 快速开始
 
-以低常驻资源开销监控个人计算环境。网络、服务或关键进程异常时，优先使用成熟系统机制和确定性恢复策略；当故障难以穷举或处理流程需要动态组合时，在明确授权、工具与资源边界内按需引入本地小模型。恢复结果由**独立健康检查**确认，不能恢复则记录并升级告警。
+需要 Node.js 24 或更新版本。服务直接运行 TypeScript，无需构建或安装第三方运行时依赖。
 
-要验证的问题只有一个：**AI 能否降低传统自动化难以覆盖的诊断与流程组合成本**，而不是用模型替代所有守护、巡检和恢复程序。
+在仓库根目录启动测试 HTTP 服务：
 
-**不是**：企业 AIOps 平台、无边界 shell 自主执行、跨平台完整产品，也不是 PSA 的子模块。
+```sh
+node tests/fixtures/service.mjs 18080
+```
 
-## 设计原则
+另开一个终端，在仓库根目录运行。示例目标是 `demo-http`，探测 `http://127.0.0.1:18080/health`，默认 `recovery.allowed: false`。
 
-| 原则 | 含义 |
-|---|---|
-| 确定性优先 | 已知故障走成熟机制或脚本；已有可靠恢复路径时不增加模型调用 |
-| 模型按需 | 推理服务可常驻，模型按事件加载、任务结束释放 |
-| 独立验证 | 恢复是否成功由独立探针判定，模型自述只作记录 |
-| 权限在模型之外 | 输入、目标、参数、前置状态由执行层校验，凭据不进上下文 |
-| 离线可退化 | Ollama 或在线通道不可用时，退回确定性路径并保留证据 |
-| 边界诚实 | 整机断电、系统死锁、硬件故障不承诺本机自恢复 |
+```sh
+# 使用临时目录保存配置和演示状态
+ioa_demo_dir="$(mktemp -d)"
+ioa_config="$ioa_demo_dir/targets.json"
+export IOA_STATE_DIR="$ioa_demo_dir/state"
+cp config/targets.example.json "$ioa_config"
+
+# 查看配置、执行一次只读探测
+node src/cli.ts list --config "$ioa_config"
+node src/cli.ts probe --config "$ioa_config" --target demo-http
+
+# 运行一轮处置并记录结果，然后查看状态与近期记录
+node src/cli.ts handle --config "$ioa_config" --target demo-http
+node src/cli.ts status --config "$ioa_config"
+node src/cli.ts incidents --target demo-http --limit 10
+
+# 周期性巡检已配置的目标，按 Ctrl+C 退出
+node src/cli.ts watch --config "$ioa_config"
+```
+
+`watch` 和 `status` 支持 `--target` 筛选单个目标。`probe` 在健康时退出 0，`handle` 在 `escalated` 或 `unknown` 时退出 1。恢复还需满足故障确认、冷却和重试预算等条件，且目标必须显式设置 `recovery.allowed: true` 并配置已获授权的命令。
+
+状态目录默认是 `~/.intelligent-operations`，可用 `IOA_STATE_DIR` 指定。事故记录按天追加到 `incidents/<date>.jsonl`，待处理告警保存在 `alerts/pending.jsonl`。
+
+### macOS 常驻部署
+
+1. 将 [LaunchAgent 示例](./deploy/com.intelligent-operations.watch.plist.example)复制到 `~/Library/LaunchAgents/com.intelligent-operations.watch.plist`。
+2. 填入 Node 可执行文件、CLI、工作目录、持久配置、`IOA_STATE_DIR` 和日志文件的本机绝对路径。创建日志父目录，使其与模板中的两个日志路径一致。
+3. 校验配置文件并在当前登录用户的 GUI 域加载：
+
+```sh
+ioa_plist="$HOME/Library/LaunchAgents/com.intelligent-operations.watch.plist"
+plutil -lint "$ioa_plist" && launchctl bootstrap "gui/$(id -u)" "$ioa_plist"
+```
+
+### 开发检查
+
+```sh
+npm ci
+npm run check
+```
+
+开发依赖为 TypeScript 和 Node.js 类型定义。`check` 运行类型检查和 Node.js 内置测试。
 
 ## 架构概览
 
 ```mermaid
 flowchart LR
-    T["Telemetry / Watchdog"] --> C["Event Classifier<br/>确认 · 去抖 · 去重"]
-    C --> S["Event Supervisor<br/>优先级 · 路由 · 生命周期"]
-    S --> D["确定性恢复<br/>成熟机制或脚本"]
-    S --> L["Local Recovery Agent<br/>受限诊断与规划"]
-    S --> X["告警 / 在线诊断 / 人工"]
-    D --> E["Action Executor<br/>权限 · 前置条件 · 真实反馈"]
-    L <--> E
-    E --> V["独立健康验证"]
-    V --> R["事故记录与审计"]
-    V --> S
-    L --> O["Ollama + 本地小模型"]
+    W["Watchdog / HTTP 探针"] --> G["故障确认与护栏<br/>去抖 · 冷却 · 预算 · 文件锁"]
+    G --> S["Supervisor / 策略路由"]
+    S --> D["确定性恢复"]
+    S -.-> L["本地恢复 Agent<br/>Phase 2"]
+    S --> F["记录处置结果"]
+    D --> E["ActionExecutor<br/>检查授权与参数 · 子进程执行"]
+    L -.-> E
+    E --> V["独立健康验证<br/>重新探测"]
+    V --> F
+    F --> R["事故记录 · JSONL"]
+    F --> A["离线告警出箱<br/>按策略记录 escalated / unknown"]
 ```
 
-业务服务与可靠性服务运行时独立：智能运维的基本探测、确定性恢复、记录及启动路径不依赖 PSA 或其主 Agent。
+- **确定性恢复优先。** 健康巡检、预授权恢复与本地记录独立于业务 Agent 和在线模型运行。
+- **按独立探针判定恢复。** 执行结果用于记录，服务恢复由重新探测确认。结果未知时，`unknown_guard` 会阻止继续尝试，直到探针再次确认健康。
+- **权限在模型之外。** 动作由执行层校验，模型仅作为 Phase 2 的按需诊断与规划候选。
 
-## 当前状态（2026-11-30）
+## 当前进度与路线图
 
-| 项 | 状态 |
+| 状态 | 范围 |
 |---|---|
-| 架构与验证基线 | V0.1 完成，见下方文档 |
-| 本地推理 | Ollama 0.40.19，launchd 常驻，仅回环监听 |
-| 本地模型 | Qwen3.5 4B / Q4_K_M，3.3 GB 权重，32K 上下文 |
-| 恢复循环候选 | Pi 源码运行，已跑通工具调用闭环 |
-| 单目标闭环 | 已实现：HTTP 探针、白名单重启、独立验证、JSONL 记录、CLI |
-| 事件分类、去抖、路由、并发控制 | 已实现：去抖确认、冷却、滑窗重试预算、文件排他锁、策略路由、离线告警出箱 |
-| 多目标守护与巡检 CLI | 已实现：`watch` 周期循环、`status` / `incidents` 查询、`launchd` 模板 |
-| 本地模型接入恢复循环 | 未开始（Phase 2 待实现） |
-
-实测记录：4B 模型加载后约占 4.3 GB 统一内存；一次「读日志并判断是否报错」的完整 Agent 往返，冷启动约 15 s，模型常驻后约 10 s。
-
-## 开发与运行
-
-需要 Node.js 24 或更新版本（直接运行 TypeScript，无需构建）。
-
-```sh
-npm install         # 仅 typescript 与 @types/node
-npm run check       # tsc --noEmit + node --test
-
-cp config/targets.example.json config/targets.json   # 本地配置不进仓库
-node src/cli.ts list      -c config/targets.json
-node src/cli.ts probe     -c config/targets.json -t <name>   # 只读，健康退出 0
-node src/cli.ts handle    -c config/targets.json -t <name>   # 闭环；escalated/unknown 退出 1
-node src/cli.ts watch     -c config/targets.json [-t <name>] # 多目标周期巡检，SIGINT/SIGTERM 退出
-node src/cli.ts status    -c config/targets.json [-t <name>] # 查看持久化状态与待发告警
-node src/cli.ts incidents [-t <name>] [-n 20]                # 查看近期事故记录
-```
-
-恢复命令只在目标的 `recovery.allowed` 为 `true` 时执行；未授权时记录 `escalated` 并退出 1。事故记录默认写入 `~/.intelligent-operations/incidents/<date>.jsonl`，可用 `IOA_STATE_DIR` 覆盖。
+| `main` 已实现 | HTTP 探针、并发护栏、策略路由、预授权重启、独立验证、事故 JSONL、离线告警出箱，以及多目标 `watch` 和 macOS 部署模板 |
+| [PR #15](https://github.com/maokovski/intelligent-operations/pull/15) 待合入 | 多态探针（HTTP、TCP、launchd、网卡、DNS、命令）、`dependsOn` 依赖抑制、只读 `validate` |
+| Phase 2 规划 | 在受限工具和明确授权下，验证本地小模型的诊断与恢复规划 |
+| [PR #17](https://github.com/maokovski/intelligent-operations/pull/17) 需求提案 | 后置的终端排障 TUI，拟复用状态、事故、告警查询和人工接管接口 |
 
 ## 目录
 
@@ -89,7 +104,7 @@ node src/cli.ts incidents [-t <name>] [-n 20]                # 查看近期事�
 ├── AGENTS.md                                    # 编码 Agent 工作约定
 ├── Intelligent_Operations_Architecture_V0.1.md  # 架构与验证基线
 ├── config/                                      # 示例配置（真实配置不进仓库）
-├── deploy/                                      # launchd 示例模板
+├── deploy/                                      # macOS launchd 示例模板
 ├── docs/                                        # 需求规格与后续拆分文档
 ├── src/
 │   ├── cli.ts                                   # CLI 入口
@@ -97,11 +112,11 @@ node src/cli.ts incidents [-t <name>] [-n 20]                # 查看近期事�
 │   ├── types.ts                                 # 核心契约类型
 │   ├── monitor/                                 # 探针、watch 周期循环
 │   ├── supervisor/                              # 事件分类、路由、状态与锁、主循环
-│   ├── recovery/                                # 确定性恢复（Phase 2 本地模型待接入）
+│   ├── recovery/                                # 确定性恢复
 │   ├── executor/                                # 权限校验与受控执行器
 │   ├── incidents/                               # JSONL 事故流水账
 │   └── verification/                            # 独立核验与离线告警出箱
-└── tests/                                       # 单元与 CLI 集成测试
+└── tests/                                       # 单元测试与集成测试
 ```
 
 ## 文档
@@ -110,9 +125,11 @@ node src/cli.ts incidents [-t <name>] [-n 20]                # 查看近期事�
 - [AGENTS.md](./AGENTS.md) — 给编码 Agent 的约束与协作约定
 - [需求规格：守护进程持续监控与分级处置](./docs/requirements-daemon-monitoring-and-tiered-remediation.md) — 多态探针、网络分层监控与四级处置需求草案
 
-## 本地模型验证（当前可复现）
+## 本地模型预研
 
-前提：macOS（Apple Silicon）、Ollama 已安装并运行、仓库外已有本地模型。
+此前在 Apple Silicon 上单独试跑了 Ollama、Qwen3.5 4B（Q4_K_M，32K 上下文）和 Pi 的工具调用。试跑中模型加载后约占 4.3 GB 统一内存，一次读日志任务的 Agent 往返约为冷启动 15 s、模型常驻时 10 s。这是历史环境的观察值。
+
+复现需要在仓库外准备 Ollama、本地模型和 Pi 的源码运行环境。下列命令用于验证推理与工具调用，IOA 守护进程尚未接入这条路径。
 
 ```sh
 # 1. 推理服务与模型
@@ -153,6 +170,6 @@ cd /path/to/pi
 
 ## 许可
 
-[MIT](./LICENSE) © 2026 Yiping Mao。
+© 2026 Yiping Mao。[MIT](./LICENSE)
 
 第三方依赖与模型权重分别遵循其上游许可证；本仓库不包含模型权重。
