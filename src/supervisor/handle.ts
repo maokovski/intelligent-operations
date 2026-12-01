@@ -50,12 +50,34 @@ function isAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true;
 }
 
-function computeStaleLockMs(target: TargetConfig): number {
+function resolveParentTargets(
+  target: TargetConfig,
+  allTargets: readonly TargetConfig[] | undefined,
+): TargetConfig[] {
+  if (target.dependsOn === undefined || target.dependsOn.length === 0 || allTargets === undefined) {
+    return [];
+  }
+  const targetsByName = new Map(allTargets.map((candidate) => [candidate.name, candidate]));
+  return target.dependsOn.flatMap((name) => {
+    const parent = targetsByName.get(name);
+    return parent === undefined ? [] : [parent];
+  });
+}
+
+function computeStaleLockMs(target: TargetConfig, parents: readonly TargetConfig[]): number {
   const probeTimeoutMs = target.probe.timeoutMs ?? 3000;
   const recoveryTimeoutMs = target.recovery?.timeoutMs ?? 15_000;
   const verifyAttempts = target.verification?.attempts ?? 5;
   const verifyDelayMs = target.verification?.delayMs ?? 1000;
-  const maxRunMs = probeTimeoutMs + recoveryTimeoutMs + verifyAttempts * (probeTimeoutMs + verifyDelayMs) + 30_000;
+  // Parent checks run sequentially under the lock. Reserve an extra second
+  // per check for bounded subprocess cleanup after timeouts.
+  const parentChecksMs = parents.reduce(
+    (total, parent) => total + (parent.probe.timeoutMs ?? 3000) + 1000,
+    0,
+  );
+  const maxRunMs =
+    probeTimeoutMs + parentChecksMs + recoveryTimeoutMs +
+    verifyAttempts * (probeTimeoutMs + verifyDelayMs) + 30_000;
   return Math.max(DEFAULT_STALE_LOCK_MS, maxRunMs);
 }
 
@@ -127,7 +149,8 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
   const persist = options.persist !== false;
   const stateDir = options.stateDir ?? defaultStateDir();
   const lockStartMs = options.now?.() ?? Date.now();
-  const staleLockMs = computeStaleLockMs(target);
+  const parentTargets = resolveParentTargets(target, options.allTargets);
+  const staleLockMs = computeStaleLockMs(target, parentTargets);
 
   const lock = persist ? await acquireTargetLock(target.name, stateDir, staleLockMs, lockStartMs) : null;
   if (persist && lock === null) {
@@ -226,18 +249,8 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       return record;
     };
 
-    if (
-      !initialProbe.ok &&
-      target.dependsOn !== undefined &&
-      target.dependsOn.length > 0 &&
-      options.allTargets !== undefined
-    ) {
-      const targetsByName = new Map(options.allTargets.map((candidate) => [candidate.name, candidate]));
-      for (const parentName of target.dependsOn) {
-        const parentTarget = targetsByName.get(parentName);
-        if (parentTarget === undefined) {
-          continue;
-        }
+    if (!initialProbe.ok) {
+      for (const parentTarget of parentTargets) {
         const parentProbe = await probeOnce(parentTarget, { signal: options.signal });
         if (!abortedBeforeProbe && isAborted(options.signal)) {
           record.outcome = "stopped";
@@ -257,10 +270,10 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
             suppressedNowMs,
             windowMs,
           );
-          const reason = `suppressed by unhealthy dependency: ${parentName}`;
+          const reason = `suppressed by unhealthy dependency: ${parentTarget.name}`;
           record.outcome = "stopped";
           record.evidence.reason = reason;
-          record.evidence.dependencyCheck = { parent: parentName, probe: parentProbe };
+          record.evidence.dependencyCheck = { parent: parentTarget.name, probe: parentProbe };
           record.evidence.classification = {
             decision: "suppressed",
             reason,

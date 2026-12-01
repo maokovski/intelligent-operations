@@ -519,15 +519,12 @@ test("CLI validate, list, and status support mixed capability probes read-only",
             probe: { kind: "tcp", host: "127.0.0.1", port, timeoutMs: 1000 },
             dependsOn: ["web-ok"],
           },
-          {
-            name: "cmd-ok",
-            probe: {
-              kind: "command",
-              argv: [process.execPath, "-e", "process.stdout.write('ok\\n')"],
-              matchStdout: "ok",
-              timeoutMs: 2000,
-            },
-          },
+          ...(process.platform === "darwin"
+            ? [{
+                name: "dns-settings",
+                probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], timeoutMs: 2000 },
+              }]
+            : []),
         ],
       }),
     );
@@ -537,8 +534,8 @@ test("CLI validate, list, and status support mixed capability probes read-only",
       JSON.stringify({
         targets: [
           {
-            name: "bad-shell",
-            probe: { kind: "command", argv: ["/bin/sh", "-c", "true"] },
+            name: "unlisted-command",
+            probe: { kind: "command", argv: [process.execPath, "--version"] },
           },
         ],
       }),
@@ -553,7 +550,7 @@ test("CLI validate, list, and status support mixed capability probes read-only",
       targets: Array<{ target: string; probeKind: string; probe: string; dependsOn: string[] }>;
     };
     assert.equal(validateJson.valid, true);
-    assert.equal(validateJson.targetCount, 3);
+    assert.equal(validateJson.targetCount, process.platform === "darwin" ? 3 : 2);
     assert.equal(validateJson.targets[1]?.probeKind, "tcp");
     assert.equal(validateJson.targets[1]?.probe, `tcp://127.0.0.1:${port}`);
     assert.deepEqual(validateJson.targets[1]?.dependsOn, ["web-ok"]);
@@ -566,11 +563,14 @@ test("CLI validate, list, and status support mixed capability probes read-only",
     const validateProbeJson = JSON.parse(validateProbeOut.stdout) as {
       valid: boolean;
       probesOk: boolean;
-      targets: Array<{ probeResult: { ok: boolean } }>;
+      targets: Array<{ probeResult: { ok: boolean; summary?: string } }>;
     };
     assert.equal(validateProbeJson.valid, true);
     assert.equal(validateProbeJson.probesOk, true);
     assert.equal(validateProbeJson.targets.every((t) => t.probeResult.ok), true);
+    if (process.platform === "darwin") {
+      assert.equal(validateProbeJson.targets[2]?.probeResult.summary, undefined);
+    }
 
     const listOut = await execFileAsync(process.execPath, [cliPath, "list", "-c", configPath], {
       env: { ...process.env, IOA_STATE_DIR: stateDir },
@@ -589,7 +589,7 @@ test("CLI validate, list, and status support mixed capability probes read-only",
     assert.equal(statusJson.targets[1]?.url, undefined);
 
     await assert.rejects(
-      execFileAsync(process.execPath, [cliPath, "validate", "-c", badConfigPath], {
+      execFileAsync(process.execPath, [cliPath, "validate", "-c", badConfigPath, "--probe"], {
         env: { ...process.env, IOA_STATE_DIR: stateDir },
       }),
       (err: unknown) => (err as { code?: unknown }).code === 1,

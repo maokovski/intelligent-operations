@@ -181,7 +181,7 @@ test("validates probe.intervalMs defaults and bounds", () => {
   }
 });
 
-test("validates capability probe catalog kinds and rejects invalid definitions or shells", () => {
+test("validates capability probe catalog kinds and rejects invalid definitions or unlisted commands", () => {
   const cfg = validateConfig({
     targets: [
       {
@@ -205,10 +205,10 @@ test("validates capability probe catalog kinds and rejects invalid definitions o
         probe: { kind: "dns", hostname: "localhost", family: 4 },
       },
       {
-        name: "cmd-node",
+        name: "cmd-dns-settings",
         probe: {
           kind: "command",
-          argv: [process.execPath, "-e", "process.exit(0)"],
+          argv: ["/usr/sbin/scutil", "--dns"],
           expectedExitCode: 0,
           matchStdout: "ok",
         },
@@ -242,20 +242,13 @@ test("validates capability probe catalog kinds and rejects invalid definitions o
     { kind: "dns", hostname: "localhost", family: 5 },
     { kind: "command", argv: [] },
     { kind: "command", argv: ["   "] },
-    { kind: "command", argv: ["sh", "-c", "echo hi"] },
-    { kind: "command", argv: ["/bin/sh", "-c", "echo hi"] },
-    { kind: "command", argv: ["/bin/bash", "-lc", "id"] },
-    { kind: "command", argv: ["/bin/zsh", "-c", "true"] },
-    { kind: "command", argv: ["/usr/bin/env", "bash", "-c", "true"] },
-    { kind: "command", argv: ["/usr/bin/env", "FOO=1", "sh", "-c", "true"] },
-    { kind: "command", argv: ["/usr/bin/env", "-S", "sh -c true"] },
-    { kind: "command", argv: ["/usr/bin/env", "-iS", "sh -c true"] },
-    { kind: "command", argv: ["/usr/bin/env", "-P", "/bin", "sh", "-c", "true"] },
-    { kind: "command", argv: ["/usr/bin/env", "-iP", "/bin", "bash", "-c", "true"] },
-    { kind: "command", argv: ["/usr/bin/env", "/usr/bin/env", "sh", "-c", "true"] },
-    { kind: "command", argv: ["/usr/bin/env"] },
-    { kind: "command", argv: ["true"], expectedExitCode: 256 },
-    { kind: "command", argv: ["true"], matchStdout: "" },
+    { kind: "command", argv: ["/bin/sh", "-c", "true"] },
+    { kind: "command", argv: [process.execPath, "--version"] },
+    { kind: "command", argv: ["scutil", "--dns"] },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--proxy"] },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns", "extra"] },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], expectedExitCode: 256 },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], matchStdout: "" },
   ];
 
   for (const probe of invalidProbes) {

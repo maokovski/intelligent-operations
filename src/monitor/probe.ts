@@ -1,7 +1,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
-import { isForbiddenShellExecutable } from "../config.ts";
+import { isAllowedCommandProbe } from "../config.ts";
 import type {
   CommandProbeSettings,
   DnsProbeSettings,
@@ -318,11 +318,11 @@ async function probeCommand(
   activeSignal: AbortSignal | undefined,
   options: ProbeOptions,
 ): Promise<Omit<ProbeEvent, "latencyMs" | "at">> {
-  if (isForbiddenShellExecutable(config.argv)) {
+  if (!isAllowedCommandProbe(config.argv)) {
     return {
       ok: false,
       kind: "command",
-      error: "command probe cannot invoke a shell executable",
+      error: "command probe argv is outside the read-only allowlist",
     };
   }
 
@@ -335,7 +335,7 @@ async function probeCommand(
     return { ok: false, kind: "command", error: `command probe timed out after ${timeoutMs}ms` };
   }
   if (run.spawnError !== undefined) {
-    return { ok: false, kind: "command", error: sanitizeSummary(run.spawnError) };
+    return { ok: false, kind: "command", error: "command probe could not complete" };
   }
 
   const expectedExitCode = config.expectedExitCode ?? 0;
@@ -343,7 +343,6 @@ async function probeCommand(
   const stdoutMatch =
     config.matchStdout === undefined || run.stdout.includes(config.matchStdout);
   const ok = exitMatch && stdoutMatch;
-  const summary = sanitizeSummary(run.stdout);
 
   if (!ok) {
     const error = !exitMatch
@@ -353,7 +352,6 @@ async function probeCommand(
       ok: false,
       kind: "command",
       ...(run.exitCode !== null ? { status: run.exitCode } : {}),
-      ...(summary !== "" ? { summary } : {}),
       error,
     };
   }
@@ -362,7 +360,6 @@ async function probeCommand(
     ok: true,
     kind: "command",
     status: run.exitCode ?? 0,
-    ...(summary !== "" ? { summary } : {}),
   };
 }
 

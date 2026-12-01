@@ -3,6 +3,7 @@ import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { runBoundedCommand } from "../src/monitor/probe-adapters.ts";
 import { describeProbe, probe } from "../src/monitor/probe.ts";
 import type { TargetConfig } from "../src/types.ts";
 import { freePort } from "./helpers.ts";
@@ -265,56 +266,65 @@ test("interface probe checks status/ipv4 without leaking raw IP or MAC addresses
   assert.equal(noIpWhenAllowed.summary, "up,running,status=active,ipv4=absent");
 });
 
-test("command probe executes directly with shell:false, checks matchStdout/timeout, and blocks shells", async () => {
-  const okCmd = await probe({
-    name: "cmd-ok",
-    probe: {
-      kind: "command",
-      argv: [process.execPath, "-e", "process.stdout.write('ready-state\\n')"],
-      expectedExitCode: 0,
-      matchStdout: "ready-state",
-      timeoutMs: 2000,
+test("the bounded command runner times out a child process", async () => {
+  const result = await runBoundedCommand(
+    [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+    { timeoutMs: 80 },
+  );
+  assert.equal(result.timedOut, true);
+});
+
+test("command probes reject unlisted argv before starting a process", async () => {
+  for (const argv of [[process.execPath, "--version"], ["/usr/sbin/scutil", "--proxy"]]) {
+    const result = await probe(
+      { name: "unlisted-command", probe: { kind: "command", argv } },
+      { commandRunner: async () => assert.fail("unlisted argv reached the runner") },
+    );
+    assert.equal(result.ok, false);
+    assert.equal(result.kind, "command");
+  }
+});
+
+test("command probes match internally and do not expose process output", async () => {
+  const target: TargetConfig = {
+    name: "dns-settings",
+    probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], matchStdout: "resolver" },
+  };
+  const options = {
+    commandRunner: async (argv: readonly string[]) => {
+      assert.deepEqual(argv, ["/usr/sbin/scutil", "--dns"]);
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: "resolver #1 nameserver: 192.0.2.53",
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+      };
     },
-  });
-  assert.equal(okCmd.ok, true);
-  assert.equal(okCmd.kind, "command");
-  assert.equal(okCmd.summary, "ready-state");
+  };
 
-  const mismatchCmd = await probe({
-    name: "cmd-mismatch",
-    probe: {
-      kind: "command",
-      argv: [process.execPath, "-e", "process.stdout.write('degraded\\n')"],
-      expectedExitCode: 0,
-      matchStdout: "ready-state",
-      timeoutMs: 2000,
-    },
-  });
-  assert.equal(mismatchCmd.ok, false);
-  assert.match(mismatchCmd.error ?? "", /did not match/);
+  const result = await probe(target, options);
+  assert.equal(result.ok, true);
+  assert.equal(result.kind, "command");
+  assert.equal(result.status, 0);
+  assert.equal(result.summary, undefined);
 
-  const timeoutCmd = await probe({
-    name: "cmd-timeout",
-    probe: {
-      kind: "command",
-      argv: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
-      timeoutMs: 80,
-    },
-  });
-  assert.equal(timeoutCmd.ok, false);
-  assert.match(timeoutCmd.error ?? "", /timed out/);
+  const mismatch = await probe(
+    { ...target, probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], matchStdout: "missing" } },
+    options,
+  );
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.status, 0);
+  assert.match(mismatch.error ?? "", /did not match/);
+  assert.equal(mismatch.summary, undefined);
+});
 
-  const blockedShell = await probe({
-    name: "cmd-shell",
-    probe: { kind: "command", argv: ["/bin/sh", "-c", "echo pwned"] },
-  });
-  assert.equal(blockedShell.ok, false);
-  assert.match(blockedShell.error ?? "", /shell/);
-
+test("describes configured probe targets", () => {
   assert.equal(describeProbe({ url: "http://127.0.0.1:80/h" }), "http://127.0.0.1:80/h");
   assert.equal(describeProbe({ kind: "tcp", host: "127.0.0.1", port: 7890 }), "tcp://127.0.0.1:7890");
   assert.equal(describeProbe({ kind: "launchd", label: "com.a", domain: "gui/501" }), "launchd://gui/501/com.a");
   assert.equal(describeProbe({ kind: "interface", interface: "en1" }), "interface://en1");
   assert.equal(describeProbe({ kind: "dns", hostname: "localhost" }), "dns://localhost");
-  assert.equal(describeProbe({ kind: "command", argv: ["scutil", "--dns"] }), "command:scutil");
+  assert.equal(describeProbe({ kind: "command", argv: ["/usr/sbin/scutil", "--dns"] }), "command:/usr/sbin/scutil");
 });

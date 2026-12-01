@@ -16,101 +16,19 @@ const PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
 const HANDLERS = new Set<HandlerPolicy>(["observe", "deterministic", "local-agent", "escalate"]);
 const ESCALATE_OUTCOMES = new Set<EscalateOutcome>(["escalated", "unknown"]);
 const PROBE_KINDS = new Set<ProbeKind>(["http", "tcp", "launchd", "interface", "dns", "command"]);
-const FORBIDDEN_SHELLS = new Set([
-  "sh",
-  "bash",
-  "zsh",
-  "dash",
-  "fish",
-  "csh",
-  "tcsh",
-  "ksh",
-  "mksh",
-  "ash",
-  "cmd",
-  "cmd.exe",
-  "powershell",
-  "powershell.exe",
-  "pwsh",
-]);
+const ALLOWED_COMMAND_PROBE = ["/usr/sbin/scutil", "--dns"] as const;
 const LAUNCHD_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const LAUNCHD_DOMAIN_RE = /^(gui\/\d+|user\/\d+|system)$/;
 const INTERFACE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DNS_HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
-function executableBasename(raw: string): string {
-  const parts = raw.trim().split(/[/\\]/);
-  return (parts[parts.length - 1] ?? "").toLowerCase();
-}
-
-function isEnvWrapper(base: string): boolean {
-  return base === "env" || base === "env.exe";
-}
-
-/**
- * Blocks shell binaries (including via single or nested `env` wrappers) so
- * `command` probes execute direct read-only binaries with `shell: false`.
- */
-export function isForbiddenShellExecutable(argv: readonly string[]): boolean {
-  let index = 0;
-
-  while (index < argv.length) {
-    const rawExec = argv[index];
-    if (typeof rawExec !== "string" || rawExec.trim() === "") {
-      return true;
-    }
-    const base = executableBasename(rawExec);
-    if (base === "" || FORBIDDEN_SHELLS.has(base)) {
-      return true;
-    }
-    if (!isEnvWrapper(base)) {
-      return false;
-    }
-
-    index += 1;
-    while (index < argv.length) {
-      const token = argv[index] ?? "";
-      if (token === "--") {
-        index += 1;
-        break;
-      }
-      if (token.startsWith("--")) {
-        if (token.startsWith("--split-string")) {
-          return true;
-        }
-        if (token === "--unset" || token === "--chdir") {
-          index += 2;
-          continue;
-        }
-        index += 1;
-        continue;
-      }
-      if (token.startsWith("-") && token.length > 1) {
-        let consumedNextArg = false;
-        for (let i = 1; i < token.length; i += 1) {
-          const ch = token[i];
-          if (ch === "S") {
-            return true;
-          }
-          if (ch === "u" || ch === "C" || ch === "P") {
-            if (i === token.length - 1) {
-              consumedNextArg = true;
-            }
-            break;
-          }
-        }
-        index += consumedNextArg ? 2 : 1;
-        continue;
-      }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
-        index += 1;
-        continue;
-      }
-      break;
-    }
-  }
-
-  return true;
+export function isAllowedCommandProbe(argv: unknown): argv is [string, string] {
+  return (
+    Array.isArray(argv) &&
+    argv.length === ALLOWED_COMMAND_PROBE.length &&
+    argv[0] === ALLOWED_COMMAND_PROBE[0] &&
+    argv[1] === ALLOWED_COMMAND_PROBE[1]
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -284,23 +202,9 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
     }
 
     case "command": {
-      const rawArgv = probe.argv;
-      if (!Array.isArray(rawArgv) || rawArgv.length === 0 || rawArgv.length > 32) {
-        throw new Error(`${where}.probe.argv must be an array of 1 to 32 strings`);
-      }
-      const argv: string[] = [];
-      for (let i = 0; i < rawArgv.length; i += 1) {
-        const arg = rawArgv[i];
-        if (typeof arg !== "string" || arg.length > 512 || arg.includes("\0")) {
-          throw new Error(`${where}.probe.argv[${i}] must be a string <= 512 chars without NUL`);
-        }
-        if (i === 0 && arg.trim() === "") {
-          throw new Error(`${where}.probe.argv[0] must be a non-empty executable`);
-        }
-        argv.push(i === 0 ? arg.trim() : arg);
-      }
-      if (isForbiddenShellExecutable(argv)) {
-        throw new Error(`${where}.probe.argv cannot invoke a shell executable`);
+      const argv = probe.argv;
+      if (!isAllowedCommandProbe(argv)) {
+        throw new Error(`${where}.probe.argv must match the read-only command ${JSON.stringify(ALLOWED_COMMAND_PROBE)}`);
       }
       const expectedExitCode =
         probe.expectedExitCode === undefined
@@ -319,7 +223,7 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
       }
       return {
         kind: "command",
-        argv,
+        argv: [...argv],
         expectedExitCode,
         ...(matchStdout !== undefined ? { matchStdout } : {}),
         timeoutMs,

@@ -1290,3 +1290,59 @@ test("dependsOn: cancellation during parent re-probe stops without mutating stat
   assert.deepEqual(await listTargetStates(stateDir), []);
   assert.deepEqual(await readPendingAlerts(stateDir), []);
 });
+
+test("dependsOn: a competing handler cannot reap the lock during parent re-probes", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-depends-lock-"));
+  const parents: TargetConfig[] = ["parent-one", "parent-two"].map((name) => ({
+    name,
+    probe: { kind: "tcp", host: "127.0.0.1", port: 9, timeoutMs: 60_000 },
+  }));
+  const child: TargetConfig = {
+    name: "child-service",
+    probe: { url: "http://127.0.0.1:9/health" },
+    dependsOn: parents.map((parent) => parent.name),
+  };
+  const startedAt = Date.parse("2026-11-30T00:00:00.000Z");
+  let now = startedAt;
+  let markParentInFlight!: () => void;
+  const parentInFlight = new Promise<void>((resolve) => { markParentInFlight = resolve; });
+  let releaseParent!: () => void;
+  const parentPending = new Promise<void>((resolve) => { releaseParent = resolve; });
+  const options = { stateDir, allTargets: [...parents, child], now: () => now };
+
+  const active = handleTarget(child, {
+    ...options,
+    probeImpl: async (target) => {
+      if (target.name === "child-service") {
+        now += 2_000;
+      } else if (target.name === "parent-one") {
+        now += 59_000;
+      } else {
+        markParentInFlight();
+        await parentPending;
+      }
+      return {
+        ok: target.name === "parent-one",
+        latencyMs: 0,
+        at: new Date(now).toISOString(),
+      };
+    },
+  });
+
+  try {
+    await Promise.race([
+      parentInFlight,
+      active.then(() => assert.fail("first handler finished before probing the second parent")),
+    ]);
+    now = startedAt + 120_001;
+    const competing = await handleTarget(child, {
+      ...options,
+      probeImpl: async () => ({ ok: true, latencyMs: 0, at: new Date(now).toISOString() }),
+    });
+    assert.equal(competing.outcome, "stopped");
+    assert.equal(competing.evidence.reason, "target recovery already in progress");
+  } finally {
+    releaseParent();
+    await active;
+  }
+});
