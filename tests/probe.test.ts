@@ -394,6 +394,27 @@ test("command probes match internally and do not expose process output", async (
   assert.equal(mismatch.summary, undefined);
 });
 
+test("command matching uses the full bounded output and reports overflow as indeterminate", async () => {
+  const target: TargetConfig = {
+    name: "bounded-output",
+    probe: { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], matchStdout: "TAIL_MARKER" },
+  };
+  const run = (bytes: number, suffix: string) => probe(target, {
+    commandRunner: () => runBoundedCommand(
+      [process.execPath, "-e", `process.stdout.write("x".repeat(${bytes}) + ${JSON.stringify(suffix)})`],
+      { timeoutMs: 1500 },
+    ),
+  });
+  assert.equal((await run(14_000, "TAIL_MARKER")).ok, true);
+  const mismatch = await run(14_000, "");
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.indeterminate, undefined);
+  const overflow = await run(70_000, "TAIL_MARKER");
+  assert.equal(overflow.indeterminate, true);
+  assert.match(overflow.error ?? "", /64 KiB/);
+  assert.ok(!JSON.stringify(overflow).includes("TAIL_MARKER"));
+});
+
 test("describes configured probe targets", () => {
   assert.equal(describeProbe({ url: "http://127.0.0.1:80/h" }), "http://127.0.0.1:80/h");
   assert.equal(describeProbe({ kind: "tcp", host: "127.0.0.1", port: 7890 }), "tcp://127.0.0.1:7890");

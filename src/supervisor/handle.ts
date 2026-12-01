@@ -266,6 +266,13 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       return await finish(classification.nextState);
     }
 
+    if (classification.decision === "indeterminate") {
+      record.outcome = "stopped";
+      record.evidence.reason = classification.reason;
+      record.evidence.classification = compactClassification(classification);
+      return await finish(classification.nextState);
+    }
+
     if (!initialProbe.ok) {
       for (const parentTarget of parentTargets) {
         const parentProbe = await probeOnce(parentTarget, { signal: options.signal });
@@ -287,7 +294,9 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
             suppressedNowMs,
             windowMs,
           );
-          const reason = `suppressed by unhealthy dependency: ${parentTarget.name}`;
+          const reason = parentProbe.indeterminate === true
+            ? `suppressed because dependency health is indeterminate: ${parentTarget.name}`
+            : `suppressed by unhealthy dependency: ${parentTarget.name}`;
           record.outcome = "stopped";
           record.evidence.reason = reason;
           record.evidence.dependencyCheck = { parent: parentTarget.name, probe: parentProbe };
@@ -569,9 +578,13 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       });
     }
 
-    if (resolvedAction.uncertain) {
+    const verificationIndeterminate = record.evidence.verification.observed.length > 0 &&
+      record.evidence.verification.observed.every((event) => event.indeterminate === true);
+    if (resolvedAction.uncertain || (actionAttempted && verificationIndeterminate)) {
       record.outcome = "unknown";
-      record.evidence.reason = "action outcome uncertain and verification failed";
+      record.evidence.reason = verificationIndeterminate
+        ? "recovery could not be confirmed because verification was indeterminate"
+        : "action outcome uncertain and verification failed";
       return await finish({
         target: target.name,
         lifecycle: "escalated",

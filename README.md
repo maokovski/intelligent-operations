@@ -59,6 +59,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 按 Ctrl+C 退出巡检，在测试服务终端按 Ctrl+C 停止服务。运行 `node src/cli.ts --help` 查看单次处置、状态查询和事故记录等命令。macOS 常驻部署可参考 [LaunchAgent 模板](./deploy/com.intelligent-operations.watch.plist.example)。
 
+探针无法取得可靠证据时返回 `ok: false, indeterminate: true`。守护进程保留原有故障计数和保护状态，等待下一次可判定的证据。HTTP 状态码不符、连接被拒绝、HTTP/TCP 超过可用性时限仍可证明相应健康条件未满足。命令探针只在有界输出内判断匹配，原始输出不进入事故记录。
+
 ## 文档
 
 - [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md)
