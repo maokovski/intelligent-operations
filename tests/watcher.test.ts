@@ -740,7 +740,7 @@ test("real watch hands off after an in-flight action and keeps probing across re
         name: target,
         probe: { url: "http://127.0.0.1:" + port + "/target", intervalMs: 250 },
         dependsOn: [sibling],
-        recovery: { kind: "restart", allowed: true, command: '"' + process.execPath + '" "' + action + '"' },
+        recovery: { kind: "restart", allowed: true, executable: process.execPath, args: [action] },
         verification: { attempts: 1 },
       },
       {
