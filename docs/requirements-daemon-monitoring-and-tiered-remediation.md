@@ -212,17 +212,32 @@
 
 ---
 
-## 11. 后续拆分建议与开放问题
+## 11. R9：轻量终端排障 TUI（后置，非首期阻塞）
 
-### 11.1 建议的后续实现 PR（遵循「一个 PR 一件事」，先垂直验证再建记忆）
+### 11.1 定位与交互目标
+- 提供按需启动的轻量终端排障视图（候选：`node src/cli.ts tui`），用于在 SSH / Tailscale 无头运维环境下快速浏览多目标健康状态、近期事故证据与待发告警，并直接触发人工接管（`pause` / `resume`）。
+- 不引入 Web 服务或桌面 GUI，不替代结构化 CLI 输出（`status` / `incidents`）。
+
+### 11.2 架构边界与实现约束
+1. **薄视图层与进程解耦**：TUI 直接复用既有只读查询（`listTargetStates`、`readPendingAlerts` / `outbox.json`、`readRecentIncidents`）与受控人工接管接口，**绝不把 UI 状态或渲染逻辑耦进 `watch` 守护进程**。
+2. **常驻零额外开销**：未启动 TUI 时对常驻 `watch` 进程内存与 CPU 零影响；不改变健康期零模型推理约束。
+3. **零依赖渲染与权限不变**：优先使用 Node.js 原生 ANSI 终端渲染，不引入重型前端/TUI 框架依赖；所有写操作仍经受控入口与 `ActionExecutor` 校验，不提供绕过授权的快捷动作。
+4. **明确后置**：待核心探针、人工接管与 Phase 2 最小实测稳定后再实现，不阻塞当前主线。
+
+---
+
+## 12. 后续拆分建议与开放问题
+
+### 12.1 建议的后续实现 PR（遵循「一个 PR 一件事」，先垂直验证再建记忆）
 基于当前 Phase 1 `main` 基线，按「先跑通最小实测、再扩展记忆进化」重排落地顺序（遵循基线 §7.3 / §8）：
 1. **后续 PR A — 能力目录探针原语、`dependsOn` 复测与 `validate` 校验**：扩展 `ProbeSettings` 为受控能力目录（`http` / `tcp` / `launchd` / `interface` / `dns` / `command(argv, shell:false)`），落实 `dependsOn` 即时父探针复测与 `cli.ts validate -c <path> [--probe]`。
 2. **后续 PR B — 人工接管、恢复结案与 `outbox.json` 消警**：实现带 TTL 的 `pause`/`resume` 维护挂牌、外部/人工恢复结案事件，以及原子覆写的 `alerts/outbox.json` 状态核销。
 3. **后续 PR C — 最小 Phase 2 闭环验证（提前实测！）**：落地全局单槽 `_model.lock` + 独立子进程 Pi + 4B + 3–4 个 `R/W1` 工具 + 持久化 `pendingRollback`，在隔离故障上先实测净增益、内存峰值与卸载释放。
 4. **后续 PR D — 分级恢复阶梯与双库案例记忆**：基于实测数据落地条目级多步阶梯（`actions: ActionEvent[]`）、仓库通用模式库（`knowledge/patterns/`）与按目标分文件的个性化案例库（`memory/<target>-<hash>.cases.json`）+ O(1) 槽位预算。
 5. **后续 PR E — 模型编写指南、显式重载与故障注入验收**：提供 `docs/target-authoring-guide.md` 与 4 类高泛用原型模板、显式 `SIGHUP` / `cli.ts reload` 平滑重载，以及基于隔离对象的完整故障注入验证报告。
+6. **后续 PR F — 轻量终端排障 TUI（后置）**：按需启动的零依赖终端面板（候选 `cli.ts tui`），只读聚合状态/事故/出箱并接入 `pause`/`resume`，不耦合 `watch` 守护进程。
 
-### 11.2 待拍板的开放问题（Open Questions）
+### 12.2 待拍板的开放问题（Open Questions）
 1. **首批非 HTTP 探针边界**：`command` 探针是允许受限参数化模板还是直接配置只读命令白名单？当前聚焦 macOS，如何保持探针封装简洁且不把平台命令写死进核心？
 2. **条目依赖抑制粒度**：是否仅支持单层 `dependsOn: string[]`（父条目不健康时子条目自动进入 `suppressed` / Level 0），还是需要区分软依赖与硬依赖？
 3. **无头节点的网络恢复授权边界**：在无头 Mac mini 上，哪些网络级动作允许进入 Level 1（如仅重启用户态代理进程），哪些必须永久停留在 Level 3 人工确认（如修改系统网络接口或路由配置）？
