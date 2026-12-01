@@ -320,11 +320,22 @@ test("CLI watch isolates per-target errors and reports them to stderr via onErro
   child.stderr.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
   });
+  const lines = () =>
+    stdout
+      .slice(0, stdout.lastIndexOf("\n") + 1)
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as IncidentRecord);
 
-  await waitFor(async () => stdout.includes('"healthy"') && stderr.includes("[watch:broken]"));
+  await waitFor(
+    async () =>
+      lines().some((record) => record.target === "healthy" && record.outcome === "healthy") &&
+      stderr.includes("[watch:broken]"),
+  );
   child.kill("SIGTERM");
   assert.equal(await closed, 0);
   assert.match(stderr, /\[watch:broken\]/);
+  assert.ok(lines().some((record) => record.target === "healthy" && record.outcome === "healthy"));
 });
 
 test("CLI validate --probe cancels cleanly on SIGTERM without probing remaining targets", async (t) => {
@@ -333,6 +344,7 @@ test("CLI validate --probe cancels cleanly on SIGTERM without probing remaining 
   let firstArrived = false;
   let secondHit = false;
   const sockets = new Set<Socket>();
+  let stopChild: (() => Promise<void>) | undefined;
 
   const server = http.createServer((req, res) => {
     if (req.url === "/first") {
@@ -350,9 +362,13 @@ test("CLI validate --probe cancels cleanly on SIGTERM without probing remaining 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   t.after(async () => {
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await stopChild?.();
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   await writeFile(
@@ -373,6 +389,12 @@ test("CLI validate --probe cancels cleanly on SIGTERM without probing remaining 
     stdout += chunk.toString("utf8");
   });
   const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  stopChild = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+    }
+    await closed;
+  };
 
   await waitFor(async () => firstArrived);
   child.kill("SIGTERM");
