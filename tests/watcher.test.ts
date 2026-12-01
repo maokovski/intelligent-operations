@@ -713,10 +713,13 @@ test("real watch hands off after an in-flight action and keeps probing across re
   });
   let stopWatch: (() => Promise<void>) | undefined;
   t.after(async () => {
-    await stopWatch?.();
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await stopWatch?.();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
