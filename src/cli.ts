@@ -6,7 +6,7 @@ import { watchTargets } from "./monitor/watcher.ts";
 import { activeDeadline } from "./supervisor/classifier.ts";
 import { handleTarget } from "./supervisor/handle.ts";
 import { DEFAULT_PAUSE_MS, listTargetStates, MAX_PAUSE_MS, setTargetPause } from "./supervisor/state.ts";
-import type { TargetConfig } from "./types.ts";
+import type { IncidentRecord, TargetConfig } from "./types.ts";
 import { readPendingAlerts } from "./verification/notifier.ts";
 
 const USAGE = `intelligent-operations
@@ -16,7 +16,7 @@ Usage:
   node src/cli.ts list      --config <path>
   node src/cli.ts probe     --config <path> --target <name>
   node src/cli.ts handle    --config <path> --target <name>
-  node src/cli.ts watch     --config <path> [--target <name>]
+  node src/cli.ts watch     --config <path> [--target <name>] [--all-records]
   node src/cli.ts status    --config <path> [--target <name>]
   node src/cli.ts pause     --config <path> --target <name> [--ttl <duration>]
   node src/cli.ts resume    --config <path> --target <name>
@@ -38,6 +38,7 @@ Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
   -t, --target <name>   Target name filter
       --probe           Run one read-only probe per selected target during validate
+      --all-records     Emit every watch cycle to stdout, including healthy heartbeats
   -n, --limit <n>       Maximum incident records to show (1-500, default: 20)
       --ttl <duration>  Pause duration in whole minutes or hours (default: 30m, max: 2h)
   -h, --help            Show this help
@@ -87,6 +88,7 @@ async function main(argv: string[]): Promise<number> {
       config: { type: "string", short: "c" },
       target: { type: "string", short: "t" },
       probe: { type: "boolean" },
+      "all-records": { type: "boolean" },
       limit: { type: "string", short: "n" },
       ttl: { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -101,6 +103,11 @@ async function main(argv: string[]): Promise<number> {
 
   if (values.ttl !== undefined && command !== "pause") {
     process.stderr.write("--ttl requires pause\n");
+    return 2;
+  }
+
+  if (values["all-records"] === true && command !== "watch") {
+    process.stderr.write("--all-records requires watch\n");
     return 2;
   }
 
@@ -280,14 +287,15 @@ async function main(argv: string[]): Promise<number> {
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     try {
+      const writeRecord = (record: IncidentRecord) => {
+        process.stdout.write(`${JSON.stringify(record)}\n`);
+      };
       await watchTargets(
         { targets: selected },
         {
           allTargets: config.targets,
           signal: controller.signal,
-          onRecord: (record) => {
-            process.stdout.write(`${JSON.stringify(record)}\n`);
-          },
+          ...(values["all-records"] === true ? { onRecord: writeRecord } : { onIncident: writeRecord }),
           onError: (target, error) => {
             const msg = error instanceof Error ? error.message : String(error);
             process.stderr.write(`[watch:${target.name}] ${msg}\n`);

@@ -40,6 +40,8 @@ export type HandleOptions = {
   allTargets?: readonly TargetConfig[];
   probeImpl?: ProbeFn;
   persist?: boolean;
+  recordHealthyHeartbeat?: boolean;
+  onIncident?: (record: IncidentRecord) => void;
   executor?: ActionExecutor;
   recoveryHandler?: RecoveryHandler;
   handlers?: Partial<Record<HandlerPolicy, RecoveryHandler>>;
@@ -154,6 +156,10 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
   const probeOnce = options.probeImpl ?? probe;
   const persist = options.persist !== false;
   const stateDir = options.stateDir ?? defaultStateDir();
+  const writeIncident = async (record: IncidentRecord): Promise<void> => {
+    await appendIncident(record, stateDir);
+    options.onIncident?.(record);
+  };
   const lockStartMs = options.now?.() ?? Date.now();
   const parentTargets = resolveParentTargets(target, options.allTargets);
   const staleLockMs = computeStaleLockMs(target, parentTargets);
@@ -169,7 +175,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       outcome: "stopped",
       evidence: { reason: "target recovery already in progress" },
     };
-    await appendIncident(record, stateDir);
+    await writeIncident(record);
     return record;
   }
 
@@ -196,7 +202,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
       record.evidence.reason = "probe cancelled before classification";
       if (persist) {
-        await appendIncident(record, stateDir);
+        await writeIncident(record);
       }
       return record;
     }
@@ -248,7 +254,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       if (persist) {
         await saveTargetState(stateToSave, stateDir);
         if (recordIncident || record.evidence.alertId !== undefined || alertError !== undefined) {
-          await appendIncident(record, stateDir);
+          await writeIncident(record);
         }
       }
 
@@ -281,7 +287,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
           record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
           record.evidence.reason = "probe cancelled before classification";
           if (persist) {
-            await appendIncident(record, stateDir);
+            await writeIncident(record);
           }
           return record;
         }
@@ -323,7 +329,12 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
     if (classification.decision === "healthy") {
       record.outcome = "healthy";
-      return await finish({ ...classification.nextState, lastOutcome: "healthy" });
+      const recordHealthy = options.recordHealthyHeartbeat !== false ||
+        state.lastOutcome !== "healthy" ||
+        state.openIncidentId !== undefined ||
+        state.lastUnknownAt !== undefined ||
+        state.consecutiveFailures > 0;
+      return await finish({ ...classification.nextState, lastOutcome: "healthy" }, recordHealthy);
     }
 
     if (classification.decision === "suspected" || classification.decision === "cooldown") {

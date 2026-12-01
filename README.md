@@ -61,6 +61,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 探针无法取得可靠证据时返回 `ok: false, indeterminate: true`。守护进程保留原有故障计数和保护状态，等待下一次可判定的证据。HTTP 状态码不符、连接被拒绝、HTTP/TCP 超过可用性时限仍可证明相应健康条件未满足。命令探针只在有界输出内判断匹配，原始输出不进入事故记录。
 
+`watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态，可通过 `status` 查看最后探测时间。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
+
 ## 文档
 
 - [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md)

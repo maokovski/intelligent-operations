@@ -238,6 +238,56 @@ test("CLI status and incidents inspect persisted state, alerts, and incident his
   assert.equal(incidentsJson.incidents[0]?.id, "inc-alpha");
 });
 
+test("watch records transitions but leaves steady health out of the ledger and stdout", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-watch-transitions-"));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+  let healthy = true;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(healthy ? 200 : 503);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const target = "transition-test";
+  await writeFile(configPath, JSON.stringify({
+    targets: [{ name: target, probe: { url: `http://127.0.0.1:${port}`, intervalMs: 100 } }],
+  }));
+  const child = spawn(process.execPath, [cliPath, "watch", "-c", configPath], {
+    env: { ...process.env, IOA_STATE_DIR: stateDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  t.after(async () => {
+    child.kill("SIGTERM");
+    await closed;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+  let stdout = "";
+  child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+  const output = () => stdout.slice(0, stdout.lastIndexOf("\n") + 1).split("\n").filter(Boolean)
+    .map((line) => JSON.parse(line) as IncidentRecord);
+
+  await waitFor(async () => output().some((record) => record.outcome === "healthy"));
+  const first = (await loadTargetState(target, stateDir)).lastProbeAt;
+  await waitFor(async () => (await loadTargetState(target, stateDir)).lastProbeAt !== first);
+  assert.equal(output().length, 1);
+  assert.equal((await readRecentIncidents(stateDir)).length, 1);
+
+  healthy = false;
+  await waitFor(async () => output().some((record) => record.outcome === "escalated"));
+  healthy = true;
+  await waitFor(async () => output().filter((record) => record.outcome === "healthy").length === 2);
+  const transition = (await loadTargetState(target, stateDir)).lastProbeAt;
+  await waitFor(async () => (await loadTargetState(target, stateDir)).lastProbeAt !== transition);
+  const ledger = await readRecentIncidents(stateDir);
+  assert.equal(ledger.filter((record) => record.outcome === "healthy").length, 2);
+  assert.ok(ledger.some((record) => record.outcome === "escalated"));
+  assert.deepEqual(output().map((record) => record.id), ledger.toReversed().map((record) => record.id));
+});
+
 test("CLI watch emits JSONL incident lines and exits cleanly on SIGTERM", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-watch-"));
   const stateDir = join(dir, "state");
