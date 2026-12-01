@@ -13,15 +13,26 @@
 - **离线保留处置证据。** 巡检、预授权恢复、事故记录和告警出箱都可以在本机运行。需要升级的告警先写入出箱，供后续处理。
 
 ```mermaid
-flowchart LR
+flowchart TB
     P["周期性健康探测"] --> G["异常确认与恢复护栏"]
     G --> S["按策略处置"]
-    S -->|"符合恢复条件"| E["执行预授权动作"]
+    S -->|"确定性恢复"| E["执行预授权动作"]
     E --> V["独立健康复查"]
     S -->|"观察或升级"| R["处置结果"]
     V --> R
     R --> J["事故记录"]
     R -->|"符合告警策略"| A["离线告警出箱"]
+    S -.-> M["本地模型诊断与规划<br/>后续研究"]
+    M -.-> E
+
+    classDef monitoring fill:#dbeafe,stroke:#2563eb,color:#172554
+    classDef recovery fill:#dcfce7,stroke:#15803d,color:#14532d
+    classDef pending fill:#fef3c7,stroke:#b45309,color:#78350f,stroke-dasharray:5 4
+    classDef recording fill:#e2e8f0,stroke:#64748b,color:#0f172a
+    class P,G,S monitoring
+    class E,V recovery
+    class R,J,A recording
+    class M pending
 ```
 
 ## 本地模型的角色
