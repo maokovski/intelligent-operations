@@ -150,7 +150,7 @@ export type VerificationEvent = {
   observed: ProbeEvent[];
 };
 
-export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "escalated" | "unknown";
+export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "resolved_externally" | "escalated" | "unknown";
 
 export type ClassificationDecision =
   | "healthy"
@@ -230,6 +230,7 @@ export type IncidentRecord = {
     action?: ActionEvent;
     verification?: VerificationEvent;
     alertId?: string;
+    resolvedIncidentId?: string;
     reason?: string;
   };
 };

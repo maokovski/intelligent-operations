@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -662,13 +662,45 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   now += 1000;
   healthy = true;
   const recoveredProbe = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
-  assert.equal(recoveredProbe.outcome, "healthy");
+  assert.equal(recoveredProbe.outcome, "resolved_externally");
+  assert.equal(recoveredProbe.evidence.resolvedIncidentId, first.id);
+  assert.equal(recoveredProbe.evidence.initialProbe?.ok, true);
+  const resolvedState = await loadTargetState(target.name, stateDir);
+  assert.equal(resolvedState.openIncidentId, undefined);
+  assert.equal(resolvedState.lastUnknownAt, undefined);
 
   now += 1000;
   healthy = false;
   const retried = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
   assert.equal(retried.evidence.classification?.decision, "confirmed");
   assert.equal(execCalls, 2);
+});
+
+test("a closure write failure leaves the incident and guard available for retry", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-closure-write-"));
+  const now = Date.parse("2026-12-02T01:00:00Z");
+  const at = new Date(now).toISOString();
+  const target: TargetConfig = { name: "closure", probe: { url: "http://127.0.0.1:9" } };
+  await saveTargetState({
+    ...initialTargetState(target.name, at),
+    lifecycle: "escalated",
+    openIncidentId: "existing-incident",
+    lastUnknownAt: at,
+  }, stateDir);
+  const blockedLedger = join(stateDir, "incidents", "2026-12-02.jsonl");
+  await mkdir(blockedLedger, { recursive: true });
+  const run = () => handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => ({ ok: true, at, latencyMs: 0 }),
+  });
+  await assert.rejects(run);
+  const preserved = await loadTargetState(target.name, stateDir);
+  assert.equal(preserved.openIncidentId, "existing-incident");
+  assert.equal(preserved.lastUnknownAt, at);
+  await rmdir(blockedLedger);
+  assert.equal((await run()).outcome, "resolved_externally");
+  assert.equal((await run()).outcome, "healthy");
 });
 
 test("guardrails: enforces retry budget, expires old attempts, and does not charge skipped cancellations", async () => {
