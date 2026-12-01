@@ -86,6 +86,9 @@ test("loadTargetState rejects invalid optional fields or invalid lifecycle", asy
   await writeFile(path, JSON.stringify({ ...valid, lastUnknownAt: null }), "utf8");
   await assert.rejects(loadTargetState("svc-c", stateDir));
 
+  await writeFile(path, JSON.stringify({ ...valid, pausedUntil: "invalid-date" }), "utf8");
+  await assert.rejects(loadTargetState("svc-c", stateDir));
+
   await writeFile(path, JSON.stringify({ ...valid, lifecycle: "bogus" }), "utf8");
   await assert.rejects(loadTargetState("svc-c", stateDir));
 });

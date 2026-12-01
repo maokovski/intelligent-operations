@@ -166,3 +166,58 @@ test("unknown_guard takes precedence over active cooldown and slight backward cl
   assert.equal(result.attemptsInWindow, 1);
   assert.equal(result.nextState.attemptTimestamps.length, 1);
 });
+
+test("an active pause observes healthy and failed probes without modifying existing guardrails", () => {
+  const target = buildTarget({ confirmFailures: 1, maxAttempts: 1 });
+  const nowMs = 1_700_000_000_000;
+  const nowIso = new Date(nowMs).toISOString();
+  const state = {
+    ...initialTargetState(target.name, new Date(nowMs - 5000).toISOString()),
+    lifecycle: "escalated" as const,
+    consecutiveFailures: 3,
+    attemptTimestamps: [new Date(nowMs - 600_000).toISOString(), nowIso],
+    cooldownUntil: new Date(nowMs + 10_000).toISOString(),
+    lastUnknownAt: nowIso,
+    openIncidentId: "inc-1",
+    lastOutcome: "unknown" as const,
+    lastAlertedIncidentId: "inc-1",
+    lastAlertedOutcome: "unknown" as const,
+    pausedUntil: new Date(nowMs + 60_000).toISOString(),
+  };
+
+  for (const ok of [false, true]) {
+    const result = classifyEvent({ target, state, probe: probeResult(ok, nowMs), nowMs });
+    assert.equal(result.decision, "paused");
+    assert.equal(result.pausedUntil, state.pausedUntil);
+    assert.equal(result.openIncidentId, "inc-1");
+    assert.equal(result.attemptsInWindow, 1);
+    assert.deepEqual(result.nextState, { ...state, lastProbeAt: nowIso, updatedAt: nowIso });
+  }
+});
+
+test("at pause expiry the usual classifier acts on the current health probe", () => {
+  const target = buildTarget();
+  const nowMs = 1_700_000_000_000;
+  const nowIso = new Date(nowMs).toISOString();
+  const state = {
+    ...initialTargetState(target.name, nowIso),
+    openIncidentId: "inc-1",
+    lastUnknownAt: nowIso,
+    pausedUntil: nowIso,
+  };
+
+  const startedWhilePaused = classifyEvent({
+    target, state, probe: probeResult(false, nowMs), nowMs, probeStartedMs: nowMs - 1,
+  });
+  assert.equal(startedWhilePaused.decision, "paused");
+
+  const failed = classifyEvent({ target, state, probe: probeResult(false, nowMs), nowMs });
+  assert.equal(failed.decision, "unknown_guard");
+  assert.equal(failed.nextState.pausedUntil, undefined);
+  assert.equal(failed.nextState.openIncidentId, "inc-1");
+
+  const healthy = classifyEvent({ target, state, probe: probeResult(true, nowMs), nowMs });
+  assert.equal(healthy.decision, "healthy");
+  assert.equal(healthy.nextState.pausedUntil, undefined);
+  assert.equal(healthy.nextState.openIncidentId, undefined);
+});

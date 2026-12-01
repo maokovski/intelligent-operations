@@ -5,6 +5,8 @@ import { defaultStateDir } from "../incidents/store.ts";
 import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
 
 export const DEFAULT_STALE_LOCK_MS = 120_000;
+export const DEFAULT_PAUSE_MS = 30 * 60_000;
+export const MAX_PAUSE_MS = 120 * 60_000;
 const REAP_LOCK_STALE_MS = 10_000;
 
 const VALID_LIFECYCLES = new Set<LifecycleState>([
@@ -86,6 +88,8 @@ function isValidTargetState(value: unknown): value is TargetState {
     candidate.attemptTimestamps.every((ts) => typeof ts === "string") &&
     isOptionalString(candidate.openIncidentId) &&
     isOptionalString(candidate.cooldownUntil) &&
+    (candidate.pausedUntil === undefined ||
+      (typeof candidate.pausedUntil === "string" && Number.isFinite(Date.parse(candidate.pausedUntil)))) &&
     isOptionalString(candidate.lastUnknownAt) &&
     isOptionalString(candidate.lastProbeAt) &&
     isOptionalString(candidate.lastAlertedIncidentId) &&
@@ -309,4 +313,46 @@ export async function acquireTargetLock(
       }
     },
   };
+}
+
+type PauseResult = { target: string } & (
+  | { status: "paused"; pausedUntil: string }
+  | { status: "busy" | "resumed" | "not_paused" }
+);
+
+/** Change only the maintenance marker under the same lock as target handling. */
+export async function setTargetPause(
+  target: string,
+  ttlMs: number | null,
+  stateDir = defaultStateDir(),
+): Promise<PauseResult> {
+  if (ttlMs !== null && (!Number.isInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_PAUSE_MS)) {
+    throw new RangeError("invalid pause TTL");
+  }
+
+  // Age alone does not establish that an in-flight action has finished.
+  const lock = await acquireTargetLock(target, stateDir, Infinity);
+  if (lock === null) {
+    return { target, status: "busy" };
+  }
+
+  try {
+    const { pausedUntil, ...state } = await loadTargetState(target, stateDir);
+    if (ttlMs === null && pausedUntil === undefined) {
+      return { target, status: "not_paused" };
+    }
+
+    const nowMs = Date.now();
+    const updatedAt = new Date(nowMs).toISOString();
+    if (ttlMs === null) {
+      await saveTargetState({ ...state, updatedAt }, stateDir);
+      return { target, status: "resumed" };
+    }
+
+    const expiry = new Date(nowMs + ttlMs).toISOString();
+    await saveTargetState({ ...state, pausedUntil: expiry, updatedAt }, stateDir);
+    return { target, status: "paused", pausedUntil: expiry };
+  } finally {
+    await lock.release();
+  }
 }

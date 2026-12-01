@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { access, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { appendIncident, defaultStateDir, readRecentIncidents } from "../src/incidents/store.ts";
 import { watchTargets } from "../src/monitor/watcher.ts";
-import { initialTargetState, listTargetStates, saveTargetState } from "../src/supervisor/state.ts";
+import { acquireTargetLock, initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { Config, IncidentRecord } from "../src/types.ts";
 import { createAlertRecord, enqueueAlert, readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, waitFor } from "./helpers.ts";
@@ -621,4 +621,232 @@ test("CLI validate, list, and status support mixed capability probes read-only",
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("CLI pause validates target and TTL before creating state", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-pause-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = join(dir, "state-root");
+  const configPath = join(dir, "targets.json");
+  const target = "maintenance-target";
+  await writeFile(configPath, JSON.stringify({
+    targets: [{ name: target, probe: { url: "http://127.0.0.1:9/health" } }],
+  }));
+  const run = (command: string, ...args: string[]) => execFileAsync(
+    process.execPath, [cliPath, command, "-c", configPath, ...args],
+    { env: { ...process.env, IOA_STATE_DIR: stateDir } },
+  );
+
+  const invalidArguments: Array<[string, ...string[]]> = [
+    ["pause"],
+    ["pause", "-t", "missing"],
+    ["resume", "-t", "missing"],
+    ["resume", "-t", target, "--ttl", "1m"],
+    ...["", "0m", "0h", "121m", "3h", "2.5h", "30", "30s", "1h30m"].map<[string, ...string[]]>(
+      (value) => ["pause", "-t", target, "--ttl=" + value],
+    ),
+  ];
+  for (const [command, ...args] of invalidArguments) {
+    await assert.rejects(run(command, ...args), { code: 2 });
+  }
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+
+  for (const [args, durationMs] of [
+    [[], 30 * 60_000],
+    [["--ttl", "45m"], 45 * 60_000],
+    [["--ttl", "2h"], 120 * 60_000],
+  ] as const) {
+    const started = Date.now();
+    const { stdout } = await run("pause", "-t", target, ...args);
+    const result = JSON.parse(stdout) as { status: string; pausedUntil: string };
+    assert.equal(result.status, "paused");
+    assert.equal((await loadTargetState(target, stateDir)).pausedUntil, result.pausedUntil);
+    const expiry = Date.parse(result.pausedUntil);
+    assert.ok(expiry >= started + durationMs && expiry <= Date.now() + durationMs);
+  }
+});
+
+test("CLI maintenance reports busy even if the active lock is older than the stale threshold", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-maintenance-lock-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = join(dir, "state-root");
+  const configPath = join(dir, "targets.json");
+  const target = "maintenance-target";
+  await writeFile(configPath, JSON.stringify({
+    targets: [{ name: target, probe: { url: "http://127.0.0.1:9/health" } }],
+  }));
+  const lock = await acquireTargetLock(target, stateDir, undefined, Date.now() - 600_000);
+  assert.ok(lock);
+  try {
+    for (const command of ["pause", "resume"]) {
+      await assert.rejects(
+        execFileAsync(process.execPath, [cliPath, command, "-c", configPath, "-t", target], {
+          env: { ...process.env, IOA_STATE_DIR: stateDir },
+        }),
+        (error: unknown) => {
+          const result = error as { code: number; stdout: string };
+          assert.equal(result.code, 3);
+          assert.equal(JSON.parse(result.stdout).status, "busy");
+          return true;
+        },
+      );
+    }
+    assert.deepEqual(await listTargetStates(stateDir), []);
+  } finally {
+    await lock.release();
+  }
+});
+
+test("real watch hands off after an in-flight action and keeps probing across restart", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-watch-maintenance-"));
+  const stateDir = join(dir, "state-root");
+  const configPath = join(dir, "targets.json");
+  const startedFile = join(dir, "actions");
+  const releaseFile = join(dir, "release");
+  const action = join(dir, "action.mjs");
+  const target = "maintenance-target";
+  const sibling = "sibling";
+  const healthy = { target: false, sibling: true };
+  const server = http.createServer((req, res) => {
+    res.writeHead((req.url === "/sibling" ? healthy.sibling : healthy.target) ? 200 : 503);
+    res.end();
+  });
+  let stopWatch: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    await stopWatch?.();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const port = (server.address() as AddressInfo).port;
+
+  await writeFile(action, [
+    'import { appendFileSync, existsSync } from "node:fs";',
+    "appendFileSync(" + JSON.stringify(startedFile) + ', "start\\n");',
+    "while (!existsSync(" + JSON.stringify(releaseFile) + ")) {",
+    "  await new Promise((resolve) => setTimeout(resolve, 20));",
+    "}",
+  ].join("\n"));
+  await writeFile(configPath, JSON.stringify({
+    targets: [
+      {
+        name: target,
+        probe: { url: "http://127.0.0.1:" + port + "/target", intervalMs: 250 },
+        dependsOn: [sibling],
+        recovery: { kind: "restart", allowed: true, command: '"' + process.execPath + '" "' + action + '"' },
+        verification: { attempts: 1 },
+      },
+      {
+        name: sibling,
+        probe: { url: "http://127.0.0.1:" + port + "/sibling", intervalMs: 100 },
+        policy: { handler: "escalate" },
+      },
+    ],
+  }));
+
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const run = async (command: string) => {
+    const { stdout } = await execFileAsync(
+      process.execPath, [cliPath, command, "-c", configPath, "-t", target], { env },
+    );
+    return JSON.parse(stdout);
+  };
+  const start = () => {
+    const child = spawn(process.execPath, [cliPath, "watch", "-c", configPath], {
+      env, stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+    stopWatch = async () => {
+      child.kill("SIGTERM");
+      assert.equal(await closed, 0, stderr);
+    };
+    return stopWatch;
+  };
+  const targetRecords = () => readRecentIncidents(stateDir, { target, limit: 30 });
+
+  const stopFirstWatch = start();
+  await waitFor(() => access(startedFile).then(() => true, () => false));
+  const executing = await loadTargetState(target, stateDir);
+  assert.equal(executing.lifecycle, "executing");
+  await assert.rejects(run("pause"), (error: unknown) => {
+    const result = error as { code: number; stdout: string };
+    assert.equal(result.code, 3);
+    assert.equal(JSON.parse(result.stdout).status, "busy");
+    return true;
+  });
+  assert.deepEqual(await loadTargetState(target, stateDir), executing);
+  healthy.target = true;
+  await writeFile(releaseFile, "");
+  await waitFor(async () => (await targetRecords()).some((record) => record.outcome === "recovered"));
+
+  await waitFor(async () => {
+    try {
+      assert.equal((await run("pause")).status, "paused");
+      return true;
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 3) return false;
+      throw error;
+    }
+  });
+  healthy.target = false;
+  healthy.sibling = false;
+  await waitFor(async () => (await targetRecords()).some((record) =>
+    record.evidence.classification?.decision === "paused" && record.evidence.initialProbe?.ok === false));
+  await waitFor(async () => (await readPendingAlerts(stateDir)).some((alert) => alert.target === sibling));
+  await stopFirstWatch();
+  assert.deepEqual((await readPendingAlerts(stateDir)).map((alert) => alert.target), [sibling]);
+  assert.equal(await readFile(startedFile, "utf8"), "start\n");
+
+  const persistedPause = await loadTargetState(target, stateDir);
+  assert.equal((await run("status")).targets[0].paused, true);
+  assert.equal((await run("status")).targets[0].pausedUntil, persistedPause.pausedUntil);
+  healthy.target = true;
+  const stopSecondWatch = start();
+  await waitFor(async () => (await targetRecords()).some((record) =>
+    record.evidence.classification?.decision === "paused" && record.evidence.initialProbe?.ok === true));
+  await stopSecondWatch();
+  stopWatch = undefined;
+
+  healthy.target = false;
+  const observed = await run("handle") as IncidentRecord;
+  assert.equal(observed.evidence.classification?.decision, "paused");
+  assert.equal(observed.evidence.classification?.pausedUntil, persistedPause.pausedUntil);
+  assert.equal(observed.evidence.initialProbe?.ok, false);
+  assert.equal(observed.evidence.dependencyCheck, undefined);
+  assert.equal(observed.evidence.route, undefined);
+
+  const beforeResume = await loadTargetState(target, stateDir);
+  assert.equal((await run("resume")).status, "resumed");
+  const resumedState = await loadTargetState(target, stateDir);
+  const { pausedUntil, updatedAt, ...guardrails } = beforeResume;
+  assert.ok(pausedUntil);
+  assert.deepEqual(resumedState, { ...guardrails, updatedAt: resumedState.updatedAt });
+  assert.equal((await run("resume")).status, "not_paused");
+  assert.deepEqual(await loadTargetState(target, stateDir), resumedState);
+  const status = (await run("status")).targets[0];
+  assert.equal(status.paused, false);
+  assert.equal(status.pausedUntil, null);
+
+  const next = await run("handle") as IncidentRecord;
+  assert.equal(next.evidence.initialProbe?.ok, false);
+  assert.equal(next.evidence.classification?.decision, "suppressed");
+  assert.equal(await readFile(startedFile, "utf8"), "start\n");
+
+  const expiredAt = new Date(Date.now() - 1000).toISOString();
+  await saveTargetState({ ...resumedState, pausedUntil: expiredAt }, stateDir);
+  const expiredStatus = (await run("status")).targets[0];
+  assert.equal(expiredStatus.paused, false);
+  assert.equal(expiredStatus.pausedUntil, expiredAt);
+  assert.equal((await loadTargetState(target, stateDir)).pausedUntil, expiredAt);
+  healthy.target = true;
+  const afterExpiry = await run("handle") as IncidentRecord;
+  assert.equal(afterExpiry.evidence.initialProbe?.ok, true);
+  assert.equal(afterExpiry.evidence.classification?.decision, "healthy");
+  assert.equal((await loadTargetState(target, stateDir)).pausedUntil, undefined);
 });

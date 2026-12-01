@@ -3,8 +3,9 @@ import { loadConfig } from "./config.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
 import { watchTargets } from "./monitor/watcher.ts";
+import { activeDeadline } from "./supervisor/classifier.ts";
 import { handleTarget } from "./supervisor/handle.ts";
-import { listTargetStates } from "./supervisor/state.ts";
+import { DEFAULT_PAUSE_MS, listTargetStates, MAX_PAUSE_MS, setTargetPause } from "./supervisor/state.ts";
 import type { TargetConfig } from "./types.ts";
 import { readPendingAlerts } from "./verification/notifier.ts";
 
@@ -17,6 +18,8 @@ Usage:
   node src/cli.ts handle    --config <path> --target <name>
   node src/cli.ts watch     --config <path> [--target <name>]
   node src/cli.ts status    --config <path> [--target <name>]
+  node src/cli.ts pause     --config <path> --target <name> [--ttl <duration>]
+  node src/cli.ts resume    --config <path> --target <name>
   node src/cli.ts incidents [--target <name>] [--limit <n>]
 
 Commands:
@@ -26,7 +29,9 @@ Commands:
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
              exit 0 on healthy/recovered/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
-  status     Inspect persisted per-target guardrail state and pending alerts.
+  status     Inspect persisted guardrails, maintenance, and pending alerts.
+  pause      Pause automated actions for one target; exit 3 if busy (retry).
+  resume     Clear the maintenance pause; exit 3 if busy (retry).
   incidents  Inspect recent incident records (newest first).
 
 Options:
@@ -34,6 +39,7 @@ Options:
   -t, --target <name>   Target name filter
       --probe           Run one read-only probe per selected target during validate
   -n, --limit <n>       Maximum incident records to show (1-500, default: 20)
+      --ttl <duration>  Pause duration in whole minutes or hours (default: 30m, max: 2h)
   -h, --help            Show this help
 
 State is stored outside the repository (IOA_STATE_DIR, default ~/.intelligent-operations).
@@ -61,6 +67,18 @@ function parseLimit(raw: string | undefined): number | null {
   return parsed;
 }
 
+function parsePauseTtl(raw: string | undefined): number | null {
+  if (raw === undefined) {
+    return DEFAULT_PAUSE_MS;
+  }
+  const parts = /^(\d+)(m|h)$/.exec(raw);
+  if (parts === null) {
+    return null;
+  }
+  const durationMs = Number(parts[1]) * (parts[2] === "h" ? 3_600_000 : 60_000);
+  return durationMs > 0 && durationMs <= MAX_PAUSE_MS ? durationMs : null;
+}
+
 async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -70,6 +88,7 @@ async function main(argv: string[]): Promise<number> {
       target: { type: "string", short: "t" },
       probe: { type: "boolean" },
       limit: { type: "string", short: "n" },
+      ttl: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -78,6 +97,11 @@ async function main(argv: string[]): Promise<number> {
   if (values.help === true || command === undefined) {
     process.stdout.write(USAGE);
     return command === undefined && values.help !== true ? 2 : 0;
+  }
+
+  if (values.ttl !== undefined && command !== "pause") {
+    process.stderr.write("--ttl requires pause\n");
+    return 2;
   }
 
   if (command === "incidents") {
@@ -192,6 +216,7 @@ async function main(argv: string[]): Promise<number> {
       readPendingAlerts(stateDir),
     ]);
     const stateMap = new Map(persistedStates.map((entry) => [entry.target, entry]));
+    const nowMs = Date.now();
     const targets = selected.map((target) => {
       const state = stateMap.get(target.name);
       const probeKind = target.probe.kind ?? "http";
@@ -214,6 +239,8 @@ async function main(argv: string[]): Promise<number> {
         consecutiveFailures: state?.consecutiveFailures ?? 0,
         openIncidentId: state?.openIncidentId ?? null,
         cooldownUntil: state?.cooldownUntil ?? null,
+        paused: activeDeadline(state?.pausedUntil, nowMs) !== undefined,
+        pausedUntil: state?.pausedUntil ?? null,
         lastUnknownAt: state?.lastUnknownAt ?? null,
         lastOutcome: state?.lastOutcome ?? null,
         lastProbeAt: state?.lastProbeAt ?? null,
@@ -274,7 +301,7 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
-  if (command === "probe" || command === "handle") {
+  if (command === "probe" || command === "handle" || command === "pause" || command === "resume") {
     const targetName = values.target;
     if (targetName === undefined) {
       process.stderr.write("missing --target\n");
@@ -284,6 +311,21 @@ async function main(argv: string[]): Promise<number> {
     if (target === undefined) {
       process.stderr.write(`unknown target: ${targetName}\n`);
       return 2;
+    }
+
+    if (command === "pause" || command === "resume") {
+      if (positionals.length !== 1 || values.probe !== undefined || values.limit !== undefined) {
+        process.stderr.write("unexpected maintenance arguments\n");
+        return 2;
+      }
+      const ttlMs = command === "pause" ? parsePauseTtl(values.ttl) : null;
+      if (command === "pause" && ttlMs === null) {
+        process.stderr.write("invalid --ttl (use whole minutes or hours between 1m and 2h)\n");
+        return 2;
+      }
+      const result = await setTargetPause(target.name, ttlMs);
+      process.stdout.write(JSON.stringify(result) + "\n");
+      return result.status === "busy" ? 3 : 0;
     }
 
     if (command === "probe") {

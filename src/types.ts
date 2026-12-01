@@ -150,6 +150,7 @@ export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "escalated" 
 
 export type ClassificationDecision =
   | "healthy"
+  | "paused"
   | "suppressed"
   | "suspected"
   | "cooldown"
@@ -163,6 +164,7 @@ export type ClassificationEvidence = {
   consecutiveFailures: number;
   attemptsInWindow: number;
   openIncidentId?: string;
+  pausedUntil?: string;
 };
 
 export type TargetState = {
@@ -171,6 +173,7 @@ export type TargetState = {
   consecutiveFailures: number;
   openIncidentId?: string;
   cooldownUntil?: string;
+  pausedUntil?: string;
   attemptTimestamps: string[];
   lastUnknownAt?: string;
   lastProbeAt?: string;
