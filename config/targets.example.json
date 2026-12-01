@@ -12,7 +12,8 @@
       "recovery": {
         "kind": "restart",
         "allowed": false,
-        "command": "echo 'replace with an authorized restart command'",
+        "executable": "/usr/bin/echo",
+        "args": ["replace with an authorized restart action"],
         "timeoutMs": 10000
       },
       "verification": {

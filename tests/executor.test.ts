@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { access, mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { ActionNotPermittedError, executeRestartAction } from "../src/executor/executor.ts";
 import type { TargetConfig } from "../src/types.ts";
+import { waitFor } from "./helpers.ts";
 
 function target(overrides: Partial<TargetConfig> = {}): TargetConfig {
   return {
@@ -25,22 +28,108 @@ test("refuses an unauthorized restart command", async () => {
   await assert.rejects(
     executeRestartAction(
       target({
-        recovery: { kind: "restart", allowed: false, command: "true" },
+        recovery: { kind: "restart", allowed: false, executable: process.execPath, args: [] },
       }),
     ),
     (error: unknown) => error instanceof ActionNotPermittedError,
   );
 });
 
-test("refuses a whitespace-only restart command", async () => {
+test("refuses a relative restart executable when called directly", async () => {
   await assert.rejects(
     executeRestartAction(
       target({
-        recovery: { kind: "restart", allowed: true, command: "   " },
+        recovery: { kind: "restart", allowed: true, executable: "node", args: ["--version"] },
       }),
     ),
     (error: unknown) => error instanceof ActionNotPermittedError,
   );
+});
+
+test("rejects an enabled legacy command when called directly", async () => {
+  const recovery = { kind: "restart", allowed: true, command: "/usr/bin/true" };
+  await assert.rejects(
+    executeRestartAction(target({ recovery: recovery as TargetConfig["recovery"] })),
+    ActionNotPermittedError,
+  );
+});
+
+test("passes recovery arguments literally without shell expansion", async () => {
+  const args = ["", "two words", "$HOME", "a;b", "*", "'quoted'"];
+  const action = await executeRestartAction(target({
+    recovery: {
+      kind: "restart", allowed: true, executable: process.execPath,
+      args: ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...args],
+    },
+  }));
+
+  assert.equal(action.ok, true);
+  assert.deepEqual(JSON.parse(action.stdout), args);
+});
+
+for (const exitCode of [0, 3]) {
+  test(`drains both large output streams and keeps natural exit code ${exitCode}`, async () => {
+    const code = `process.stdout.write("a".repeat(1024 * 1024));
+      process.stderr.write("b".repeat(1024 * 1024));
+      process.exitCode = ${exitCode};`;
+    const recovery = {
+      kind: "restart" as const, allowed: true as const, executable: process.execPath,
+      args: ["-e", code],
+    };
+    const action = await executeRestartAction(target({ recovery }));
+
+    assert.equal(action.outputTruncated, true);
+    assert.equal(action.ok, exitCode === 0);
+    assert.equal(action.exitCode, exitCode);
+    assert.equal(action.signal, null);
+    assert.equal(action.uncertain, false);
+    assert.equal(action.stdout, "a".repeat(64 * 1024));
+    assert.equal(action.stderr, "b".repeat(64 * 1024));
+  });
+}
+
+test("releases inherited output pipes after bounded cleanup", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-exec-inherited-pipes-"));
+  const pidFile = join(dir, "descendant.pid");
+  const code = `
+    const {spawn} = require("node:child_process");
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+      detached: true, stdio: ["ignore", 1, 2],
+    });
+    require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    child.unref();
+  `;
+  const run = `
+    import {executeRestartAction} from ${JSON.stringify(new URL("../src/executor/executor.ts", import.meta.url).href)};
+    const action = await executeRestartAction({
+      name: "pipes",
+      probe: {url: "http://127.0.0.1:9"},
+      recovery: {
+        kind: "restart", allowed: true, executable: process.execPath,
+        args: ["-e", ${JSON.stringify(code)}], timeoutMs: 400,
+      },
+    });
+    console.log(JSON.stringify(action));
+  `;
+  try {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", run], {
+      timeout: 2500,
+    });
+    const action = JSON.parse(stdout);
+    assert.equal(action.uncertain, true);
+    assert.equal(action.exitCode, 0);
+    assert.equal(action.signal, null);
+    assert.match(action.error, /timed out/);
+  } finally {
+    const pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
+    if (pid > 0) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+  }
 });
 
 test("records deterministic non-zero exit without marking outcome uncertain", async () => {
@@ -49,7 +138,8 @@ test("records deterministic non-zero exit without marking outcome uncertain", as
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `"${process.execPath}" -e "process.exit(3)"`,
+        executable: process.execPath,
+        args: ["-e", "process.exit(3)"],
       },
     }),
   );
@@ -66,7 +156,8 @@ test("marks a timed-out command as uncertain", async () => {
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `"${process.execPath}" -e "setTimeout(() => {}, 5000)"`,
+        executable: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 5000)"],
         timeoutMs: 100,
       },
     }),
@@ -88,7 +179,8 @@ test("does not run command when signal is already aborted", async () => {
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `"${process.execPath}" -e "require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')"`,
+        executable: process.execPath,
+        args: ["-e", "require('node:fs').writeFileSync(process.argv[1], '1')", marker],
       },
     }),
     { signal: controller.signal },
@@ -109,7 +201,8 @@ test("marks an in-flight aborted command as uncertain", async () => {
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `"${process.execPath}" -e "setTimeout(() => {}, 5000)"`,
+        executable: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 5000)"],
         timeoutMs: 5000,
       },
     }),
@@ -133,7 +226,8 @@ test("waits for bounded cleanup and force-kills SIGTERM-ignoring process on abor
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `exec "${process.execPath}" -e ${JSON.stringify(code)}`,
+        executable: process.execPath,
+        args: ["-e", code],
         timeoutMs: 3000,
       },
     }),
@@ -147,24 +241,35 @@ test("waits for bounded cleanup and force-kills SIGTERM-ignoring process on abor
   await assert.rejects(access(marker));
 });
 
-test("cleans up redirected SIGTERM-ignoring descendant after shell exits on abort", async () => {
+test("cleans up a redirected SIGTERM-ignoring descendant after its parent exits on abort", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-exec-descendant-"));
+  const ready = join(dir, "descendant-ready");
   const marker = join(dir, "descendant-effect");
-  const code = `process.on("SIGTERM", () => {}); setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"); }, 700);`;
+  const descendant = `
+    const { writeFileSync } = require("node:fs");
+    process.on("SIGTERM", () => {});
+    writeFileSync(${JSON.stringify(ready)}, "ready");
+    setTimeout(() => writeFileSync(${JSON.stringify(marker)}, "late"), 700);
+  `;
+  const code = `
+    require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "ignore" });
+  `;
   const controller = new AbortController();
-  setTimeout(() => controller.abort(), 80);
-
-  const action = await executeRestartAction(
+  const running = executeRestartAction(
     target({
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `"${process.execPath}" -e ${JSON.stringify(code)} >/dev/null 2>&1 & wait`,
+        executable: process.execPath,
+        args: ["-e", code],
         timeoutMs: 3000,
       },
     }),
     { signal: controller.signal },
   );
+  await waitFor(async () => access(ready).then(() => true, () => false), 2000, 25);
+  controller.abort();
+  const action = await running;
 
   assert.equal(action.ok, false);
   assert.equal(action.uncertain, true);
@@ -181,7 +286,8 @@ test("preserves multi-byte UTF-8 characters split across stdout chunks", async (
       recovery: {
         kind: "restart",
         allowed: true,
-        command: `"${process.execPath}" -e ${JSON.stringify(code)}`,
+        executable: process.execPath,
+        args: ["-e", code],
       },
     }),
   );

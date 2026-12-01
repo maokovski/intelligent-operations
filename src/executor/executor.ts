@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { validateRestartCommand } from "../config.ts";
 import type { ActionEvent, ActionExecutionOptions, ActionExecutor, TargetConfig } from "../types.ts";
 
-const MAX_ACTION_TIMEOUT_MS = 60_000;
 const MAX_BUFFER_BYTES = 64 * 1024;
 const FORCE_KILL_GRACE_MS = 300;
 const POST_KILL_CAP_MS = 500;
@@ -25,22 +25,21 @@ function isSignalAborted(signal?: AbortSignal): boolean {
   return signal?.aborted === true;
 }
 
-function appendChunk(acc: OutputAccumulator, chunk: Buffer, limit: number): boolean {
+function appendChunk(acc: OutputAccumulator, chunk: Buffer): void {
   if (acc.truncated) {
-    return true;
+    return;
   }
-  const remaining = limit - acc.totalBytes;
+  const remaining = MAX_BUFFER_BYTES - acc.totalBytes;
   if (chunk.length <= remaining) {
     acc.chunks.push(chunk);
     acc.totalBytes += chunk.length;
-    return false;
+    return;
   }
   if (remaining > 0) {
     acc.chunks.push(chunk.subarray(0, remaining));
     acc.totalBytes += remaining;
   }
   acc.truncated = true;
-  return true;
 }
 
 function decodeChunks(acc: OutputAccumulator): string {
@@ -80,28 +79,33 @@ function isProcessGroupAlive(pid: number | undefined): boolean {
   }
 }
 
-/**
- * Policy-enforcing restart executor. Validates authorization outside any caller
- * or model, waits for bounded process-group cleanup (SIGTERM then SIGKILL) on
- * timeout or cancellation, and marks uncertain outcomes explicitly.
- */
-export async function executeRestartAction(
-  target: TargetConfig,
-  options: ActionExecutionOptions = {},
-): Promise<ActionEvent> {
+export function requireAuthorizedRestart(target: TargetConfig) {
   const recovery = target.recovery;
   if (recovery === undefined) {
     throw new ActionNotPermittedError(`target ${target.name} has no recovery policy`);
   }
-  if (recovery.kind !== "restart") {
+  if (recovery?.kind !== "restart") {
     throw new ActionNotPermittedError(`target ${target.name} has an unsupported recovery kind`);
   }
   if (recovery.allowed !== true) {
     throw new ActionNotPermittedError(`restart is not authorized for target ${target.name}`);
   }
-  if (recovery.command.trim() === "") {
-    throw new ActionNotPermittedError(`restart command is empty for target ${target.name}`);
+  try {
+    return validateRestartCommand(recovery, `target ${target.name}.recovery`);
+  } catch (error) {
+    throw new ActionNotPermittedError(error instanceof Error ? error.message : String(error));
   }
+}
+
+/**
+ * Validates authorization before spawn and waits for bounded process-group
+ * cleanup (SIGTERM then SIGKILL) on timeout or cancellation.
+ */
+export async function executeRestartAction(
+  target: TargetConfig,
+  options: ActionExecutionOptions = {},
+): Promise<ActionEvent> {
+  const { executable, args, timeoutMs } = requireAuthorizedRestart(target);
 
   if (isSignalAborted(options.signal)) {
     return {
@@ -118,12 +122,11 @@ export async function executeRestartAction(
     };
   }
 
-  const timeoutMs = Math.min(recovery.timeoutMs ?? 15_000, MAX_ACTION_TIMEOUT_MS);
   const started = Date.now();
 
   return new Promise<ActionEvent>((resolve) => {
-    const child = spawn(recovery.command, {
-      shell: true,
+    const child = spawn(executable, args, {
+      shell: false,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -135,8 +138,6 @@ export async function executeRestartAction(
     let terminating = false;
     let settled = false;
     let childClosed = false;
-    let closedExitCode: number | null = null;
-    let closedSignal: NodeJS.Signals | null = null;
     let spawnError: Error | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let graceTimer: NodeJS.Timeout | undefined;
@@ -163,35 +164,13 @@ export async function executeRestartAction(
       const durationMs = Date.now() - started;
       const at = new Date().toISOString();
 
-      if (
+      const ok =
         !aborted &&
         !timedOut &&
         spawnError === undefined &&
         exitCode === 0 &&
-        signal === null &&
-        !stdoutAcc.truncated &&
-        !stderrAcc.truncated
-      ) {
-        resolve({
-          ok: true,
-          exitCode: 0,
-          signal: null,
-          stdout,
-          stderr,
-          durationMs,
-          at,
-          uncertain: false,
-        });
-        return;
-      }
-
-      const uncertain =
-        aborted ||
-        timedOut ||
-        signal !== null ||
-        exitCode === null ||
-        stdoutAcc.truncated ||
-        stderrAcc.truncated;
+        signal === null;
+      const uncertain = aborted || timedOut || signal !== null || exitCode === null;
 
       let errorMessage: string | undefined;
       if (aborted) {
@@ -200,8 +179,6 @@ export async function executeRestartAction(
         errorMessage = `action timed out after ${timeoutMs}ms`;
       } else if (spawnError !== undefined) {
         errorMessage = spawnError.message;
-      } else if (stdoutAcc.truncated || stderrAcc.truncated) {
-        errorMessage = "action output exceeded maxBuffer";
       } else if (signal !== null) {
         errorMessage = `action terminated by signal ${signal}`;
       } else if (exitCode !== 0) {
@@ -209,15 +186,16 @@ export async function executeRestartAction(
       }
 
       resolve({
-        ok: false,
+        ok,
         exitCode,
         signal,
         stdout,
         stderr,
         durationMs,
         at,
-        error: errorMessage,
+        ...(errorMessage !== undefined ? { error: errorMessage } : {}),
         uncertain,
+        ...(stdoutAcc.truncated || stderrAcc.truncated ? { outputTruncated: true } : {}),
       });
     };
 
@@ -226,7 +204,7 @@ export async function executeRestartAction(
         return;
       }
       if (!isProcessGroupAlive(child.pid)) {
-        finish(closedExitCode, closedSignal);
+        finish(child.exitCode, child.signalCode);
       }
     };
 
@@ -246,10 +224,13 @@ export async function executeRestartAction(
           return;
         }
         signalProcessTree(child, "SIGKILL");
-        tryFinishTermination();
         postKillTimer = setTimeout(() => {
-          finish(closedExitCode, closedSignal ?? "SIGKILL");
+          // Descendants can keep inherited pipes open after the group is gone.
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode, child.signalCode);
         }, POST_KILL_CAP_MS);
+        tryFinishTermination();
       }, FORCE_KILL_GRACE_MS);
     };
 
@@ -266,26 +247,20 @@ export async function executeRestartAction(
     }, timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (appendChunk(stdoutAcc, chunk, MAX_BUFFER_BYTES)) {
-        beginTermination();
-      }
+      appendChunk(stdoutAcc, chunk);
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (appendChunk(stderrAcc, chunk, MAX_BUFFER_BYTES)) {
-        beginTermination();
-      }
+      appendChunk(stderrAcc, chunk);
     });
 
     child.once("error", (error) => {
       spawnError = error;
-      finish(null, null);
+      if (!terminating) finish(null, null);
     });
 
     child.once("close", (code, signal) => {
       childClosed = true;
-      closedExitCode = code;
-      closedSignal = signal;
       if (!terminating) {
         finish(code, signal);
         return;

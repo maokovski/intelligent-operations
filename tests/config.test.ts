@@ -85,6 +85,48 @@ test("loads valid configuration JSON from disk", async () => {
   assert.equal(cfg.targets[0]?.name, "disk-svc");
 });
 
+test("rejects enabled legacy recovery with a migration hint and reads disabled legacy recovery", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-legacy-recovery-"));
+  const file = join(dir, "targets.json");
+  const target = {
+    name: "legacy-recovery",
+    probe: { url: "http://127.0.0.1:8080/health" },
+  };
+  const command = "echo disabled";
+  await writeFile(file, JSON.stringify({
+    targets: [{ ...target, recovery: { kind: "restart", allowed: true, command } }],
+  }));
+  await assert.rejects(loadConfig(file), /targets\[0\]\.recovery\.command.*executable.*args/);
+
+  await writeFile(file, JSON.stringify({
+    targets: [{ ...target, recovery: { kind: "restart", allowed: false, command } }],
+  }));
+  assert.deepEqual((await loadConfig(file)).targets[0]?.recovery, {
+    kind: "restart", allowed: false, timeoutMs: 15_000,
+  });
+});
+
+test("validates an absolute recovery executable and literal string arguments", () => {
+  const loadRecovery = (recovery: object) => validateConfig({
+    targets: [{
+      name: "structured-recovery",
+      probe: { url: "http://127.0.0.1:8080/health" },
+      recovery: { kind: "restart", allowed: true, ...recovery },
+    }],
+  }).targets[0]?.recovery;
+
+  const executable = "/path with spaces/restart";
+  const args = ["", "two words", "$HOME", "a;b"];
+  assert.deepEqual(loadRecovery({ executable, args }), {
+    kind: "restart", allowed: true, executable, args, timeoutMs: 15_000,
+  });
+  assert.throws(() => loadRecovery({ executable: "restart", args }), /recovery\.executable/);
+  assert.throws(() => loadRecovery({ executable: "/restart\x00", args }), /recovery\.executable/);
+  assert.throws(() => loadRecovery({ executable }), /recovery\.args/);
+  assert.throws(() => loadRecovery({ executable, args: ["ok", 1] }), /recovery\.args/);
+  assert.throws(() => loadRecovery({ executable, args: ["bad\x00arg"] }), /recovery\.args/);
+});
+
 test("validates policy defaults, escalateOn deduplication, and invalid policy values", () => {
   const cfg = validateConfig({
     targets: [
