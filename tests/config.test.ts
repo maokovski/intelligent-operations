@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { loadConfig, validateConfig } from "../src/config.ts";
 
 test("validates guardrails defaults and bounds", () => {
@@ -352,13 +353,14 @@ test("validates dependsOn deduplication, missing parents, self-deps, and cycles"
   );
 });
 
-test("loads shipped config/targets.example.json and rejects missing or malformed JSON files", async () => {
-  const example = await loadConfig(new URL("../config/targets.example.json", import.meta.url).pathname);
+test("loads shipped config/targets.example.json and rejects missing or malformed JSON files", async (t) => {
+  const example = await loadConfig(fileURLToPath(new URL("../config/targets.example.json", import.meta.url)));
   assert.ok(example.targets.length >= 1);
 
   await assert.rejects(loadConfig("/nonexistent/ioa-config-missing.json"), /cannot read config/);
 
   const dir = await mkdtemp(join(tmpdir(), "ioa-cfg-badjson-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const badFile = join(dir, "bad.json");
   await writeFile(badFile, "{not-json", "utf8");
   await assert.rejects(loadConfig(badFile), /not valid JSON/);
