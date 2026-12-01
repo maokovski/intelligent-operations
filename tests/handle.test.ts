@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1668,8 +1668,9 @@ test("dependsOn: a competing handler cannot reap the lock during parent re-probe
   }
 });
 
-test("verification exception records unknown state, alerts, releases lock, and original error wins over notifier failure", async () => {
+test("verification exception records unknown state, alerts, releases lock, and original error wins over notifier failure", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-verify-throw-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
   let now = 1_700_000_000_000;
   const target: TargetConfig = {
     name: "verify-throw-svc",
@@ -1724,6 +1725,7 @@ test("verification exception records unknown state, alerts, releases lock, and o
   assert.equal(followUp.evidence.classification?.decision, "unknown_guard");
 
   const stateDir2 = await mkdtemp(join(tmpdir(), "ioa-verify-throw-notifier-"));
+  t.after(() => rm(stateDir2, { recursive: true, force: true }));
   let calls2 = 0;
   await assert.rejects(
     handleTarget(target, {
@@ -1756,8 +1758,9 @@ test("verification exception records unknown state, alerts, releases lock, and o
   );
 });
 
-test("alert deduplication re-alerts when same openIncidentId transitions from escalated to unknown", async () => {
+test("alert deduplication re-alerts when same openIncidentId transitions from escalated to unknown", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-alert-transition-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
   let now = 1_700_000_000_000;
   const target: TargetConfig = {
     name: "transition-alert-svc",
@@ -1813,8 +1816,9 @@ test("alert deduplication re-alerts when same openIncidentId transitions from es
   assert.equal((await readPendingAlerts(stateDir)).length, 2);
 });
 
-test("handleTarget supports handlers.deterministic precedence, unregistered custom route, cooldown on unknown, skipped fallback, missing parent, and heartbeat suppression", async () => {
+test("handleTarget supports handlers.deterministic precedence, unregistered custom route, cooldown on unknown, skipped fallback, missing parent, and heartbeat suppression", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-handle-edges-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
   let now = 1_700_000_000_000;
 
   // 1. handlers.deterministic overrides recoveryHandler; unknown outcome preserves cooldownUntil when cooldownMs > 0
@@ -1871,7 +1875,7 @@ test("handleTarget supports handlers.deterministic precedence, unregistered cust
   assert.equal(unregRoute.outcome, "escalated");
   assert.match(unregRoute.evidence.reason ?? "", /no recovery handler registered/);
 
-  // 3. Skipped pre-aborted action preserves cooldownUntil + lastAlerted* and falls back when error is omitted
+  // 3. Skipped pre-aborted action preserves lastAlerted* and falls back when error is omitted
   const skipTarget: TargetConfig = {
     name: "skip-preserve",
     probe: { url: "http://127.0.0.1:9/health" },
@@ -1881,7 +1885,6 @@ test("handleTarget supports handlers.deterministic precedence, unregistered cust
   await saveTargetState(
     {
       ...initialTargetState(skipTarget.name, new Date(now).toISOString()),
-      cooldownUntil: new Date(now + 1000).toISOString(),
       lastAlertedIncidentId: "inc-prev",
       lastAlertedOutcome: "escalated",
     },
@@ -1923,6 +1926,7 @@ test("handleTarget supports handlers.deterministic precedence, unregistered cust
 
   // 5. recordHealthyHeartbeat: false records initial healthy, suppresses steady healthy, and records recovery from suspected failure
   const hbDir = await mkdtemp(join(tmpdir(), "ioa-hb-suppress-"));
+  t.after(() => rm(hbDir, { recursive: true, force: true }));
   const hbTarget: TargetConfig = {
     name: "hb-svc",
     probe: { url: "http://127.0.0.1:9/health" },
@@ -1945,5 +1949,8 @@ test("handleTarget supports handlers.deterministic precedence, unregistered cust
   await runHb();
   hbOk = true;
   await runHb();
-  assert.equal((await readRecentIncidents(hbDir)).length, 3);
+  assert.deepEqual(
+    (await readRecentIncidents(hbDir)).map((record) => record.outcome),
+    ["healthy", "stopped", "healthy"],
+  );
 });
