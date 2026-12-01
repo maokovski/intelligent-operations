@@ -11,6 +11,7 @@ export type ClassifyInput = {
   state: TargetState;
   probe: ProbeEvent;
   nowMs?: number;
+  probeStartedMs?: number;
 };
 
 export type ClassificationResult = ClassificationEvidence & {
@@ -25,18 +26,13 @@ function pruneAttempts(timestamps: string[], nowMs: number, windowMs: number): s
   });
 }
 
-function activeCooldown(cooldownUntil: string | undefined, nowMs: number): string | undefined {
-  if (cooldownUntil === undefined) {
-    return undefined;
-  }
-  const parsed = Date.parse(cooldownUntil);
-  return Number.isFinite(parsed) && parsed > nowMs ? cooldownUntil : undefined;
+export function activeDeadline(until: string | undefined, nowMs: number): string | undefined {
+  return until !== undefined && Date.parse(until) > nowMs ? until : undefined;
 }
 
 /**
- * Pure event classifier: applies debounce (confirmFailures), deduplication via
- * openIncidentId, cooldown suppression, sliding-window retry budget, and the
- * unknown-outcome guard before allowing any recovery action.
+ * Pure event classifier: honors manual pause before applying the ordinary
+ * debounce, incident deduplication, cooldown, budget, and unknown-outcome guard.
  */
 export function classifyEvent(input: ClassifyInput): ClassificationResult {
   const nowMs = input.nowMs ?? Date.now();
@@ -45,7 +41,21 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
   const confirmFailures = input.target.guardrails?.confirmFailures ?? 1;
   const maxAttempts = input.target.guardrails?.maxAttempts;
   const prunedAttempts = pruneAttempts(input.state.attemptTimestamps, nowMs, windowMs);
-  const cooldownUntil = activeCooldown(input.state.cooldownUntil, nowMs);
+  const pausedUntil = activeDeadline(input.state.pausedUntil, input.probeStartedMs ?? nowMs);
+
+  if (pausedUntil !== undefined) {
+    return {
+      decision: "paused",
+      reason: "target is paused for manual maintenance until " + pausedUntil,
+      consecutiveFailures: input.state.consecutiveFailures,
+      attemptsInWindow: prunedAttempts.length,
+      ...(input.state.openIncidentId !== undefined ? { openIncidentId: input.state.openIncidentId } : {}),
+      pausedUntil,
+      nextState: { ...input.state, lastProbeAt: input.probe.at, updatedAt: nowIso },
+    };
+  }
+
+  const cooldownUntil = activeDeadline(input.state.cooldownUntil, nowMs);
 
   if (input.probe.ok) {
     const nextState: TargetState = {

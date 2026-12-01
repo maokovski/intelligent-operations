@@ -90,6 +90,7 @@ function compactClassification(classification: ReturnType<typeof classifyEvent>)
     ...(classification.openIncidentId !== undefined
       ? { openIncidentId: classification.openIncidentId }
       : {}),
+    ...(classification.pausedUntil !== undefined ? { pausedUntil: classification.pausedUntil } : {}),
   };
 }
 
@@ -169,6 +170,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
   try {
     const abortedBeforeProbe = isAborted(options.signal);
+    const probeStartedMs = options.now?.() ?? Date.now();
     const initialProbe = await probeOnce(target, { signal: options.signal });
     const nowMs = options.now?.() ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -249,6 +251,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       return record;
     };
 
+    const classification = classifyEvent({ target, state, probe: initialProbe, nowMs, probeStartedMs });
+    if (classification.decision === "paused") {
+      record.outcome = "stopped";
+      record.evidence.reason = classification.reason;
+      record.evidence.classification = compactClassification(classification);
+      return await finish(classification.nextState);
+    }
+
     if (!initialProbe.ok) {
       for (const parentTarget of parentTargets) {
         const parentProbe = await probeOnce(parentTarget, { signal: options.signal });
@@ -281,8 +291,9 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
             attemptsInWindow,
             ...(state.openIncidentId !== undefined ? { openIncidentId: state.openIncidentId } : {}),
           };
+          const { pausedUntil: _expiredPause, ...unpausedState } = state;
           return await finish({
-            ...state,
+            ...unpausedState,
             lastProbeAt: initialProbe.at,
             lastOutcome: "stopped",
             updatedAt: suppressedNowIso,
@@ -291,7 +302,6 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
     }
 
-    const classification = classifyEvent({ target, state, probe: initialProbe, nowMs });
     const compactClass = compactClassification(classification);
     record.evidence.classification = compactClass;
 
