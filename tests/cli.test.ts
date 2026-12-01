@@ -1,0 +1,397 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { readRecentIncidents } from "../src/incidents/store.ts";
+import { initialTargetState, saveTargetState } from "../src/supervisor/state.ts";
+import type { IncidentRecord } from "../src/types.ts";
+import { createAlertRecord, enqueueAlert } from "../src/verification/notifier.ts";
+import { waitFor } from "./helpers.ts";
+
+const execFileAsync = promisify(execFile);
+const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+async function runCli(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [cliPath, ...args], { env });
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    return {
+      code: typeof err.code === "number" ? err.code : 1,
+      stdout: typeof err.stdout === "string" ? err.stdout : "",
+      stderr: typeof err.stderr === "string" ? err.stderr : "",
+    };
+  }
+}
+
+test("CLI help, missing/unknown command, and option scope validation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-opts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "targets.json");
+  await writeFile(configPath, JSON.stringify({ targets: [{ name: "svc", probe: { url: "http://127.0.0.1:9" } }] }));
+
+  for (const flag of ["--help", "-h"]) {
+    const res = await runCli([flag]);
+    assert.equal(res.code, 0);
+    assert.match(res.stdout, /Usage:/);
+  }
+
+  const noArgs = await runCli([]);
+  assert.equal(noArgs.code, 2);
+  assert.match(noArgs.stdout, /Usage:/);
+
+  const bogus = await runCli(["bogus", "-c", configPath]);
+  assert.equal(bogus.code, 2);
+  assert.match(bogus.stderr, /unknown command: bogus/);
+
+  for (const cmd of ["status", "validate"]) {
+    const badAll = await runCli([cmd, "-c", configPath, "--all-records"]);
+    assert.equal(badAll.code, 2);
+    assert.match(badAll.stderr, /--all-records requires watch/);
+  }
+
+  for (const args of [
+    ["pause", "extra", "-c", configPath, "-t", "svc"],
+    ["resume", "extra", "-c", configPath, "-t", "svc"],
+    ["pause", "-c", configPath, "-t", "svc", "--probe"],
+    ["resume", "-c", configPath, "-t", "svc", "--limit", "5"],
+  ]) {
+    const res = await runCli(args);
+    assert.equal(res.code, 2);
+    assert.match(res.stderr, /unexpected maintenance arguments/);
+  }
+});
+
+test("CLI probe runs read-only and returns exit 0 on healthy or 1 on unhealthy", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-probe-"));
+  const stateDir = join(dir, "never-created");
+  const configPath = join(dir, "targets.json");
+  let status = 200;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(status);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    configPath,
+    JSON.stringify({ targets: [{ name: "svc", probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 500 } }] }),
+  );
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+
+  const missingTarget = await runCli(["probe", "-c", configPath], env);
+  assert.equal(missingTarget.code, 2);
+  assert.match(missingTarget.stderr, /missing --target/);
+
+  const unknownTarget = await runCli(["probe", "-c", configPath, "-t", "nope"], env);
+  assert.equal(unknownTarget.code, 2);
+  assert.match(unknownTarget.stderr, /unknown target: nope/);
+
+  const healthy = await runCli(["probe", "-c", configPath, "-t", "svc"], env);
+  assert.equal(healthy.code, 0);
+  const healthyJson = JSON.parse(healthy.stdout) as { ok: boolean; status: number };
+  assert.equal(healthyJson.ok, true);
+  assert.equal(healthyJson.status, 200);
+
+  status = 503;
+  const unhealthy = await runCli(["probe", "-c", configPath, "-t", "svc"], env);
+  assert.equal(unhealthy.code, 1);
+  const unhealthyJson = JSON.parse(unhealthy.stdout) as { ok: boolean; status: number };
+  assert.equal(unhealthyJson.ok, false);
+  assert.equal(unhealthyJson.status, 503);
+
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+});
+
+test("CLI list and status --target filter targets and pending alerts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-list-status-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [
+        {
+          name: "alpha",
+          probe: { url: "http://127.0.0.1:9/health" },
+          recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+        },
+        {
+          name: "beta",
+          probe: { kind: "tcp", host: "127.0.0.1", port: 7890 },
+        },
+      ],
+    }),
+  );
+
+  for (const name of ["alpha", "beta"]) {
+    await saveTargetState(initialTargetState(name, "2026-12-01T00:00:00.000Z"), stateDir);
+    await enqueueAlert(
+      createAlertRecord(
+        {
+          id: `inc-${name}`,
+          target: name,
+          startedAt: "2026-12-01T00:00:00.000Z",
+          endedAt: "2026-12-01T00:00:01.000Z",
+          outcome: "escalated",
+          evidence: { reason: "down" },
+        },
+        { severity: "high", priority: "P1" },
+      ),
+      stateDir,
+    );
+  }
+
+  const listRes = await runCli(["list", "-c", configPath]);
+  assert.equal(listRes.code, 0);
+  assert.match(listRes.stdout, /alpha\thttp:\/\/127\.0\.0\.1:9\/health\trestart:authorized/);
+  assert.match(listRes.stdout, /beta\ttcp:\/\/127\.0\.0\.1:7890\tread-only/);
+
+  const filteredStatus = await runCli(["status", "-c", configPath, "-t", "alpha"], {
+    ...process.env,
+    IOA_STATE_DIR: stateDir,
+  });
+  assert.equal(filteredStatus.code, 0);
+  const parsed = JSON.parse(filteredStatus.stdout) as {
+    targets: Array<{ target: string }>;
+    pendingAlerts: { count: number; items: Array<{ target: string }> };
+  };
+  assert.deepEqual(parsed.targets.map((entry) => entry.target), ["alpha"]);
+  assert.equal(parsed.pendingAlerts.count, 1);
+  assert.equal(parsed.pendingAlerts.items[0]?.target, "alpha");
+});
+
+test("CLI handle validates --target and returns exit 0 on healthy or 1 on escalated", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-handle-"));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+  let status = 200;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(status);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [
+        {
+          name: "svc",
+          probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 500 },
+          recovery: { kind: "restart", allowed: false, executable: "/usr/bin/true", args: [] },
+        },
+      ],
+    }),
+  );
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+
+  assert.equal((await runCli(["handle", "-c", configPath], env)).code, 2);
+  assert.equal((await runCli(["handle", "-c", configPath, "-t", "unknown"], env)).code, 2);
+
+  const healthy = await runCli(["handle", "-c", configPath, "-t", "svc"], env);
+  assert.equal(healthy.code, 0);
+  assert.equal((JSON.parse(healthy.stdout) as IncidentRecord).outcome, "healthy");
+
+  status = 503;
+  const escalated = await runCli(["handle", "-c", configPath, "-t", "svc"], env);
+  assert.equal(escalated.code, 1);
+  assert.equal((JSON.parse(escalated.stdout) as IncidentRecord).outcome, "escalated");
+});
+
+test("CLI watch --all-records emits every healthy heartbeat to stdout while keeping ledger compact", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-all-records-"));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [{ name: "hb", probe: { url: `http://127.0.0.1:${port}/health`, intervalMs: 100 } }],
+    }),
+  );
+
+  const child = spawn(process.execPath, [cliPath, "watch", "-c", configPath, "--all-records"], {
+    env: { ...process.env, IOA_STATE_DIR: stateDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  t.after(async () => {
+    child.kill("SIGTERM");
+    await closed;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  let stdout = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  const lines = () =>
+    stdout
+      .slice(0, stdout.lastIndexOf("\n") + 1)
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as IncidentRecord);
+
+  await waitFor(async () => lines().filter((record) => record.outcome === "healthy").length >= 2);
+  child.kill("SIGTERM");
+  assert.equal(await closed, 0);
+
+  assert.ok(lines().filter((record) => record.outcome === "healthy").length >= 2);
+  const ledger = await readRecentIncidents(stateDir);
+  assert.equal(ledger.filter((record) => record.outcome === "healthy").length, 1);
+});
+
+test("CLI watch isolates per-target errors and reports them to stderr via onError", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-watch-onerror-"));
+  const stateDir = join(dir, "state");
+  const configPath = join(dir, "targets.json");
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  // Save a valid state first so we discover its exact hashed path, then corrupt it.
+  const brokenPath = await saveTargetState(initialTargetState("broken", "2026-12-01T00:00:00.000Z"), stateDir);
+  await writeFile(brokenPath, "{corrupt-json", "utf8");
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [
+        { name: "broken", probe: { url: `http://127.0.0.1:${port}/broken`, intervalMs: 100 } },
+        { name: "healthy", probe: { url: `http://127.0.0.1:${port}/ok`, intervalMs: 100 } },
+      ],
+    }),
+  );
+
+  const child = spawn(process.execPath, [cliPath, "watch", "-c", configPath], {
+    env: { ...process.env, IOA_STATE_DIR: stateDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  t.after(async () => {
+    child.kill("SIGTERM");
+    await closed;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  await waitFor(async () => stdout.includes('"healthy"') && stderr.includes("[watch:broken]"));
+  child.kill("SIGTERM");
+  assert.equal(await closed, 0);
+  assert.match(stderr, /\[watch:broken\]/);
+});
+
+test("CLI validate --probe cancels cleanly on SIGTERM without probing remaining targets", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-validate-abort-"));
+  const configPath = join(dir, "targets.json");
+  let firstArrived = false;
+  let secondHit = false;
+  const sockets = new Set<Socket>();
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/first") {
+      firstArrived = true;
+      return;
+    }
+    secondHit = true;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      targets: [
+        { name: "first", probe: { url: `http://127.0.0.1:${port}/first`, timeoutMs: 10_000 } },
+        { name: "second", probe: { url: `http://127.0.0.1:${port}/second`, timeoutMs: 1000 } },
+      ],
+    }),
+  );
+
+  const child = spawn(process.execPath, [cliPath, "validate", "-c", configPath, "--probe"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+
+  await waitFor(async () => firstArrived);
+  child.kill("SIGTERM");
+  const code = await closed;
+  assert.equal(code, 1);
+
+  const parsed = JSON.parse(stdout) as { valid: boolean; probesOk: boolean; targets: unknown[] };
+  assert.equal(parsed.valid, true);
+  assert.equal(parsed.probesOk, false);
+  assert.equal(parsed.targets.length, 1);
+  assert.equal(secondHit, false);
+});
+
+test("CLI top-level error handler reports missing config and unknown flags with exit 1", async () => {
+  const missingConfig = await runCli(["list", "-c", "/nonexistent/ioa-missing-targets.json"]);
+  assert.equal(missingConfig.code, 1);
+  assert.match(missingConfig.stderr, /cannot read config/);
+
+  const unknownFlag = await runCli(["--definitely-invalid"]);
+  assert.equal(unknownFlag.code, 1);
+  assert.ok(unknownFlag.stderr.trim().length > 0);
+});
