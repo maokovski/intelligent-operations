@@ -429,10 +429,12 @@ test("describes configured probe targets", () => {
 test("http probe honors method, expectedStatus, manual redirects, timeout, abort, and error classification", async (t) => {
   let lastMethod: string | undefined;
   let mode: "ok" | "redirect" | "stall" = "ok";
+  let onStallRequest: (() => void) | undefined;
   const sockets = new Set<net.Socket>();
   const server = http.createServer((req, res) => {
     lastMethod = req.method;
     if (mode === "stall") {
+      onStallRequest?.();
       return;
     }
     if (mode === "redirect") {
@@ -489,7 +491,10 @@ test("http probe honors method, expectedStatus, manual redirects, timeout, abort
   assert.ok((timedOut.error ?? "").length > 0);
 
   const abortCtrl = new AbortController();
-  setTimeout(() => abortCtrl.abort(), 30);
+  onStallRequest = () => {
+    onStallRequest = undefined;
+    abortCtrl.abort();
+  };
   const aborted = await probe(
     { name: "http-abort", probe: { url: `http://127.0.0.1:${port}/health`, timeoutMs: 2000 } },
     { signal: abortCtrl.signal },
