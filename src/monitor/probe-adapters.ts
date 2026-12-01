@@ -178,10 +178,13 @@ export async function runBoundedCommand(
           return;
         }
         signalProcessTree(child, "SIGKILL");
-        tryFinishTermination();
         postKillTimer = setTimeout(() => {
+          // An inherited pipe can stay open after the process group is gone.
+          child.stdout?.destroy();
+          child.stderr?.destroy();
           finish(closedExitCode, closedSignal ?? "SIGKILL");
         }, POST_KILL_CAP_MS);
+        tryFinishTermination();
       }, FORCE_KILL_GRACE_MS);
     };
 

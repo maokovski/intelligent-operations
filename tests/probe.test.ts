@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { runBoundedCommand } from "../src/monitor/probe-adapters.ts";
 import { describeProbe, probe } from "../src/monitor/probe.ts";
 import type { TargetConfig } from "../src/types.ts";
 import { freePort } from "./helpers.ts";
+
+const execFileAsync = promisify(execFile);
 
 function targetFor(url: string): TargetConfig {
   return { name: "probe-test", probe: { url, timeoutMs: 800 } };
@@ -272,6 +279,73 @@ test("the bounded command runner times out a child process", async () => {
     { timeoutMs: 80 },
   );
   assert.equal(result.timedOut, true);
+});
+
+test("the bounded command runner captures both output streams on normal exit", async () => {
+  const result = await runBoundedCommand(
+    [process.execPath, "-e", "process.stdout.write('out'); process.stderr.write('err')"],
+    { timeoutMs: 2000 },
+  );
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "out");
+  assert.equal(result.stderr, "err");
+});
+
+test("the bounded command runner releases inherited pipes after forced shutdown", {
+  skip: process.platform === "win32",
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-probe-pipes-"));
+  const releaseFile = join(dir, "release");
+  const readyFile = join(dir, "ready");
+  const adapter = new URL("../src/monitor/probe-adapters.ts", import.meta.url);
+
+  // Keep both pipe writers alive in an independent process until the test releases them.
+  const pipeHolder = `
+    const { existsSync, writeFileSync } = require("node:fs");
+    const poll = setInterval(() => {
+      if (existsSync(process.argv[1])) clearInterval(poll);
+    }, 25);
+    setTimeout(() => clearInterval(poll), 10000).unref();
+    writeFileSync(process.argv[2], "");
+  `;
+  const command = `
+    const { spawn } = require("node:child_process");
+    const holder = spawn(process.execPath, ["-e", ${JSON.stringify(pipeHolder)}, ...process.argv.slice(1)], {
+      detached: true,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    holder.unref();
+    setInterval(() => {}, 1000);
+  `;
+  const runner = `
+    import { existsSync } from "node:fs";
+    import { runBoundedCommand } from ${JSON.stringify(adapter.href)};
+    const [releaseFile, readyFile] = process.argv.slice(1);
+    const controller = new AbortController();
+    const poll = setInterval(() => {
+      if (existsSync(readyFile)) {
+        clearInterval(poll);
+        controller.abort();
+      }
+    }, 25);
+    const result = await runBoundedCommand(
+      [process.execPath, "-e", ${JSON.stringify(command)}, releaseFile, readyFile],
+      { timeoutMs: 2500, signal: controller.signal },
+    );
+    clearInterval(poll);
+    console.log(result.aborted);
+  `;
+
+  try {
+    const result = await execFileAsync(
+      process.execPath,
+      ["--input-type=module", "-e", runner, releaseFile, readyFile],
+      { timeout: 5000 },
+    );
+    assert.equal(result.stdout.trim(), "true");
+  } finally {
+    await writeFile(releaseFile, "");
+  }
 });
 
 test("command probes reject unlisted argv before starting a process", async () => {
