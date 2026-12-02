@@ -7,6 +7,7 @@ import type { TargetConfig } from "../types.ts";
 
 const execFileAsync = promisify(execFile);
 const HEARTBEAT_MS = 15_000;
+// Tolerate a delayed write without treating an old snapshot as evidence of liveness.
 const MAX_HEARTBEAT_AGE_MS = 3 * HEARTBEAT_MS;
 const STOPPED_FILE = "last-stopped.json";
 
@@ -35,6 +36,7 @@ function errorCode(error: unknown): string | undefined {
 }
 
 async function processStart(pid: number): Promise<string | null> {
+  // A PID can be reused after a crash. Compare the process start time in a fixed locale.
   try {
     const { stdout } = await execFileAsync("/bin/ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart="], {
       env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
@@ -66,6 +68,7 @@ export async function startWatchRuntime(
   const directory = join(stateDir, "watch");
   const activePath = join(directory, `${process.pid}.json`);
   const startedAt = new Date().toISOString();
+  // Store selected startup settings only. Probe URLs and action argv can contain credentials.
   const snapshot: WatchSnapshot = {
     configPath: resolve(configPath),
     pid: process.pid,
@@ -94,6 +97,7 @@ export async function startWatchRuntime(
 
   return async () => {
     clearInterval(timer);
+    // Drain any in-flight heartbeat before replacing the active entry with a stop record.
     await pending;
     await writeSnapshot(join(directory, STOPPED_FILE), { ...snapshot, stoppedAt: new Date().toISOString() });
     await unlink(activePath);
@@ -149,6 +153,7 @@ async function snapshotStatus(snapshot: WatchSnapshot): Promise<WatchStatus> {
   if (startedAt === null || snapshot.processStartedAt === null) return "unknown";
   if (startedAt !== snapshot.processStartedAt) return "stopped";
   const age = Date.now() - Date.parse(snapshot.lastHeartbeatAt);
+  // A future timestamp after a clock correction is also inconclusive.
   return age >= 0 && age <= MAX_HEARTBEAT_AGE_MS ? "running" : "unknown";
 }
 

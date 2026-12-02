@@ -117,6 +117,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (values.runtime === true) {
+    // The runtime view uses the daemon's snapshot without reading the caller's config.
     if (command !== "status" || values.config !== undefined || values.target !== undefined) {
       process.stderr.write("--runtime requires status without --config or --target\n");
       return 2;
