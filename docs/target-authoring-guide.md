@@ -100,3 +100,17 @@ node src/cli.ts status --runtime
 强制中断后，如有残留锁，先用锁中的 PID、时间和当前 LaunchAgent 状态核对是否还有部署在运行。锁路径为 `~/Library/LaunchAgents/com.intelligent-operations.watch.plist.deploy.lock`，同目录的暂存文件匹配 `com.intelligent-operations.watch.plist.<uuid>.tmp`。
 
 `status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。查询线上部署时，可以从 `status --runtime` 取得服务实际加载的配置路径，再用该路径查询健康状态。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
+
+## 读、测、写单元样板
+
+现有 `targets.json` 仍通过同一巡检入口执行。下面的接口用于在代码内独立验证单元。
+
+| 单元 | 输入和检查 | 输出 |
+|---|---|---|
+| HTTP 读 `readHttpEvidence` | HTTP(S) 地址、GET 或 HEAD、超时。GET 可指定在哪个状态码读取正文，正文最多 64 KiB | 状态码、取证时间、耗时和本轮证据。无法取得响应时记录观测失败 |
+| HTTP 测 `testHttpEvidence` | 合法的 HTTP 证据、期望状态码及可选 JSON 字段条件 | 健康、异常或无法判定。结果可以记录，原始正文只在进程内传递 |
+| 重启写 `executeRestartAction` | 目标名称、显式授权、绝对可执行路径、参数数组和超时。执行前重新校验 | 执行结果、时间及是否未启动或结果未知。业务恢复由独立探针复查 |
+
+格式错误在单元入口拒绝。格式合法但缺少判定所需证据时，例如指定了 JSON 判据而本轮只读了状态码，结果为无法判定。
+
+已收到状态码时，正文超时或读取取消会作为正文证据的一部分保留。只检查状态码的判据仍可得出结果，要求正文的判据才会使用这条失败证据。

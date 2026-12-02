@@ -35,6 +35,13 @@ test("refuses an unauthorized restart command", async () => {
   );
 });
 
+test("restart validates its target identity before running an authorized command", async () => {
+  await assert.rejects(executeRestartAction({
+    name: " ",
+    recovery: { kind: "restart", allowed: true, executable: process.execPath, args: ["--version"] },
+  }), /valid target name/);
+});
+
 test("refuses a relative restart executable when called directly", async () => {
   await assert.rejects(
     executeRestartAction(
@@ -56,12 +63,13 @@ test("rejects an enabled legacy command when called directly", async () => {
 
 test("passes recovery arguments literally without shell expansion", async () => {
   const args = ["", "two words", "$HOME", "a;b", "*", "'quoted'"];
-  const action = await executeRestartAction(target({
+  const action = await executeRestartAction({
+    name: "fixture",
     recovery: {
       kind: "restart", allowed: true, executable: process.execPath,
       args: ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "--", ...args],
     },
-  }));
+  });
 
   assert.equal(action.ok, true);
   assert.deepEqual(JSON.parse(action.stdout), args);

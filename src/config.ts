@@ -4,6 +4,8 @@ import type {
   Config,
   EscalateOutcome,
   HandlerPolicy,
+  HttpReadRequest,
+  HttpTestConditions,
   JsonFieldCheck,
   Priority,
   ProbeKind,
@@ -93,14 +95,14 @@ function validateJsonEquals(value: unknown, field: string): JsonFieldCheck[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 16) {
     throw new Error(`${field} must contain 1 to 16 field checks`);
   }
-  return value.map((check: unknown, index) => {
+  return Array.from(value, (check: unknown, index) => {
     const entry = `${field}[${index}]`;
     if (!isRecord(check) || Object.keys(check).some((key) => key !== "path" && key !== "equals")) {
       throw new Error(`${entry} must contain path and equals`);
     }
     const { path, equals } = check;
     if (!Array.isArray(path) || path.length === 0 || path.length > 8 ||
-        !path.every((key) => typeof key === "string" && key.length > 0 && key.length <= 128)) {
+        ![...path].every((key) => typeof key === "string" && key.length > 0 && key.length <= 128)) {
       throw new Error(`${entry}.path must contain 1 to 8 non-empty object keys of at most 128 characters`);
     }
     if (equals !== null && typeof equals !== "string" && typeof equals !== "boolean" &&
@@ -109,6 +111,46 @@ function validateJsonEquals(value: unknown, field: string): JsonFieldCheck[] {
     }
     return { path: [...path], equals };
   });
+}
+
+export function isHttpStatus(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
+}
+
+export function validateHttpReadRequest(value: unknown, field = "HTTP read request"): HttpReadRequest {
+  if (!isRecord(value)) throw new Error(`${field} must be an object`);
+  if (Object.keys(value).some((key) => !["url", "method", "timeoutMs", "readBodyForStatus"].includes(key))) {
+    throw new Error(`${field} contains unknown fields`);
+  }
+  const { url, method, readBodyForStatus } = value;
+  if (typeof url !== "string" || !/^https?:\/\//.test(url) || URL.parse(url) === null) {
+    throw new Error(`${field}.url must be an http(s) URL`);
+  }
+  if (method !== undefined && method !== "GET" && method !== "HEAD") {
+    throw new Error(`${field}.method must be GET or HEAD`);
+  }
+  if (readBodyForStatus !== undefined && (!isHttpStatus(readBodyForStatus) || method === "HEAD")) {
+    throw new Error(`${field}.readBodyForStatus requires an HTTP status code and GET`);
+  }
+  return {
+    url, method, timeoutMs: positiveInt(value.timeoutMs, `${field}.timeoutMs`, MAX_TIMEOUT_MS),
+    ...(readBodyForStatus !== undefined ? { readBodyForStatus } : {}),
+  };
+}
+
+export function validateHttpTestConditions(value: unknown, field = "HTTP test conditions"): HttpTestConditions {
+  if (!isRecord(value)) throw new Error(`${field} must be an object`);
+  if (Object.keys(value).some((key) => key !== "expectedStatus" && key !== "jsonEquals")) {
+    throw new Error(`${field} contains unknown fields`);
+  }
+  const { expectedStatus, jsonEquals } = value;
+  if (expectedStatus !== undefined && !isHttpStatus(expectedStatus)) {
+    throw new Error(`${field}.expectedStatus must be an HTTP status code`);
+  }
+  return {
+    expectedStatus,
+    ...(jsonEquals === undefined ? {} : { jsonEquals: validateJsonEquals(jsonEquals, `${field}.jsonEquals`) }),
+  };
 }
 
 function validateProbe(probe: unknown, where: string): ProbeSettings {
@@ -139,34 +181,14 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
 
   switch (kind) {
     case "http": {
-      if (typeof probe.url !== "string" || !/^https?:\/\//.test(probe.url)) {
-        throw new Error(`${where}.probe.url must be an http(s) URL`);
-      }
-      if (probe.method !== undefined && probe.method !== "GET" && probe.method !== "HEAD") {
-        throw new Error(`${where}.probe.method must be GET or HEAD`);
-      }
-      const jsonEquals = probe.jsonEquals === undefined
-        ? undefined
-        : validateJsonEquals(probe.jsonEquals, `${where}.probe.jsonEquals`);
-      if (jsonEquals !== undefined && probe.method === "HEAD") {
+      const field = `${where}.probe`;
+      const { url, method } = validateHttpReadRequest({ url: probe.url, method: probe.method, timeoutMs }, field);
+      const conditions = validateHttpTestConditions({ expectedStatus: probe.expectedStatus, jsonEquals: probe.jsonEquals }, field);
+      if (conditions.jsonEquals !== undefined && method === "HEAD") {
         throw new Error(`${where}.probe.jsonEquals requires an HTTP GET probe`);
       }
-      let expectedStatus: number | undefined;
-      if (probe.expectedStatus !== undefined) {
-        const status = probe.expectedStatus;
-        if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) {
-          throw new Error(`${where}.probe.expectedStatus must be an HTTP status code`);
-        }
-        expectedStatus = status;
-      }
       return {
-        kind: "http",
-        url: probe.url,
-        method: probe.method,
-        timeoutMs,
-        expectedStatus,
-        ...(jsonEquals !== undefined ? { jsonEquals } : {}),
-        intervalMs,
+        kind: "http", url, method, timeoutMs, ...conditions, intervalMs,
       };
     }
 
