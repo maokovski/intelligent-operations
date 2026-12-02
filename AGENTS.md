@@ -49,11 +49,14 @@ task.
 - **Tester:** independently design and execute behavioral verification,
   report reproducible defects and coverage gaps, and avoid changing
   production code or redefining acceptance criteria.
-- Own the assigned role; do not silently take on another major role.
-  Ordinary checks within a role are encouraged but do not constitute
-  independent verification. When independent review or testing is
-  warranted, use fresh sessions separate from implementation and each
-  other. Share requirements, contracts, and artifacts; withhold prior
+- Proactively maintain assigned role boundaries. Identify and report work
+  that belongs to another role, naming the role responsible for follow-up.
+  Taking on that work requires explicit reassignment.
+- Developer-owned verification, relevant testing, and self-review remain
+  part of implementation responsibility. They do not replace independent
+  review or testing. When independent review or testing is warranted, use
+  fresh sessions separate from implementation and each other. Share
+  requirements, contracts, and artifacts. Withhold prior
   reasoning and approval conclusions until an initial independent
   assessment is complete. The maintainer coordinates roles and decides
   whether further work is needed.
@@ -169,6 +172,35 @@ and explain the issue before proceeding.
 - State important limitations and unresolved risks plainly. Never
   claim a change was tested, pushed, reviewed, or merged unless that
   actually happened.
+
+## Documentation Maintenance
+
+- Keep project documentation aligned with actual implementation, verified
+  behavior, and approved design decisions. Maintain one source of truth
+  for each concern.
+- Identify documentation affected by the assigned task. Update relevant
+  documentation as part of the change when behavior, interfaces,
+  configuration, or architectural contracts change.
+- Determine documentation responsibilities from the assigned role, task
+  scope, and the impact of the change.
+  - Developers maintain documentation affected by their changes and
+    approved design decisions.
+  - Reviewers identify documentation inconsistencies, stale assumptions,
+    missing updates, and design drift.
+  - Testers provide accurate verification evidence, coverage, and
+    limitations.
+  - The maintainer owns project direction, major design decisions, and
+    documentation maintenance priorities.
+- Report issues outside the assigned scope with the affected documents and
+  the role responsible for follow-up. Further work follows the role
+  assignment rules above.
+- Review documentation at meaningful milestones and at intervals suited
+  to the project's pace. Check for outdated assumptions, conflicting
+  information, and obsolete plans. Update documents when needed.
+- Keep historical decisions and experimental results distinct from
+  current requirements, implementation status, and future plans.
+  Establish the intended design before resolving conflicts between
+  documentation and implementation.
 
 ## Project-Specific Rules
 
