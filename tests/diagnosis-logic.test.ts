@@ -176,3 +176,46 @@ test("invalid registrations are rejected before the initial read", async () => {
   }), /Invalid diagnosis rule/);
   await assert.rejects(runDiagnosis({ ...options, maxSteps: 0 }), /Invalid diagnosis budget/);
 });
+
+test("verified source metadata retains its sampling time and stays out of the chooser input", async () => {
+  const source = {
+    requestId: "case.1", observerId: "peer_1", checkId: "goal", targetId: "service-a",
+    observedAt: Date.now() - 10_000, signature: "private-signature",
+  };
+  const { signature: _signature, ...expectedSource } = source;
+  const report = await runDiagnosis({
+    checks: [
+      { ...fixedCheck("goal", "unhealthy"), test: () => ({ verdict: "unhealthy", source }) },
+      fixedCheck("next", "healthy"),
+    ],
+    start: "goal",
+    goal: "goal",
+    choose: async (input) => {
+      assert.deepEqual(input, {
+        observations: [{ id: "goal", verdict: "unhealthy" }],
+        candidates: ["next"],
+      });
+      return "next";
+    },
+  });
+  const first = report.observations[0]!;
+  assert.deepEqual(first.source, expectedSource);
+  assert.ok(Date.parse(first.observedAt) > first.source!.observedAt);
+  assert.doesNotMatch(JSON.stringify(report), /private-signature/);
+
+  for (const invalid of [
+    { ...source, checkId: "other" },
+    { ...source, observedAt: Number.NaN },
+    { ...source, observedAt: Date.now() + 60_000 },
+    { ...source, observerId: "bad/observer" },
+  ]) {
+    const rejected = await runDiagnosis({
+      checks: [{ ...fixedCheck("goal", "healthy"), test: () => ({ verdict: "healthy", source: invalid }) }],
+      start: "goal",
+      goal: "goal",
+    });
+    assert.equal(rejected.verdict, "indeterminate");
+    assert.equal(rejected.observations[0]?.issue, "test-failed");
+    assert.equal(rejected.observations[0]?.source, undefined);
+  }
+});

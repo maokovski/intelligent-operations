@@ -2,11 +2,22 @@ import type { ProbeVerdict } from "../types.ts";
 
 export type DiagnosisVerdict = ProbeVerdict;
 
+// The adapter verifies source identity and freshness before returning metadata.
+export type DiagnosisSource = {
+  requestId: string;
+  observerId: string;
+  checkId: string;
+  targetId: string;
+  observedAt: number;
+};
+
+type TestResult = DiagnosisVerdict | { verdict: DiagnosisVerdict; source?: DiagnosisSource };
+
 type DiagnosisCheck = {
   id: string;
   // The reader owns any resources and must release them when the signal aborts.
   read: (signal: AbortSignal) => Promise<unknown>;
-  test: (value: unknown) => DiagnosisVerdict;
+  test: (value: unknown) => TestResult;
 };
 
 type DiagnosisRule = {
@@ -41,6 +52,7 @@ type DiagnosisObservation = Selection & {
   verdict: DiagnosisVerdict;
   // Local completion time, independent of any source timestamp in the raw evidence.
   observedAt: string;
+  source?: DiagnosisSource;
   issue?: "read-failed" | "test-failed";
 };
 
@@ -63,9 +75,25 @@ type DiagnosisReport = {
 const MAX_CHECKS = 32;
 const MAX_TIMEOUT_MS = 60_000;
 const CHECK_ID = /^[a-z][a-z0-9-]{0,63}$/;
+const SOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function isVerdict(value: unknown): value is DiagnosisVerdict {
   return value === "healthy" || value === "unhealthy" || value === "indeterminate";
+}
+
+function isSourceId(value: unknown): value is string {
+  return typeof value === "string" && SOURCE_ID.test(value);
+}
+
+function snapshotSource(source: unknown, check: string): DiagnosisSource | undefined {
+  if (typeof source !== "object" || source === null) return undefined;
+  const { requestId, observerId, checkId, targetId, observedAt } = source as Partial<DiagnosisSource>;
+  if (!isSourceId(requestId) || !isSourceId(observerId) || checkId !== check || !isSourceId(targetId) ||
+      typeof observedAt !== "number" || !Number.isSafeInteger(observedAt) || observedAt < 0 ||
+      observedAt > Date.now()) {
+    return undefined;
+  }
+  return { requestId, observerId, checkId, targetId, observedAt };
 }
 
 function prepareChecks(options: DiagnosisOptions) {
@@ -126,8 +154,13 @@ async function observe(check: DiagnosisCheck, signal: AbortSignal) {
 
   signal.throwIfAborted();
   try {
-    const verdict = check.test(value);
-    if (isVerdict(verdict)) return { verdict };
+    const result = check.test(value);
+    if (isVerdict(result)) return { verdict: result };
+    if (typeof result === "object" && result !== null && isVerdict(result.verdict)) {
+      if (result.source === undefined) return { verdict: result.verdict };
+      const source = snapshotSource(result.source, check.id);
+      if (source !== undefined) return { verdict: result.verdict, source };
+    }
   } catch {
     // Errors from adapters can contain operational data.
   }

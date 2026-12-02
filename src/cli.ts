@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { loadConfig } from "./config.ts";
 import { createLaunchAgentService } from "./deploy/launch-agent.ts";
 import { deployWatch } from "./deploy/watch.ts";
+import { diagnoseTarget } from "./diagnostics/target.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
 import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts";
@@ -19,6 +20,7 @@ Usage:
   node src/cli.ts validate  --config <path> [--probe] [--target <name>]
   node src/cli.ts list      --config <path>
   node src/cli.ts probe     --config <path> --target <name>
+  node src/cli.ts diagnose  --config <path> --target <name>
   node src/cli.ts handle    --config <path> --target <name>
   node src/cli.ts watch     --config <path> [--target <name>] [--all-records]
   node src/cli.ts deploy    --config <path> [--probe]
@@ -32,6 +34,7 @@ Commands:
   validate   Validate config schema, capability catalog, and optional read-only probes.
   list       Show configured targets and whether recovery is authorized.
   probe      Run one read-only health probe; exit 0 when healthy.
+  diagnose   Probe the target and check direct dependencies when more evidence is needed.
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
              exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
@@ -382,7 +385,7 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
-  if (command === "probe" || command === "handle" || command === "pause" || command === "resume") {
+  if (command === "probe" || command === "diagnose" || command === "handle" || command === "pause" || command === "resume") {
     const targetName = values.target;
     if (targetName === undefined) {
       process.stderr.write("missing --target\n");
@@ -415,11 +418,21 @@ async function main(argv: string[]): Promise<number> {
       return result.ok ? 0 : 1;
     }
 
+    if (command === "diagnose" &&
+        (positionals.length !== 1 || values.probe !== undefined || values.limit !== undefined)) {
+      process.stderr.write("unexpected diagnosis arguments\n");
+      return 2;
+    }
     const controller = new AbortController();
     const onSignal = () => controller.abort();
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     try {
+      if (command === "diagnose") {
+        const report = await diagnoseTarget(target, config.targets, controller.signal);
+        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+        return report.verdict === "healthy" ? 0 : 1;
+      }
       const record = await handleTarget(target, {
         allTargets: config.targets,
         signal: controller.signal,
