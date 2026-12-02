@@ -322,6 +322,17 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     record.evidence.classification = compactClass;
 
     if (classification.decision === "healthy") {
+      const hasUnresolvedRecovery = state.openIncidentId !== undefined || state.lastUnknownAt !== undefined;
+      if (hasUnresolvedRecovery && target.verification?.probe !== undefined) {
+        // A weaker routine check must not clear an incident or uncertain action by itself.
+        const verification = await verifyRecovery(target, probeOnce, { signal: options.signal, singleAttempt: true });
+        record.evidence.verification = verification;
+        if (!verification.ok) {
+          record.outcome = "stopped";
+          record.evidence.reason = "recovery has not passed its configured verification";
+          return await finish({ ...state, lastProbeAt: initialProbe.at, updatedAt: nowIso });
+        }
+      }
       if (state.openIncidentId !== undefined) {
         record.outcome = "resolved_externally";
         record.evidence.resolvedIncidentId = state.openIncidentId;

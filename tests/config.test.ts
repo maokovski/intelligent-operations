@@ -468,6 +468,36 @@ test("reports unknown fields at their full path for each configuration branch", 
   }
 });
 
+test("validates an optional unscheduled leaf probe for recovery verification", () => {
+  const target = { name: "service", probe: { url: "http://127.0.0.1:8080/live" } };
+  const probe = { kind: "http", url: "http://127.0.0.1:8080/ready", jsonEquals: [{ path: ["ready"], equals: true }] };
+  const verification = { probe, timeoutMs: 100 };
+  const accepted = validateConfig({ targets: [{
+    ...target, recovery: { kind: "restart", allowed: false }, verification: { probe },
+  }] });
+  assert.deepEqual(accepted.targets[0]?.verification, {
+    attempts: 5,
+    delayMs: 1000,
+    probe: { ...probe, method: undefined, expectedStatus: undefined, timeoutMs: 3000 },
+  });
+  assert.throws(() => validateConfig({ targets: [{ ...target, verification }] }),
+    { message: "targets[0].verification.timeoutMs is an unknown field" });
+
+  for (const invalid of [{ ...probe, intervalMs: 500 }, { kind: "composite" }]) {
+    assert.throws(() => validateConfig({ targets: [{ ...target, verification: { probe: invalid } }] }),
+      { message: "targets[0].verification.probe must be a leaf probe without intervalMs" });
+  }
+  assert.throws(() => validateConfig({ targets: [{
+    ...target, verification: { probe: { ...probe, expectedStats: 200 } },
+  }] }), { message: "targets[0].verification.probe.expectedStats is an unknown field" });
+
+  const composite = { kind: "composite", mode: "all", checks: [
+    { id: "live", probe: target.probe }, { id: "ready", probe },
+  ] };
+  assert.throws(() => validateConfig({ targets: [{ ...target, probe: composite, verification: { probe } }] }),
+    { message: "targets[0].verification.probe is unavailable for a read-only composite target" });
+});
+
 test("rejects top-level, target, probe, recovery, dependsOn, and verification validation errors", () => {
   for (const badConfig of [null, "bad", [], { targets: "nope" }]) {
     assert.throws(() => validateConfig(badConfig), /config\.targets must be an array/);

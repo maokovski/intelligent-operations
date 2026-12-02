@@ -121,6 +121,7 @@ export type RecoverySettings = {
 export type VerificationSettings = {
   attempts?: number;
   delayMs?: number;
+  probe?: LeafProbeSettings;
 };
 
 export type GuardrailSettings = {

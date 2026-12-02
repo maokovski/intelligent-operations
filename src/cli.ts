@@ -195,6 +195,14 @@ async function main(argv: string[]): Promise<number> {
           })),
         },
       } : {}),
+      ...(target.verification?.probe === undefined ? {} : {
+        verificationPlan: {
+          probeKind: target.verification.probe.kind ?? "http",
+          timeoutMs: target.verification.probe.timeoutMs ?? 3000,
+          attempts: target.verification.attempts ?? 5,
+          delayMs: target.verification.delayMs ?? 1000,
+        },
+      }),
     });
     if (values.probe !== true) {
       process.stdout.write(

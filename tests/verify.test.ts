@@ -36,6 +36,27 @@ test("verifyRecovery succeeds on first attempt and after retry delay", async () 
   assert.equal(afterDelay.observed.length, 2);
 });
 
+test("verifyRecovery uses the explicit probe even for the final observation after cancellation", async () => {
+  const target = makeTarget();
+  const configuredProbe = { kind: "tcp" as const, host: "127.0.0.1", port: 9876 };
+  target.verification = { ...target.verification, probe: configuredProbe };
+  const monitorProbe = target.probe;
+  const abort = new AbortController();
+  let calls = 0;
+  const result = await verifyRecovery(target, async (candidate) => {
+    assert.equal(candidate.name, target.name);
+    assert.equal(candidate.probe, configuredProbe);
+    if (++calls === 1) {
+      abort.abort();
+      return makeProbe(false);
+    }
+    return makeProbe(true);
+  }, { signal: abort.signal });
+  assert.equal(result.ok, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(target.probe, monitorProbe);
+});
+
 test("verifyRecovery exhausts attempts with real delay and handles delayMs 0", async () => {
   let calls = 0;
   const exhausted = await verifyRecovery(makeTarget(3, 10), async () => {
