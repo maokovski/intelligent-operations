@@ -1,5 +1,15 @@
+import { execFile } from "node:child_process";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
+import { promisify } from "node:util";
+
+export async function leaveOrphanedTargetLock(target: string, stateDir: string): Promise<void> {
+  const stateModule = new URL("../src/supervisor/state.ts", import.meta.url).href;
+  await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import { acquireTargetLock } from ${JSON.stringify(stateModule)};
+    if (!await acquireTargetLock(process.argv[1], process.argv[2])) process.exitCode = 1;
+  `, target, stateDir], { timeout: 5000 });
+}
 
 export async function freePort(): Promise<number> {
   const server = createServer();

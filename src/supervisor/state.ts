@@ -1,14 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isCompositeCheckId, isLeafProbeKind, MAX_COMPOSITE_CHECKS } from "../config.ts";
 import { defaultStateDir } from "../incidents/store.ts";
 import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
 
-export const DEFAULT_STALE_LOCK_MS = 120_000;
 export const DEFAULT_PAUSE_MS = 30 * 60_000;
 export const MAX_PAUSE_MS = 120 * 60_000;
-const REAP_LOCK_STALE_MS = 10_000;
 
 const VALID_LIFECYCLES = new Set<LifecycleState>([
   "idle",
@@ -36,11 +34,6 @@ type LockPayload = {
   pid: number;
   token: string;
   acquiredAt: string;
-};
-
-type LockSnapshot = {
-  token?: string;
-  ageMs: number;
 };
 
 function targetKey(targetName: string): string {
@@ -224,134 +217,113 @@ export async function listTargetStates(stateDir = defaultStateDir()): Promise<Ta
   return states.sort((a, b) => a.target.localeCompare(b.target));
 }
 
-async function readLockSnapshot(lockPath: string, nowMs: number): Promise<LockSnapshot | null> {
+// A missing file can be acquired. Unreadable or invalid ownership must remain busy.
+async function readLock(lockPath: string): Promise<LockPayload | null | undefined> {
   try {
     const raw = await readFile(lockPath, "utf8");
-    try {
-      const parsed = JSON.parse(raw) as Partial<LockPayload>;
-      if (typeof parsed.acquiredAt === "string") {
-        const parsedMs = Date.parse(parsed.acquiredAt);
-        if (Number.isFinite(parsedMs)) {
-          return {
-            token: typeof parsed.token === "string" ? parsed.token : undefined,
-            ageMs: Math.max(0, nowMs - parsedMs),
-          };
-        }
-      }
-    } catch {
-      // Fall back to file mtime if payload is unreadable.
+    const parsed = JSON.parse(raw) as Partial<LockPayload> | null;
+    if (typeof parsed?.pid !== "number" || !Number.isInteger(parsed.pid) ||
+        parsed.pid <= 0 || parsed.pid > 0x7fff_ffff ||
+        typeof parsed.token !== "string" || parsed.token.length === 0 ||
+        typeof parsed.acquiredAt !== "string" || !Number.isFinite(Date.parse(parsed.acquiredAt))) {
+      return undefined;
     }
-    const info = await stat(lockPath);
-    return { ageMs: Math.max(0, nowMs - info.mtimeMs) };
+    return { pid: parsed.pid, token: parsed.token, acquiredAt: parsed.acquiredAt };
   } catch (error) {
-    if (isEnoent(error)) {
-      return null;
-    }
-    return { ageMs: 0 };
+    return isEnoent(error) ? null : undefined;
   }
 }
 
-async function tryCreateLock(lockPath: string, payload: LockPayload): Promise<boolean> {
+function ownerHasExited(pid: number): boolean {
   try {
-    const handle = await open(lockPath, "wx", 0o600);
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    // Only ESRCH proves the PID is absent. EPERM and possible PID reuse stay busy.
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function newLockPayload(): LockPayload {
+  return { pid: process.pid, token: randomUUID(), acquiredAt: new Date().toISOString() };
+}
+
+async function tryCreateLock(lockPath: string, payload: LockPayload): Promise<boolean> {
+  const staged = `${lockPath}.${payload.token}.tmp`;
+  const handle = await open(staged, "wx", 0o600);
+  try {
     try {
       await handle.writeFile(JSON.stringify(payload), "utf8");
     } finally {
       await handle.close();
     }
-    return true;
-  } catch (error) {
-    if (isEexist(error)) {
-      return false;
+    // Publish the complete owner record without replacing an existing holder.
+    try {
+      await link(staged, lockPath);
+      return true;
+    } catch (error) {
+      if (isEexist(error)) return false;
+      throw error;
     }
-    throw error;
+  } finally {
+    await unlink(staged).catch(() => undefined);
   }
 }
 
-async function acquireReapGuard(reapPath: string, nowMs: number): Promise<LockPayload | null> {
-  const reapPayload: LockPayload = {
-    pid: process.pid,
-    token: randomUUID(),
-    acquiredAt: new Date(nowMs).toISOString(),
-  };
-  if (await tryCreateLock(reapPath, reapPayload)) {
-    return reapPayload;
+async function releaseLock(lockPath: string, token: string): Promise<void> {
+  if ((await readLock(lockPath))?.token === token) {
+    await unlink(lockPath).catch(() => undefined);
   }
-  const existing = await readLockSnapshot(reapPath, nowMs);
-  if (existing !== null && existing.ageMs > REAP_LOCK_STALE_MS) {
-    await unlink(reapPath).catch(() => undefined);
-    if (await tryCreateLock(reapPath, reapPayload)) {
-      return reapPayload;
-    }
-  }
-  return null;
 }
 
 /**
- * Per-target exclusive file lock. Uses exclusive O_CREAT|O_EXCL creation,
- * serialized stale-lock reaping with token re-verification, and token-checked release.
+ * Per-target exclusive file lock. Automatic takeover requires a confirmed
+ * missing owner PID. A live or ambiguous PID is never reclaimed by age.
  */
 export async function acquireTargetLock(
   targetName: string,
   stateDir = defaultStateDir(),
-  staleMs = DEFAULT_STALE_LOCK_MS,
-  nowMs = Date.now(),
 ): Promise<TargetLock | null> {
-  const dir = stateDirectory(stateDir);
-  await mkdir(dir, { recursive: true });
+  await mkdir(stateDirectory(stateDir), { recursive: true });
   const lockPath = lockFilePath(targetName, stateDir);
-  const payload: LockPayload = {
-    pid: process.pid,
-    token: randomUUID(),
-    acquiredAt: new Date(nowMs).toISOString(),
-  };
-
-  // The stale threshold is an age heuristic. The reaper guard coordinates competing reclaimers.
+  const payload = newLockPayload();
   let acquired = await tryCreateLock(lockPath, payload);
   if (!acquired) {
-    const snapshot = await readLockSnapshot(lockPath, nowMs);
-    if (snapshot !== null && snapshot.ageMs > staleMs) {
+    const snapshot = await readLock(lockPath);
+    if (snapshot === null) {
+      acquired = await tryCreateLock(lockPath, payload);
+    } else if (snapshot !== undefined && ownerHasExited(snapshot.pid)) {
       const reapPath = `${lockPath}.reap`;
-      const reapGuard = await acquireReapGuard(reapPath, nowMs);
-      if (reapGuard !== null) {
+      const guard = newLockPayload();
+      // An abandoned guard requires operator inspection. Unlinking it from
+      // competing reclaimers could delete a newly installed guard.
+      if (await tryCreateLock(reapPath, guard)) {
         try {
-          const current = await readLockSnapshot(lockPath, nowMs);
-          if (current === null) {
+          const current = await readLock(lockPath);
+          if (current?.token === snapshot.token &&
+              current.pid === snapshot.pid && ownerHasExited(current.pid)) {
+            await unlink(lockPath).catch((error: unknown) => {
+              if (!isEnoent(error)) throw error;
+            });
             acquired = await tryCreateLock(lockPath, payload);
-          } else if (current.ageMs > staleMs && current.token === snapshot.token) {
-            await unlink(lockPath).catch(() => undefined);
+          } else if (current === null) {
             acquired = await tryCreateLock(lockPath, payload);
           }
         } finally {
-          try {
-            const raw = await readFile(reapPath, "utf8");
-            const parsed = JSON.parse(raw) as Partial<LockPayload>;
-            if (parsed.token === reapGuard.token) {
-              await unlink(reapPath).catch(() => undefined);
-            }
-          } catch {
-            // Already gone.
-          }
+          await releaseLock(reapPath, guard.token);
         }
       }
     }
   }
 
-  if (!acquired) {
-    return null;
-  }
+  if (!acquired) return null;
 
+  let releasing: Promise<void> | undefined;
   return {
-    async release(): Promise<void> {
-      try {
-        const raw = await readFile(lockPath, "utf8");
-        const parsed = JSON.parse(raw) as Partial<LockPayload>;
-        if (parsed.token === payload.token) {
-          await unlink(lockPath).catch(() => undefined);
-        }
-      } catch {
-        // Already released or replaced.
-      }
+    release() {
+      // Concurrent releases of one handle must not unlink a subsequent holder.
+      releasing ??= releaseLock(lockPath, payload.token);
+      return releasing;
     },
   };
 }
@@ -371,8 +343,7 @@ export async function setTargetPause(
     throw new RangeError("invalid pause TTL");
   }
 
-  // Age alone does not establish that an in-flight action has finished.
-  const lock = await acquireTargetLock(target, stateDir, Infinity);
+  const lock = await acquireTargetLock(target, stateDir);
   if (lock === null) {
     return { target, status: "busy" };
   }

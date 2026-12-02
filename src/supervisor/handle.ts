@@ -6,7 +6,7 @@ import {
   requireAuthorizedRestart,
 } from "../executor/executor.ts";
 import { appendIncident, defaultStateDir } from "../incidents/store.ts";
-import { probe, probeTimeoutMs } from "../monitor/probe.ts";
+import { probe } from "../monitor/probe.ts";
 import { deterministicRecoveryHandler } from "../recovery/deterministic.ts";
 import type {
   ActionEvent,
@@ -27,7 +27,6 @@ import { classifyEvent } from "./classifier.ts";
 import { routeIncident } from "./router.ts";
 import {
   acquireTargetLock,
-  DEFAULT_STALE_LOCK_MS,
   initialTargetState,
   loadTargetState,
   saveTargetState,
@@ -69,23 +68,6 @@ function resolveParentTargets(
     const parent = targetsByName.get(name);
     return parent === undefined ? [] : [parent];
   });
-}
-
-function computeStaleLockMs(target: TargetConfig, parents: readonly TargetConfig[]): number {
-  const targetProbeTimeoutMs = probeTimeoutMs(target.probe);
-  const recoveryTimeoutMs = target.recovery?.timeoutMs ?? 15_000;
-  const verifyAttempts = target.verification?.attempts ?? 5;
-  const verifyDelayMs = target.verification?.delayMs ?? 1000;
-  // Parent checks run sequentially under the lock. Reserve an extra second
-  // per check for bounded subprocess cleanup after timeouts.
-  const parentChecksMs = parents.reduce(
-    (total, parent) => total + probeTimeoutMs(parent.probe) + 1000,
-    0,
-  );
-  const maxRunMs =
-    targetProbeTimeoutMs + parentChecksMs + recoveryTimeoutMs +
-    verifyAttempts * (targetProbeTimeoutMs + verifyDelayMs) + 30_000;
-  return Math.max(DEFAULT_STALE_LOCK_MS, maxRunMs);
 }
 
 function compactClassification(classification: ReturnType<typeof classifyEvent>) {
@@ -162,9 +144,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
   };
   const lockStartMs = options.now?.() ?? Date.now();
   const parentTargets = resolveParentTargets(target, options.allTargets);
-  const staleLockMs = computeStaleLockMs(target, parentTargets);
-
-  const lock = persist ? await acquireTargetLock(target.name, stateDir, staleLockMs, lockStartMs) : null;
+  const lock = persist ? await acquireTargetLock(target.name, stateDir) : null;
   if (persist && lock === null) {
     const stoppedAt = new Date(lockStartMs).toISOString();
     const record: IncidentRecord = {
