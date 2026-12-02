@@ -839,3 +839,85 @@ test("CLI top-level error handler reports missing config and unknown flags with 
   assert.equal(unknownFlag.code, 1);
   assert.ok(unknownFlag.stderr.trim().length > 0);
 });
+
+test("CLI diagnose uses direct dependencies only when the target needs more evidence", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-diagnose-"));
+  const configPath = join(dir, "targets.json");
+  const stateDir = join(dir, "state");
+  const marker = join(dir, "write-ran");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const reads: string[] = [];
+  let verdict: "healthy" | "unhealthy" | "indeterminate" = "healthy";
+
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    reads.push(path);
+    if (path !== "/goal") {
+      res.writeHead(200).end();
+      return;
+    }
+    if (verdict === "unhealthy") {
+      res.writeHead(503).end();
+      return;
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(verdict === "healthy"
+      ? { ready: true }
+      : { padding: "x".repeat(66_000) }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  await writeFile(configPath, JSON.stringify({
+    targets: [
+      {
+        name: "Application",
+        probe: {
+          url: `${origin}/goal?token=private-test-token`,
+          jsonEquals: [{ path: ["ready"], equals: true }],
+        },
+        dependsOn: ["Relay"],
+        recovery: {
+          kind: "restart", allowed: true, executable: process.execPath,
+          args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+        },
+      },
+      { name: "Relay", probe: { url: `${origin}/relay` }, dependsOn: ["Upstream"] },
+      { name: "Upstream", probe: { url: `${origin}/upstream` } },
+    ],
+  }));
+  const args = ["diagnose", "--config", configPath, "--target", "Application"];
+
+  for (verdict of ["healthy", "unhealthy", "indeterminate"] as const) {
+    reads.length = 0;
+    const result = await runCli(args, env);
+    assert.equal(result.stderr, "");
+    assert.equal(result.code, verdict === "healthy" ? 0 : 1);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.verdict, verdict);
+    assert.equal(report.target, "Application");
+    assert.equal(report.observations[0].target, "Application");
+    if (verdict === "healthy") {
+      assert.deepEqual(reads, ["/goal"]);
+      assert.equal(report.stopReason, "goal-healthy");
+      assert.deepEqual(report.unobservedDependencies, ["Relay"]);
+    } else {
+      assert.deepEqual(reads, ["/goal", "/relay"]);
+      assert.equal(report.observations[1].target, "Relay");
+      assert.equal(report.observations[1].verdict, "healthy");
+      assert.equal(report.observations[1].reason, `target-${verdict}`);
+      assert.deepEqual(report.unobservedDependencies, []);
+    }
+    assert.doesNotMatch(result.stdout, /private-test-token|127\.0\.0\.1/);
+  }
+  const missing = await runCli(["diagnose", "--config", configPath], env);
+  assert.equal(missing.code, 2);
+  assert.match(missing.stderr, /missing --target/);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+  await assert.rejects(access(marker), { code: "ENOENT" });
+});
