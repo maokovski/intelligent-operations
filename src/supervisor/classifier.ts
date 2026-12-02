@@ -41,6 +41,7 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
   const confirmFailures = input.target.guardrails?.confirmFailures ?? 1;
   const maxAttempts = input.target.guardrails?.maxAttempts;
   const prunedAttempts = pruneAttempts(input.state.attemptTimestamps, nowMs, windowMs);
+  // A probe started during maintenance stays observe-only even if the pause expires mid-probe.
   const pausedUntil = activeDeadline(input.state.pausedUntil, input.probeStartedMs ?? nowMs);
 
   if (pausedUntil !== undefined) {
@@ -58,6 +59,7 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
   const cooldownUntil = activeDeadline(input.state.cooldownUntil, nowMs);
 
   if (input.probe.indeterminate === true) {
+    // Missing evidence preserves the failure streak and any guard from a prior action.
     return {
       decision: "indeterminate",
       reason: input.probe.error ?? "probe could not determine health",

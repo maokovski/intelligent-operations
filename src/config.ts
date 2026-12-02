@@ -24,6 +24,7 @@ const LAUNCHD_DOMAIN_RE = /^(gui\/\d+|user\/\d+|system)$/;
 const INTERFACE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DNS_HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
+// Check the full argv in both config loading and probe execution.
 export function isAllowedCommandProbe(argv: unknown): argv is [string, string] {
   return (
     Array.isArray(argv) &&
@@ -309,6 +310,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
       throw new Error(`${where}.recovery.allowed must be a boolean`);
     }
     const field = `${where}.recovery`;
+    // Old disabled entries can load safely because their shell commands are discarded.
     if (!recovery.allowed && (
       typeof recovery.command === "string" ||
       (recovery.executable === undefined && recovery.args === undefined)
@@ -433,6 +435,7 @@ export function validateConfig(value: unknown): Config {
     }
   }
 
+  // Only re-entering a node on the current path is a cycle. Parents may be shared.
   const visitState = new Map<string, "visiting" | "visited">();
   const visit = (name: string): void => {
     const state = visitState.get(name);

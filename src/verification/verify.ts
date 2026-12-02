@@ -51,6 +51,7 @@ export async function verifyRecovery(
       return { ok: true, attempts: observed.length, at: new Date().toISOString(), observed };
     }
     if (abortedBeforeProbe) {
+      // This probe was already the final bounded observation.
       return { ok: false, attempts: observed.length, at: new Date().toISOString(), observed };
     }
     if (isAborted(options.signal)) {

@@ -21,6 +21,7 @@ function appendBounded(buf: OutputBuffer, chunk: Buffer): boolean {
     buf.chunks.push(slice);
     buf.capturedBytes += slice.length;
   }
+  // Exceeding the limit invalidates observations that depend on complete output.
   return buf.totalBytes > MAX_STREAM_BYTES;
 }
 
@@ -246,6 +247,7 @@ export function parseLaunchctlPrint(
     };
   }
 
+  // Some launchctl output only supplies a PID. An explicit state takes precedence.
   const running =
     (state !== undefined && state.toLowerCase() === "running") ||
     (state === undefined && pid !== undefined && pid > 0);

@@ -55,8 +55,8 @@ export function createAlertRecord(
 }
 
 /**
- * Offline-first alert outbox: persists pending alerts locally as JSONL so
- * notifications survive network outages and can be flushed once channels recover.
+ * Persist pending alerts locally as JSONL so they survive network outages.
+ * Delivery and acknowledgement belong to a separate consumer.
  */
 export async function enqueueAlert(
   alert: AlertRecord,
