@@ -63,6 +63,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 `watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态，可通过 `status` 查看最后探测时间。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
 
+查询实际正在巡检的目标时，使用与守护进程相同的 `IOA_STATE_DIR` 运行 `node src/cli.ts status --runtime`。输出包含启动时加载的绝对配置路径、启动及最近心跳时间、实际巡检的目标与恢复授权。状态为 `running`、`stopped` 或 `unknown`。它反映巡检进程状态，单个目标的健康证据见 `status --config <path>`。后者显示本次读取的磁盘配置并按目标名关联状态，适合检查待部署配置。
+
 ## 文档
 
 - [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md)

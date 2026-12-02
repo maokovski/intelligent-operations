@@ -1,7 +1,9 @@
 import { parseArgs } from "node:util";
+import { resolve } from "node:path";
 import { loadConfig } from "./config.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
+import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts";
 import { watchTargets } from "./monitor/watcher.ts";
 import { activeDeadline } from "./supervisor/classifier.ts";
 import { handleTarget } from "./supervisor/handle.ts";
@@ -18,6 +20,7 @@ Usage:
   node src/cli.ts handle    --config <path> --target <name>
   node src/cli.ts watch     --config <path> [--target <name>] [--all-records]
   node src/cli.ts status    --config <path> [--target <name>]
+  node src/cli.ts status    --runtime
   node src/cli.ts pause     --config <path> --target <name> [--ttl <duration>]
   node src/cli.ts resume    --config <path> --target <name>
   node src/cli.ts incidents [--target <name>] [--limit <n>]
@@ -29,7 +32,7 @@ Commands:
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
              exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
-  status     Inspect persisted guardrails, maintenance, and pending alerts.
+  status     Inspect persisted state, or use --runtime for live watch configuration.
   pause      Pause automated actions for one target; exit 3 if busy (retry).
   resume     Clear the maintenance pause; exit 3 if busy (retry).
   incidents  Inspect recent incident records (newest first).
@@ -39,6 +42,7 @@ Options:
   -t, --target <name>   Target name filter
       --probe           Run one read-only probe per selected target during validate
       --all-records     Emit every watch cycle to stdout, including healthy heartbeats
+      --runtime         Read watch startup configuration from IOA_STATE_DIR
   -n, --limit <n>       Maximum incident records to show (1-500, default: 20)
       --ttl <duration>  Pause duration in whole minutes or hours (default: 30m, max: 2h)
   -h, --help            Show this help
@@ -89,6 +93,7 @@ async function main(argv: string[]): Promise<number> {
       target: { type: "string", short: "t" },
       probe: { type: "boolean" },
       "all-records": { type: "boolean" },
+      runtime: { type: "boolean" },
       limit: { type: "string", short: "n" },
       ttl: { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -109,6 +114,17 @@ async function main(argv: string[]): Promise<number> {
   if (values["all-records"] === true && command !== "watch") {
     process.stderr.write("--all-records requires watch\n");
     return 2;
+  }
+
+  if (values.runtime === true) {
+    if (command !== "status" || values.config !== undefined || values.target !== undefined) {
+      process.stderr.write("--runtime requires status without --config or --target\n");
+      return 2;
+    }
+    const stateDir = defaultStateDir();
+    const runtime = await readWatchRuntime(stateDir);
+    process.stdout.write(`${JSON.stringify({ stateDir, ...runtime }, null, 2)}\n`);
+    return 0;
   }
 
   if (command === "incidents") {
@@ -262,6 +278,7 @@ async function main(argv: string[]): Promise<number> {
       `${JSON.stringify(
         {
           stateDir,
+          configPath: resolve(configPath),
           targets,
           pendingAlerts: { count: alerts.length, items: alerts },
         },
@@ -286,7 +303,14 @@ async function main(argv: string[]): Promise<number> {
     const onSignal = () => controller.abort();
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
+    const reportRuntimeError = (error: unknown) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[watch:runtime] ${msg}\n`);
+    };
+    let stopRuntime: (() => Promise<void>) | undefined;
     try {
+      stopRuntime = await startWatchRuntime(defaultStateDir(), configPath, selected, reportRuntimeError)
+        .catch(reportRuntimeError) ?? undefined;
       const writeRecord = (record: IncidentRecord) => {
         process.stdout.write(`${JSON.stringify(record)}\n`);
       };
@@ -304,6 +328,7 @@ async function main(argv: string[]): Promise<number> {
       );
       return 0;
     } finally {
+      await stopRuntime?.().catch(reportRuntimeError);
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
     }

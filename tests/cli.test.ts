@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -33,6 +33,77 @@ async function runCli(
     };
   }
 }
+
+test("status --runtime shows the watch startup config across disk edits and process exit", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-runtime-"));
+  const configPath = join(dir, "targets.json");
+  const otherPath = join(dir, "other.json");
+  const stateDir = join(dir, "state");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const observed = {
+    name: "observed",
+    probe: { url: "http://sensitive-user:sensitive-pass@127.0.0.1:9/health?secret=x", intervalMs: 30_000 },
+    policy: { handler: "observe" },
+  };
+  const excluded = { name: "excluded", probe: { url: "http://127.0.0.1:9" } };
+  const targets = [observed, excluded];
+  await writeFile(configPath, JSON.stringify({ targets }));
+  const inspect = () => runCli(["status", "--runtime"], env);
+  const initial = await inspect();
+  assert.equal(initial.code, 0);
+  assert.equal(JSON.parse(initial.stdout).status, "unknown");
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+  assert.equal((await runCli(["status", "--runtime", "-c", configPath], env)).code, 2);
+
+  const child = spawn(process.execPath, [cliPath, "watch", "-c", configPath, "-t", "observed"], {
+    env,
+    stdio: "ignore",
+  });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await waitFor(async () => JSON.parse((await inspect()).stdout).status === "running");
+  const expectedTargets = [{
+    target: "observed", probeKind: "http", intervalMs: 30_000, handler: "observe", authorized: false,
+  }];
+  const edited = { targets: [{
+    ...observed, probe: { ...observed.probe, intervalMs: 12_345 },
+  }, excluded] };
+  await Promise.all([
+    writeFile(configPath, JSON.stringify(edited)),
+    writeFile(otherPath, JSON.stringify(edited)),
+  ]);
+  const configured = await runCli(["status", "-c", otherPath], env);
+  assert.equal(configured.code, 0);
+  assert.equal(JSON.parse(configured.stdout).configPath, otherPath);
+  assert.equal(JSON.parse(configured.stdout).targets[0].intervalMs, 12_345);
+
+  const live = await inspect();
+  assert.equal(live.code, 0);
+  assert.doesNotMatch(live.stdout, /sensitive-user|sensitive-pass|secret=x/);
+  const runtime = JSON.parse(live.stdout);
+  assert.equal(runtime.status, "running");
+  assert.equal(runtime.watchers[0].configPath, configPath);
+  assert.equal(runtime.watchers[0].pid, child.pid);
+  assert.deepEqual(runtime.watchers[0].targets, expectedTargets);
+
+  const snapshotPath = join(stateDir, "watch", `${child.pid}.json`);
+  const raw = JSON.parse(await readFile(snapshotPath, "utf8"));
+  await writeFile(snapshotPath, JSON.stringify({ ...raw, lastHeartbeatAt: "2000-01-01T00:00:00Z" }));
+  assert.equal(JSON.parse((await inspect()).stdout).status, "unknown");
+
+  child.kill("SIGTERM");
+  assert.equal(await closed, 0);
+  const stopped = JSON.parse((await inspect()).stdout);
+  assert.equal(stopped.status, "stopped");
+  assert.equal(typeof stopped.watchers[0].stoppedAt, "string");
+  assert.deepEqual(stopped.watchers[0].targets, expectedTargets);
+  await assert.rejects(access(snapshotPath), { code: "ENOENT" });
+});
 
 test("CLI help, missing/unknown command, and option scope validation", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-opts-"));
