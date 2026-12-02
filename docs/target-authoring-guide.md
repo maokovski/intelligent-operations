@@ -47,7 +47,7 @@
 }
 ```
 
-`dependsOn` 填同一份配置中的目标名称。子目标探测失败时，IOA 会即时复测父目标。使用 `watch --target <name>` 单独巡检时，该目标的依赖仍可供复测。
+`dependsOn` 填同一份配置中的目标名称。子目标探测失败时，IOA 会即时复测父目标。使用 `watch --target <name>` 单独巡检时，该目标的依赖仍可供复测。示例将 TCP 端口和 HTTP 健康端点当作两种观测证据，日常配置可把子服务真正依赖的上游目标填进去。
 
 ## 试跑和部署
 
@@ -65,4 +65,4 @@ node src/cli.ts watch --config "$ioa_config"
 
 确认后可使用 [LaunchAgent 模板](../deploy/com.intelligent-operations.watch.plist.example)。填写 Node、CLI、配置文件和状态目录的绝对路径，提前创建日志目录。部署和查询使用相同的 `IOA_STATE_DIR`。更新配置后重启对应的 IOA 守护进程，运行中的实例在启动时读取配置。
 
-`status --config <path>` 按指定文件列出目标，并结合该状态目录中的巡检记录。查询线上部署时，先在 LaunchAgent 的启动参数里核对实际配置路径。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
+`status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。改过配置后，记录可能来自上次启动时的配置。查询线上部署时，先在 LaunchAgent 的启动参数里核对实际配置路径。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
