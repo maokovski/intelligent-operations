@@ -9,8 +9,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { runBoundedCommand, sanitizeSummary } from "../src/monitor/probe-adapters.ts";
-import { describeProbe, probe } from "../src/monitor/probe.ts";
-import type { TargetConfig } from "../src/types.ts";
+import { describeProbe, probe, readHttpEvidence, testHttpEvidence } from "../src/monitor/probe.ts";
+import type { HttpEvidence, TargetConfig } from "../src/types.ts";
 import { freePort } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
@@ -49,6 +49,46 @@ test("probe treats an unexpected status as unhealthy", async () => {
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("HTTP read evidence supports independent tests and rejects invalid unit inputs", async (t) => {
+  let requests = 0;
+  const server = http.createServer((_request, response) => {
+    requests += 1;
+    response.end('{"service":{"ready":true},"private":"response-only"}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const request = { url, timeoutMs: 1000 };
+  await assert.rejects(readHttpEvidence({ ...request, timeoutMs: 0 }), /timeoutMs/);
+  await assert.rejects(readHttpEvidence({ ...request, url: "http://" }), /url/);
+  await assert.rejects(readHttpEvidence({ ...request, method: "HEAD", readBodyForStatus: 200 }), /requires.*GET/);
+  assert.equal(requests, 0);
+
+  const evidence = await readHttpEvidence({ ...request, readBodyForStatus: 200 });
+  assert.equal(evidence.received, true);
+  assert.equal(evidence.status, 200);
+  assert.ok(evidence.received && evidence.body.state === "complete");
+  const conditions = { jsonEquals: [{ path: ["service", "ready"], equals: true }] };
+  const healthy = testHttpEvidence(evidence, conditions);
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.at, evidence.at);
+  assert.equal(healthy.latencyMs, evidence.latencyMs);
+  assert.equal(testHttpEvidence(evidence, { expectedStatus: 204 }).ok, false);
+  assert.doesNotMatch(JSON.stringify(healthy), /response-only|bytes/);
+  assert.equal(requests, 1);
+
+  assert.throws(() => testHttpEvidence(evidence, { expectedStatus: 900 }), /expectedStatus/);
+  assert.throws(() => testHttpEvidence(evidence, { jsonEquals: [{ path: [], equals: true }] }), /jsonEquals/);
+  assert.throws(() => testHttpEvidence({ ...evidence, at: "not a timestamp" }, conditions), /invalid HTTP evidence/);
+  assert.throws(() => testHttpEvidence({
+    ...evidence, body: { state: "complete", bytes: [] },
+  } as unknown as HttpEvidence, conditions), /invalid HTTP evidence/);
+
+  const headersOnly = await readHttpEvidence(request);
+  assert.ok(headersOnly.received && headersOnly.body.state === "not-requested");
+  assert.equal(testHttpEvidence(headersOnly, conditions).indeterminate, true);
 });
 
 test("HTTP JSON checks combine status and field equality without retaining response data", async (t) => {
@@ -98,7 +138,7 @@ test("HTTP JSON checks combine status and field equality without retaining respo
   assert.equal(oversized.indeterminate, true);
 });
 
-test("HTTP JSON checks bound a stalled body and distinguish cancellation from timeout", async (t) => {
+test("HTTP body timeout preserves status evidence and differs from cancellation", async (t) => {
   let started: (() => void) | undefined;
   const server = http.createServer((_request, response) => {
     response.writeHead(200);
@@ -116,6 +156,19 @@ test("HTTP JSON checks bound a stalled body and distinguish cancellation from ti
     probe: { url, timeoutMs: 350, jsonEquals: [{ path: ["ready"], equals: true }] },
   };
   assert.equal((await probe(targetFor(url))).ok, true);
+  const evidence = await readHttpEvidence({ url, timeoutMs: 350, readBodyForStatus: 200 });
+  assert.ok(evidence.received);
+  assert.equal(evidence.status, 200);
+  assert.equal(evidence.body.state, "failed");
+  assert.equal(testHttpEvidence(evidence, { expectedStatus: 200 }).ok, true);
+  assert.equal(testHttpEvidence(evidence, { expectedStatus: 204 }).ok, false);
+  const jsonEquals = [{ path: ["ready"], equals: true }];
+  const bodyCheck = testHttpEvidence(evidence, { jsonEquals });
+  assert.equal(bodyCheck.ok, false);
+  assert.equal(bodyCheck.status, 200);
+  assert.equal(bodyCheck.indeterminate, undefined);
+  assert.match(bodyCheck.error ?? "", /JSON response timed out/);
+
   const timedOut = await probe(target);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.status, 200);
@@ -173,6 +226,48 @@ test("composite probes evaluate the three-value truth table in either order and 
       }
     }
   }
+});
+
+test("composite probes keep HTTP evidence with its own check when checks finish out of order", { timeout: 5000 }, async () => {
+  let releasePrimary!: (response: Response) => void;
+  const primary = new Promise<Response>((resolve) => { releasePrimary = resolve; });
+  let markBackupRead!: () => void;
+  const backupRead = new Promise<void>((resolve) => { markBackupRead = resolve; });
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new TextEncoder().encode('{"ready":false,"private":"response-only"}'));
+      controller.close();
+      markBackupRead();
+    },
+  }, { highWaterMark: 0 });
+  const running = probe({
+    name: "redundant-api",
+    probe: {
+      kind: "composite",
+      mode: "any",
+      checks: [
+        { id: "primary", probe: { url: "http://localhost/primary", expectedStatus: 204 } },
+        {
+          id: "backup",
+          probe: { url: "http://localhost/backup?private=fixture", jsonEquals: [{ path: ["ready"], equals: true }] },
+        },
+      ],
+    },
+  }, {
+    fetchImpl: async (url) => new URL(String(url)).pathname === "/primary"
+      ? primary
+      : new Response(body, { status: 200 }),
+  });
+  await backupRead;
+  releasePrimary(new Response(null, { status: 204 }));
+
+  const event = await running;
+  assert.equal(event.ok, true);
+  assert.deepEqual(event.composite?.checks.map(({ id, status, verdict }) => ({ id, status, verdict })), [
+    { id: "primary", status: 204, verdict: "healthy" },
+    { id: "backup", status: 200, verdict: "unhealthy" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(event), /localhost|response-only|private=fixture/);
 });
 
 test("probe reports an error when nothing listens", async () => {
