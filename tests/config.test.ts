@@ -426,6 +426,48 @@ test("loads shipped config/targets.example.json and rejects missing or malformed
   await assert.rejects(loadConfig(badFile), /not valid JSON/);
 });
 
+test("reports unknown fields at their full path for each configuration branch", () => {
+  const url = "http://127.0.0.1:8080/health";
+  const target = { name: "service", probe: { url } };
+  const composite = {
+    kind: "composite", mode: "all",
+    checks: [{ id: "a", probe: { url } }, { id: "b", probe: { url } }],
+  };
+  const cases: [string, unknown][] = [
+    ["config.extra", { targets: [target], extra: true }],
+    ["targets[0].poll", { targets: [{ ...target, poll: true }] }],
+    ["targets[0].guardrails.confirmFailuers", { targets: [{ ...target, guardrails: { confirmFailuers: 3 } }] }],
+    ["targets[0].verification.delayMS", { targets: [{ ...target, verification: { delayMS: 500 } }] }],
+    ["targets[0].policy.escalateON", { targets: [{ ...target, policy: { escalateON: [] } }] }],
+    ["targets[0].recovery.arg", { targets: [{ ...target, recovery: { kind: "restart", allowed: false, command: "legacy", arg: [] } }] }],
+    ["targets[0].probe.mode", { targets: [{ ...target, probe: { url, mode: "all" } }] }],
+    ["targets[0].probe.checks[0].reference", { targets: [{ ...target, probe: {
+      ...composite, checks: [{ ...composite.checks[0], reference: true }, composite.checks[1]],
+    } }] }],
+    ["targets[0].probe.checks[1].probe.expectedStats", { targets: [{ ...target, probe: {
+      ...composite, checks: [composite.checks[0], { id: "b", probe: { url, expectedStats: 200 } }],
+    } }] }],
+    ["targets[0].probe.jsonEquals[0].equal", { targets: [{ ...target, probe: { url, jsonEquals: [{ path: ["ok"], equal: true }] } }] }],
+    ['targets[0].probe["unexpected.key"]', { targets: [{ ...target, probe: { url, "unexpected.key": true } }] }],
+  ];
+  for (const [path, config] of cases) {
+    assert.throws(() => validateConfig(config), { message: `${path} is an unknown field` });
+  }
+
+  for (const [extra, probe] of [
+    ["port", { url, port: 8080 }],
+    ["expectedStatus", { kind: "tcp", host: "localhost", port: 8080, expectedStatus: 200 }],
+    ["hostname", { kind: "launchd", label: "com.example.fixture", hostname: "localhost" }],
+    ["requireRunning", { kind: "interface", interface: "en0", requireRunning: true }],
+    ["requireIpv4", { kind: "dns", hostname: "localhost", requireIpv4: true }],
+    ["expectedStatus", { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], expectedStatus: 200 }],
+    ["timeoutMs", { ...composite, timeoutMs: 3000 }],
+  ]) {
+    assert.throws(() => validateConfig({ targets: [{ name: "service", probe }] }),
+      { message: `targets[0].probe.${extra} is an unknown field` });
+  }
+});
+
 test("rejects top-level, target, probe, recovery, dependsOn, and verification validation errors", () => {
   for (const badConfig of [null, "bad", [], { targets: "nope" }]) {
     assert.throws(() => validateConfig(badConfig), /config\.targets must be an array/);
@@ -510,6 +552,7 @@ test("rejects top-level, target, probe, recovery, dependsOn, and verification va
     "bad",
     { kind: "shell", allowed: false },
     { kind: "restart", allowed: "yes" },
+    { kind: "restart", allowed: false, command: null },
     { kind: "restart", allowed: false, executable: "relative", args: [] },
   ]) {
     assert.throws(() =>

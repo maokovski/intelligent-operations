@@ -34,6 +34,41 @@ async function runCli(
   }
 }
 
+test("CLI validate and watch reject the same unknown field before creating state", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-config-fields-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "targets.json");
+  const stateDir = join(dir, "state-root");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const probe = { url: "http://127.0.0.1:9/health" };
+  await writeFile(configPath, JSON.stringify({
+    targets: [{ name: "fixture", probe, guardrails: { confirmFailuers: 3 } }],
+  }));
+  const results = await Promise.all([
+    runCli(["validate", "-c", configPath, "--probe"], env),
+    runCli(["watch", "-c", configPath], env),
+  ]);
+  const rejected = {
+    code: 1, stdout: "", stderr: "targets[0].guardrails.confirmFailuers is an unknown field\n",
+  };
+  assert.deepEqual(results, [rejected, rejected]);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+
+  const absentExecutable = join(dir, "restart-on-another-host");
+  await writeFile(configPath, JSON.stringify({
+    targets: [
+      { name: "legacy", probe, recovery: { kind: "restart", allowed: false, command: "legacy" } },
+      { name: "portable", probe, recovery: { kind: "restart", allowed: true, executable: absentExecutable, args: [] } },
+    ],
+  }));
+  const accepted = await runCli(["validate", "-c", configPath], env);
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.deepEqual(JSON.parse(accepted.stdout).targets.map(
+    ({ probeKind, authorized }: { probeKind: string; authorized: boolean }) => [probeKind, authorized],
+  ), [["http", false], ["http", true]]);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+});
+
 test("CLI status distinguishes missing, corrupt, and unreadable state without permitting recovery", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-state-read-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

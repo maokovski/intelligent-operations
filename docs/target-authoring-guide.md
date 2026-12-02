@@ -109,6 +109,8 @@ node src/cli.ts watch --config "$ioa_config"
 
 `validate` 检查结构和依赖。`--probe` 再按配置试探一次每个目标，探测不健康或无法判定时退出码为 1，仍会输出各目标结果。仅想试跑一个目标时，可加 `--target <name>`。
 
+`validate`、`watch` 和 `deploy` 会拒绝未知字段，并报告字段路径，例如 `targets[0].guardrails.confirmFailuers`。省略 `probe.kind` 的旧 HTTP 配置仍可读取。旧恢复配置的字符串 `command` 仅在 `allowed: false` 时兼容，读取后会丢弃。默认校验检查恢复命令的结构，执行文件是否存在以目标机为准。
+
 ## 从另一台机器检查远程可达性
 
 本机 `launchd` 探针可以确认指定服务在运行。要验证另一台机器是否能经私网连接 SSH 端口，需在那台机器上另跑 TCP 探针。TCP 成功只证明这次连接握手成功。SSH 主机指纹和登录应独立验证。
