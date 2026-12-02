@@ -9,7 +9,7 @@ import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts"
 import { watchTargets } from "./monitor/watcher.ts";
 import { activeDeadline } from "./supervisor/classifier.ts";
 import { handleTarget } from "./supervisor/handle.ts";
-import { DEFAULT_PAUSE_MS, MAX_PAUSE_MS, readTargetState, setTargetPause } from "./supervisor/state.ts";
+import { DEFAULT_PAUSE_MS, MAX_PAUSE_MS, readTargetLockStatus, readTargetState, setTargetPause } from "./supervisor/state.ts";
 import type { IncidentRecord, TargetConfig } from "./types.ts";
 import { readPendingAlerts } from "./verification/notifier.ts";
 
@@ -272,7 +272,10 @@ async function main(argv: string[]): Promise<number> {
     const nowMs = Date.now();
     const targets = [];
     for (const target of selected) {
-      const result = await readTargetState(target.name, stateDir);
+      const [result, lockStatus] = await Promise.all([
+        readTargetState(target.name, stateDir),
+        readTargetLockStatus(target.name, stateDir),
+      ]);
       const state = result.status === "available" ? result.state : undefined;
       const missing = result.status === "missing";
       const probeKind = target.probe.kind ?? "http";
@@ -292,6 +295,7 @@ async function main(argv: string[]): Promise<number> {
           handler: target.policy?.handler ?? "deterministic",
         },
         stateStatus: result.status,
+        lockStatus,
         lifecycle: state?.lifecycle ?? (missing ? "idle" : null),
         consecutiveFailures: state?.consecutiveFailures ?? (missing ? 0 : null),
         openIncidentId: state?.openIncidentId ?? null,

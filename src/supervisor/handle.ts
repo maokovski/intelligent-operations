@@ -29,6 +29,7 @@ import {
   acquireTargetLock,
   initialTargetState,
   loadTargetState,
+  readTargetLockStatus,
   saveTargetState,
 } from "./state.ts";
 
@@ -40,6 +41,7 @@ export type HandleOptions = {
   probeImpl?: ProbeFn;
   persist?: boolean;
   recordHealthyHeartbeat?: boolean;
+  recordLockContention?: boolean;
   onIncident?: (record: IncidentRecord) => void;
   executor?: ActionExecutor;
   recoveryHandler?: RecoveryHandler;
@@ -146,6 +148,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
   const parentTargets = resolveParentTargets(target, options.allTargets);
   const lock = persist ? await acquireTargetLock(target.name, stateDir) : null;
   if (persist && lock === null) {
+    const lockStatus = await readTargetLockStatus(target.name, stateDir);
     const stoppedAt = new Date(lockStartMs).toISOString();
     const record: IncidentRecord = {
       id: randomUUID(),
@@ -153,9 +156,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       startedAt: stoppedAt,
       endedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
       outcome: "stopped",
-      evidence: { reason: "target recovery already in progress" },
+      evidence: {
+        reason: lockStatus === "held"
+          ? "target recovery already in progress"
+          : `could not acquire target lock (current lock status: ${lockStatus})`,
+      },
     };
-    await writeIncident(record);
+    // Periodic lock misses are visible in status and opt-in cycle output.
+    if (options.recordLockContention !== false) await writeIncident(record);
     return record;
   }
 
