@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { ActionNotPermittedError } from "../src/executor/executor.ts";
 import { probe } from "../src/monitor/probe.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
@@ -718,6 +719,128 @@ test("a closure write or outbox failure preserves the incident and guard for ret
   assert.equal((await run()).outcome, "resolved_externally");
   assert.deepEqual(await readPendingAlerts(stateDir), []);
   assert.equal((await run()).outcome, "healthy");
+});
+
+async function crashAfterAlertWrite(stateDir: string, target: TargetConfig, operation: "enqueue" | "resolve") {
+  const handleUrl = new URL("../src/supervisor/handle.ts", import.meta.url).href;
+  const notifierUrl = new URL("../src/verification/notifier.ts", import.meta.url).href;
+  const script = `
+    import { handleTarget } from ${JSON.stringify(handleUrl)};
+    import { createFileAlertNotifier } from ${JSON.stringify(notifierUrl)};
+    const [stateDir, operation] = process.argv.slice(1);
+    const file = createFileAlertNotifier(stateDir);
+    await handleTarget(${JSON.stringify(target)}, {
+      stateDir,
+      probeImpl: async () => ({ ok: operation === "resolve", at: new Date().toISOString(), latencyMs: 0 }),
+      notifier: {
+        ...file,
+        async [operation](...args) {
+          await file[operation](...args);
+          process.exit(99);
+        },
+      },
+    });
+  `;
+  await assert.rejects(
+    promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, stateDir, operation]),
+    { code: 99 },
+  );
+}
+
+test("a crash after the first enqueue leaves an incident the next healthy probe can reconcile", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-enqueue-crash-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const target: TargetConfig = { name: "enqueue-crash", probe: { url: "http://127.0.0.1:9" } };
+  await crashAfterAlertWrite(stateDir, target, "enqueue");
+  const pending = await readPendingAlerts(stateDir);
+  assert.equal(pending.length, 1);
+  const state = await loadTargetState(target.name, stateDir);
+  assert.equal(state.openIncidentId, pending[0]?.incidentId);
+  assert.equal(state.lastAlertedIncidentId, undefined);
+  const closure = await handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: true, at: new Date().toISOString(), latencyMs: 0 }),
+  });
+  assert.equal(closure.outcome, "resolved_externally");
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+});
+
+test("a crash after reconciliation does not suppress a relapse alert", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-closure-crash-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const target: TargetConfig = { name: "closure-crash", probe: { url: "http://127.0.0.1:9" } };
+  const fail = () => handleTarget(target, {
+    stateDir,
+    probeImpl: async () => ({ ok: false, at: new Date().toISOString(), latencyMs: 0 }),
+  });
+  const original = await fail();
+  const firstAlert = (await readPendingAlerts(stateDir))[0];
+  assert.equal(firstAlert?.incidentId, original.id);
+  await crashAfterAlertWrite(stateDir, target, "resolve");
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
+  assert.equal((await loadTargetState(target.name, stateDir)).openIncidentId, original.id);
+  const relapse = await fail();
+  assert.equal(relapse.outcome, "escalated");
+  const pending = await readPendingAlerts(stateDir);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.id, relapse.evidence.alertId);
+  assert.notEqual(pending[0]?.id, firstAlert?.id);
+});
+
+test("recovery cooldown survives a failed reconciliation and a later healthy probe", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-closure-cooldown-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let now = Date.parse("2026-12-02T01:00:00.000Z");
+  const target: TargetConfig = {
+    name: "closure-cooldown",
+    probe: { url: "http://127.0.0.1:9" },
+    guardrails: { cooldownMs: 60_000 },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+  const at = () => new Date(now).toISOString();
+  const original = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => ({ ok: false, at: at(), latencyMs: 0 }),
+  });
+  const outbox = join(stateDir, "alerts", "outbox.json");
+  const outboxBefore = await readFile(outbox, "utf8");
+  await writeFile(outbox, "invalid snapshot");
+  let actions = 0;
+  const recoveryTarget: TargetConfig = {
+    ...target,
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+  };
+  const run = (...health: boolean[]) => handleTarget(recoveryTarget, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => {
+      const ok = health.shift();
+      assert.notEqual(ok, undefined, "unexpected probe");
+      return { ok: ok === true, at: at(), latencyMs: 0 };
+    },
+    executor: {
+      execute: async () => {
+        actions += 1;
+        return {
+          ok: true, exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 0, at: at(), uncertain: false,
+        };
+      },
+    },
+  });
+  await assert.rejects(run(false, true), /invalid alerts\/outbox.json/);
+  assert.equal(actions, 1);
+  const checkpoint = await loadTargetState(target.name, stateDir);
+  assert.equal(checkpoint.openIncidentId, original.id);
+  assert.equal(checkpoint.lastUnknownAt, at());
+  assert.deepEqual(checkpoint.attemptTimestamps, [at()]);
+  assert.equal(checkpoint.cooldownUntil, new Date(now + 60_000).toISOString());
+  await writeFile(outbox, outboxBefore);
+  now += 1_000;
+  assert.equal((await run(true)).outcome, "resolved_externally");
+  now += 1_000;
+  assert.equal((await run(false)).evidence.classification?.decision, "cooldown");
+  assert.equal(actions, 1);
 });
 
 test("healthy post-action evidence reconciles an open incident even when the action was skipped", async (t) => {

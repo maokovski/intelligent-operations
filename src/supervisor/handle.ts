@@ -191,7 +191,11 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
 
-    const finish = async (nextState: TargetState, recordIncident = true): Promise<IncidentRecord> => {
+    const finish = async (
+      nextState: TargetState,
+      recordIncident = true,
+      closureGuardAt = state.lastUnknownAt,
+    ): Promise<IncidentRecord> => {
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
       const alertIncidentId = nextState.openIncidentId ?? state.openIncidentId ?? record.id;
       const notifier = options.notifier ?? (persist ? createFileAlertNotifier(stateDir) : undefined);
@@ -207,6 +211,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
                 ? { lastAlertedOutcome: state.lastAlertedOutcome }
                 : {}),
             };
+      if (persist) {
+        if (initialProbe.composite !== undefined) {
+          stateToSave = { ...stateToSave, lastCompositeProbe: initialProbe.composite };
+        } else if (stateToSave.lastCompositeProbe !== undefined) {
+          const { lastCompositeProbe: _previous, ...withoutComposite } = stateToSave;
+          stateToSave = withoutComposite;
+        }
+      }
       let alertError: unknown;
 
       if (
@@ -218,6 +230,11 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
           priority: record.evidence.route?.priority ?? target.policy?.priority ?? "P2",
           incidentId: alertIncidentId,
         });
+        if (persist && state.openIncidentId === undefined) {
+          // A crash during the first enqueue must leave an incident the next healthy probe can close.
+          stateToSave = { ...stateToSave, openIncidentId: alertIncidentId };
+          await saveTargetState(stateToSave, stateDir);
+        }
         try {
           // Mark the alert as queued only after the outbox accepts it, so enqueue failure can be retried.
           await notifier.enqueue(alert);
@@ -233,15 +250,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
 
       if (persist) {
-        if (initialProbe.composite !== undefined) {
-          stateToSave = { ...stateToSave, lastCompositeProbe: initialProbe.composite };
-        } else if (stateToSave.lastCompositeProbe !== undefined) {
-          const { lastCompositeProbe: _previous, ...withoutComposite } = stateToSave;
-          stateToSave = withoutComposite;
-        }
         const resolvedIncidentId = record.evidence.resolvedIncidentId;
         if (resolvedIncidentId !== undefined) {
-          // Keep the incident open until both the audit and alert reconciliation succeed.
+          // Preserve recovery limits and permit a relapse alert even if reconciliation is interrupted.
+          await saveTargetState({
+            ...stateToSave,
+            openIncidentId: resolvedIncidentId,
+            ...(closureGuardAt !== undefined ? { lastUnknownAt: closureGuardAt } : {}),
+          }, stateDir);
           await appendIncident(record, stateDir);
           await notifier?.resolve?.(target.name, resolvedIncidentId);
         }
@@ -594,7 +610,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         lastOutcome,
         updatedAt: actionIso,
         ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-      });
+      }, true, actionAttempted ? preAttemptIso : state.lastUnknownAt);
     }
 
     // If every observation was inconclusive, block a blind retry of an action that may have run.
