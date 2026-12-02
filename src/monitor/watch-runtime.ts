@@ -35,7 +35,7 @@ function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
 }
 
-async function processStart(pid: number): Promise<string | null> {
+export async function readProcessStart(pid: number): Promise<string | null> {
   // A PID can be reused after a crash. Compare the process start time in a fixed locale.
   try {
     const { stdout } = await execFileAsync("/bin/ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart="], {
@@ -72,7 +72,7 @@ export async function startWatchRuntime(
   const snapshot: WatchSnapshot = {
     configPath: resolve(configPath),
     pid: process.pid,
-    processStartedAt: await processStart(process.pid),
+    processStartedAt: await readProcessStart(process.pid),
     startedAt,
     lastHeartbeatAt: startedAt,
     targets: targets.map((target) => ({
@@ -149,7 +149,7 @@ async function snapshotStatus(snapshot: WatchSnapshot): Promise<WatchStatus> {
     return errorCode(error) === "ESRCH" ? "stopped" : "unknown";
   }
 
-  const startedAt = await processStart(snapshot.pid);
+  const startedAt = await readProcessStart(snapshot.pid);
   if (startedAt === null || snapshot.processStartedAt === null) return "unknown";
   if (startedAt !== snapshot.processStartedAt) return "stopped";
   const age = Date.now() - Date.parse(snapshot.lastHeartbeatAt);

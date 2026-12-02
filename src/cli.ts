@@ -1,6 +1,8 @@
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 import { loadConfig } from "./config.ts";
+import { createLaunchAgentService } from "./deploy/launch-agent.ts";
+import { deployWatch } from "./deploy/watch.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
 import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts";
@@ -19,6 +21,7 @@ Usage:
   node src/cli.ts probe     --config <path> --target <name>
   node src/cli.ts handle    --config <path> --target <name>
   node src/cli.ts watch     --config <path> [--target <name>] [--all-records]
+  node src/cli.ts deploy    --config <path> [--probe]
   node src/cli.ts status    --config <path> [--target <name>]
   node src/cli.ts status    --runtime
   node src/cli.ts pause     --config <path> --target <name> [--ttl <duration>]
@@ -32,6 +35,7 @@ Commands:
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
              exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
+  deploy     Install or update the macOS watch service from a candidate config.
   status     Inspect persisted state, or use --runtime for live watch configuration.
   pause      Pause automated actions for one target; exit 3 if busy (retry).
   resume     Clear the maintenance pause; exit 3 if busy (retry).
@@ -40,7 +44,7 @@ Commands:
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
   -t, --target <name>   Target name filter
-      --probe           Run one read-only probe per selected target during validate
+      --probe           Run read-only preflight probes for validate or deploy
       --all-records     Emit every watch cycle to stdout, including healthy heartbeats
       --runtime         Read watch startup configuration from IOA_STATE_DIR
   -n, --limit <n>       Maximum incident records to show (1-500, default: 20)
@@ -140,6 +144,30 @@ async function main(argv: string[]): Promise<number> {
       `${JSON.stringify({ stateDir, count: incidents.length, incidents }, null, 2)}\n`,
     );
     return 0;
+  }
+
+  if (command === "deploy") {
+    if (values.config === undefined || values.target !== undefined) {
+      process.stderr.write("deploy requires --config and deploys all configured targets\n");
+      return 2;
+    }
+    const controller = new AbortController();
+    const onSignal = () => controller.abort();
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    try {
+      const result = await deployWatch({
+        configPath: values.config,
+        stateDir: defaultStateDir(),
+        probeTargets: values.probe,
+        signal: controller.signal,
+      }, createLaunchAgentService());
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    } finally {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    }
   }
 
   const configPath = values.config ?? "config/targets.json";
