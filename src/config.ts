@@ -341,6 +341,14 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
   }
 }
 
+function validateUnscheduledLeafProbe(probe: unknown, where: string): LeafProbeSettings {
+  if (isRecord(probe) && (probe.kind === "composite" || probe.intervalMs !== undefined)) {
+    throw new Error(`${where}.probe must be a leaf probe without intervalMs`);
+  }
+  const { intervalMs: _unused, ...leaf } = validateLeafProbe(probe, where);
+  return leaf;
+}
+
 function validateCompositeProbe(probe: Record<string, unknown>, where: string): CompositeProbeSettings {
   const field = `${where}.probe`;
   const { mode, checks, intervalMs } = probe;
@@ -363,11 +371,7 @@ function validateCompositeProbe(probe: Record<string, unknown>, where: string): 
       if (!isCompositeCheckId(check.id)) throw new Error(`${entry}.id must be a valid check ID`);
       if (ids.has(check.id)) throw new Error(`${entry} has duplicate check id: ${check.id}`);
       ids.add(check.id);
-      if (isRecord(check.probe) && (check.probe.kind === "composite" || check.probe.intervalMs !== undefined)) {
-        throw new Error(`${entry}.probe must be a leaf probe without intervalMs`);
-      }
-      const { intervalMs: _unused, ...leaf } = validateLeafProbe(check.probe, entry);
-      return { id: check.id, probe: leaf };
+      return { id: check.id, probe: validateUnscheduledLeafProbe(check.probe, entry) };
     }),
   };
 }
@@ -460,10 +464,15 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (!isRecord(verification)) {
       throw new Error(`${where}.verification must be an object`);
     }
-    rejectUnknownFields(verification, `${where}.verification`, ["attempts", "delayMs"]);
+    const field = `${where}.verification`;
+    rejectUnknownFields(verification, field, ["attempts", "delayMs", "probe"]);
+    if (composite && verification.probe !== undefined) {
+      throw new Error(`${field}.probe is unavailable for a read-only composite target`);
+    }
     target.verification = {
-      attempts: optionalInt(verification.attempts, `${where}.verification.attempts`, 20, 5),
-      delayMs: optionalInt(verification.delayMs, `${where}.verification.delayMs`, 10_000, 1000),
+      attempts: optionalInt(verification.attempts, `${field}.attempts`, 20, 5),
+      delayMs: optionalInt(verification.delayMs, `${field}.delayMs`, 10_000, 1000),
+      ...(verification.probe === undefined ? {} : { probe: validateUnscheduledLeafProbe(verification.probe, field) }),
     };
   }
 

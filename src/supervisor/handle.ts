@@ -348,6 +348,23 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     record.evidence.classification = compactClass;
 
     if (classification.decision === "healthy") {
+      const hasUnresolvedRecovery = state.openIncidentId !== undefined || state.lastUnknownAt !== undefined;
+      if (hasUnresolvedRecovery && target.verification?.probe !== undefined) {
+        // A weaker routine check must not clear an incident or uncertain action by itself.
+        const verification = await verifyRecovery(target, probeOnce, { signal: options.signal, singleAttempt: true });
+        record.evidence.verification = verification;
+        if (!verification.ok) {
+          record.outcome = "stopped";
+          record.evidence.reason = "recovery has not passed its configured verification";
+          return await finish({
+            ...state,
+            consecutiveFailures: classification.nextState.consecutiveFailures,
+            attemptTimestamps: classification.nextState.attemptTimestamps,
+            lastProbeAt: initialProbe.at,
+            updatedAt: nowIso,
+          });
+        }
+      }
       if (state.openIncidentId !== undefined) {
         record.outcome = "resolved_externally";
         record.evidence.resolvedIncidentId = state.openIncidentId;
@@ -568,6 +585,19 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         lastOutcome: "escalated",
         lastStartFailure: reason,
       }, state.lastStartFailure !== reason || state.openIncidentId !== openIncidentId);
+    }
+
+    if (resolvedAction.skipped === true && target.verification?.probe !== undefined) {
+      // A different check cannot establish recovery after a failed routine probe and no action.
+      record.outcome = "stopped";
+      record.evidence.reason = resolvedAction.error ?? "action cancelled before start";
+      return await finish({
+        ...classification.nextState,
+        lifecycle: "suspected",
+        openIncidentId,
+        lastOutcome: "stopped",
+        updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+      });
     }
 
     try {

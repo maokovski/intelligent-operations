@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
@@ -9,7 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { readRecentIncidents } from "../src/incidents/store.ts";
-import { initialTargetState, saveTargetState } from "../src/supervisor/state.ts";
+import { initialTargetState, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { IncidentRecord } from "../src/types.ts";
 import { createAlertRecord, enqueueAlert } from "../src/verification/notifier.ts";
 import { freePort, waitFor } from "./helpers.ts";
@@ -67,6 +68,122 @@ test("CLI validate and watch reject the same unknown field before creating state
     ({ probeKind, authorized }: { probeKind: string; authorized: boolean }) => [probeKind, authorized],
   ), [["http", false], ["http", true]]);
   await assert.rejects(access(stateDir), { code: "ENOENT" });
+});
+
+test("CLI verifies a real preauthorized action against business readiness and keeps unresolved incidents open", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-verification-"));
+  const marker = join(dir, "restart-ran");
+  const configPath = join(dir, "targets.json");
+  const observations: [string, boolean][] = [];
+  let readiness: "ready" | "pending" | "unknown" = "ready";
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://localhost").pathname;
+    const started = existsSync(marker);
+    observations.push([path, started]);
+    if (path === "/live") {
+      res.writeHead(started ? 200 : 503).end();
+    } else {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(readiness === "unknown"
+        ? { padding: "x".repeat(66_000) }
+        : { ready: readiness === "ready" }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await writeFile(configPath, JSON.stringify({
+    targets: [{
+      name: "service",
+      probe: { url: `${origin}/live` },
+      recovery: {
+        kind: "restart", allowed: true, executable: process.execPath,
+        args: ["-e", "require('node:fs').appendFileSync(process.argv[1], 'ran')", marker],
+      },
+      verification: {
+        attempts: 2, delayMs: 1,
+        probe: {
+          url: `${origin}/ready?token=verifier-fixture-value`,
+          timeoutMs: 1500, jsonEquals: [{ path: ["ready"], equals: true }],
+        },
+      },
+    }],
+  }));
+
+  const plan = await runCli(["validate", "-c", configPath]);
+  assert.equal(plan.code, 0, plan.stderr);
+  assert.deepEqual(JSON.parse(plan.stdout).targets[0].verificationPlan, {
+    probeKind: "http", timeoutMs: 1500, attempts: 2, delayMs: 1,
+  });
+  assert.doesNotMatch(plan.stdout, /verifier-fixture-value/);
+  assert.deepEqual(observations, []);
+
+  for (const [mode, outcome] of [
+    ["ready", "recovered"], ["pending", "escalated"], ["unknown", "unknown"],
+  ] as const) {
+    readiness = mode;
+    observations.length = 0;
+    await rm(marker, { force: true });
+    const stateDir = join(dir, mode);
+    const env = { ...process.env, IOA_STATE_DIR: stateDir };
+    const handle = () => runCli(["handle", "-c", configPath, "-t", "service"], env);
+    const result = await handle();
+    assert.equal(result.code, mode === "ready" ? 0 : 1, result.stderr);
+    const record = JSON.parse(result.stdout) as IncidentRecord;
+    assert.equal(record.outcome, outcome);
+    assert.equal(record.evidence.initialProbe?.status, 503);
+    assert.equal(record.evidence.action?.exitCode, 0);
+    assert.equal(record.evidence.verification?.ok, mode === "ready");
+    const expectedObservations = mode === "ready" ? 1 : 2;
+    assert.equal(record.evidence.verification?.attempts, expectedObservations);
+    assert.deepEqual(observations, [
+      ["/live", false], ...Array.from({ length: expectedObservations }, () => ["/ready", true]),
+    ]);
+
+    if (mode !== "ready") {
+      const before = await loadTargetState("service", stateDir);
+      assert.equal(before.openIncidentId, record.id);
+      assert.equal(before.lastUnknownAt !== undefined, mode === "unknown");
+
+      observations.length = 0;
+      readiness = "pending";
+      const stillOpen = await handle();
+      assert.equal(stillOpen.code, 0, stillOpen.stderr);
+      const stalled = JSON.parse(stillOpen.stdout) as IncidentRecord;
+      assert.equal(stalled.outcome, "stopped");
+      assert.equal(stalled.evidence.initialProbe?.ok, true);
+      assert.equal(stalled.evidence.verification?.ok, false);
+      assert.equal(stalled.evidence.action, undefined);
+      assert.deepEqual(observations, [["/live", true], ["/ready", true]]);
+      const after = await loadTargetState("service", stateDir);
+      assert.equal(after.openIncidentId, before.openIncidentId);
+      assert.equal(after.lastUnknownAt, before.lastUnknownAt);
+      assert.deepEqual(after.attemptTimestamps, before.attemptTimestamps);
+
+      readiness = "ready";
+      const closed = await handle();
+      assert.equal(closed.code, 0, closed.stderr);
+      const closure = JSON.parse(closed.stdout) as IncidentRecord;
+      assert.equal(closure.outcome, "resolved_externally");
+      assert.equal(closure.evidence.resolvedIncidentId, record.id);
+      assert.equal(closure.evidence.verification?.ok, true);
+      assert.equal((await loadTargetState("service", stateDir)).lastUnknownAt, undefined);
+    }
+
+    observations.length = 0;
+    const healthy = await handle();
+    assert.equal(healthy.code, 0, healthy.stderr);
+    const heartbeat = JSON.parse(healthy.stdout) as IncidentRecord;
+    assert.equal(heartbeat.outcome, "healthy");
+    assert.equal(heartbeat.evidence.verification, undefined);
+    assert.deepEqual(observations, [["/live", true]]);
+    assert.equal(await readFile(marker, "utf8"), "ran");
+  }
 });
 
 test("CLI status distinguishes missing, corrupt, and unreadable state without permitting recovery", async (t) => {
