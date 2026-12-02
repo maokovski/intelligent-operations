@@ -8,13 +8,23 @@ type DiagnosisReport = {
   readonly observations: ReadonlyArray<{
     readonly id: string;
     readonly verdict: ProbeVerdict;
-    readonly observedAt: string;
+    readonly source?: {
+      readonly requestId: string;
+      readonly observerId: string;
+      readonly checkId: string;
+      readonly targetId: string;
+      readonly observedAt: number;
+    };
   }>;
 };
 
 export type DiagnosisRecoveryRule = {
   readonly target: string;
-  readonly when: Readonly<Record<string, Exclude<ProbeVerdict, "indeterminate">>>;
+  readonly when: Readonly<Record<string, {
+    readonly verdict: Exclude<ProbeVerdict, "indeterminate">;
+    readonly observerId: string;
+    readonly targetId: string;
+  }>>;
 };
 
 type RecoveryResult =
@@ -32,7 +42,7 @@ const EVIDENCE_MAX_AGE_MS = 30_000;
 
 /**
  * Select at most one locally configured recovery from diagnosis findings. The
- * caller supplies trusted rules and framework-generated observations. Models
+ * caller supplies trusted rules and scope-bound, verified observations. Models
  * can suggest read checks. They do not provide these rules or the target config.
  * The supervisor then rechecks the target under its usual write guardrails.
  */
@@ -40,10 +50,10 @@ export async function evaluateDiagnosisRecovery(
   config: Config,
   rules: readonly DiagnosisRecoveryRule[],
   report: DiagnosisReport,
-  { stateDir, signal }: { stateDir: string; signal?: AbortSignal },
+  { requestId, stateDir, signal }: { requestId: string; stateDir: string; signal?: AbortSignal },
 ): Promise<RecoveryResult> {
   if (signal?.aborted) return { status: "stopped", reason: "cancelled" };
-  if (report.verdict !== "unhealthy" || report.stopReason !== "no-next-check") {
+  if (!requestId || report.verdict !== "unhealthy" || report.stopReason !== "no-next-check") {
     return { status: "stopped", reason: "diagnosis-incomplete" };
   }
 
@@ -54,13 +64,20 @@ export async function evaluateDiagnosisRecovery(
   }
   const rule = rules.find(({ when }) => {
     const conditions = Object.entries(when);
-    if (!conditions.some(([, verdict]) => verdict === "unhealthy")) return false;
-    return conditions.every(([id, verdict]) => {
+    if (!conditions.some(([, { verdict }]) => verdict === "unhealthy")) return false;
+    return conditions.every(([id, { verdict, observerId, targetId }]) => {
       const sample = observations.get(id);
       if (sample === undefined || (verdict !== "healthy" && verdict !== "unhealthy") || sample.verdict !== verdict) {
         return false;
       }
-      const age = now - Date.parse(sample.observedAt);
+      const source = sample.source;
+      if (source === undefined || source.requestId !== requestId || source.checkId !== id ||
+          source.observerId !== observerId || source.targetId !== targetId ||
+          !Number.isSafeInteger(source.observedAt)) return false;
+
+      // The source timestamp is retained by Logic. Its local processing time
+      // must never extend the life of a source observation.
+      const age = now - source.observedAt;
       return age >= 0 && age <= EVIDENCE_MAX_AGE_MS;
     });
   });

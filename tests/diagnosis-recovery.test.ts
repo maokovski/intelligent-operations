@@ -10,18 +10,27 @@ import { evaluateDiagnosisRecovery, type DiagnosisRecoveryRule } from "../src/di
 import { loadTargetState } from "../src/supervisor/state.ts";
 import type { Config, ProbeVerdict } from "../src/types.ts";
 
+const requestId = "fixture-request";
+
 const rule: DiagnosisRecoveryRule = {
   target: "fixture",
-  when: { "service-path": "unhealthy", "host-path": "healthy" },
+  when: {
+    "service-path": { verdict: "unhealthy", observerId: "peer", targetId: "fixture" },
+    "host-path": { verdict: "healthy", observerId: "local", targetId: "host" },
+  },
 };
 
-function report(serviceVerdict: ProbeVerdict = "unhealthy", at = new Date().toISOString()) {
+function report(serviceVerdict: ProbeVerdict = "unhealthy", at = Date.now()) {
+  const source = (observerId: string, checkId: string, targetId: string) =>
+    ({ requestId, observerId, checkId, targetId, observedAt: at });
   return {
     verdict: serviceVerdict,
     stopReason: "no-next-check",
     observations: [
-      { id: "service-path", verdict: serviceVerdict, observedAt: at },
-      { id: "host-path", verdict: "healthy" as const, observedAt: at },
+      { id: "service-path", verdict: serviceVerdict, observedAt: new Date().toISOString(),
+        source: source("peer", "service-path", "fixture") },
+      { id: "host-path", verdict: "healthy" as const, observedAt: new Date().toISOString(),
+        source: source("local", "host-path", "host") },
     ],
   };
 }
@@ -32,18 +41,27 @@ test("diagnosis does not hand off on unknown, cancelled, stale, missing or confl
   const stateDir = join(dir, "state");
   const config = { targets: [] };
   const assertStopped = async (input: ReturnType<typeof report>, reason: string) => {
-    assert.deepEqual(await evaluateDiagnosisRecovery(config, [rule], input, { stateDir }), { status: "stopped", reason });
+    assert.deepEqual(await evaluateDiagnosisRecovery(config, [rule], input, { requestId, stateDir }), { status: "stopped", reason });
   };
   await assertStopped(report("indeterminate"), "diagnosis-incomplete");
   await assertStopped({ ...report(), stopReason: "chooser-stopped" }, "diagnosis-incomplete");
-  await assertStopped(report("unhealthy", new Date(Date.now() - 60_000).toISOString()), "no-applicable-rule");
-  await assertStopped(report("unhealthy", new Date(Date.now() + 60_000).toISOString()), "no-applicable-rule");
+  await assertStopped(report("unhealthy", Date.now() - 60_000), "no-applicable-rule");
+  await assertStopped(report("unhealthy", Date.now() + 60_000), "no-applicable-rule");
   const samples = report();
   await assertStopped({ ...samples, observations: samples.observations.slice(0, 1) }, "no-applicable-rule");
   await assertStopped({ ...samples, observations: [...samples.observations, samples.observations[0]!] }, "diagnosis-incomplete");
+  const [peer, ...other] = samples.observations;
+  for (const source of [
+    { ...peer!.source, requestId: "another-request" },
+    { ...peer!.source, targetId: "another-target" },
+    { ...peer!.source, observerId: "another-observer" },
+    { ...peer!.source, checkId: "another-check" },
+  ]) {
+    await assertStopped({ ...samples, observations: [{ ...peer!, source }, ...other] }, "no-applicable-rule");
+  }
   const abort = new AbortController();
   abort.abort();
-  assert.deepEqual(await evaluateDiagnosisRecovery(config, [rule], report(), { stateDir, signal: abort.signal }),
+  assert.deepEqual(await evaluateDiagnosisRecovery(config, [rule], report(), { requestId, stateDir, signal: abort.signal }),
     { status: "stopped", reason: "cancelled" });
   assert.equal(existsSync(stateDir), false);
 });
@@ -66,12 +84,12 @@ test("recovery handoff honors observe authorization and cannot bypass a new heal
     },
     policy: { handler: "observe" },
   }] };
-  assert.deepEqual(await evaluateDiagnosisRecovery(config, [rule], report(), { stateDir }),
+  assert.deepEqual(await evaluateDiagnosisRecovery(config, [rule], report(), { requestId, stateDir }),
     { status: "stopped", reason: "target-not-authorized" });
   assert.equal(existsSync(stateDir), false);
 
   config.targets[0]!.policy = { handler: "deterministic" };
-  const outcome = await evaluateDiagnosisRecovery(config, [rule], report(), { stateDir });
+  const outcome = await evaluateDiagnosisRecovery(config, [rule], report(), { requestId, stateDir });
   assert.equal(outcome.status, "evaluated");
   if (outcome.status !== "evaluated") return;
   assert.equal(outcome.outcome, "healthy");
@@ -105,7 +123,7 @@ test("failed fresh probe runs at most one configured write, with outcome determi
     guardrails: { confirmFailures: 1, maxAttempts: 1 },
     verification: { attempts: 1, probe: { url: base + "/ready" } },
   }] };
-  const result = await evaluateDiagnosisRecovery(config, [rule, rule], report(), { stateDir });
+  const result = await evaluateDiagnosisRecovery(config, [rule, rule], report(), { requestId, stateDir });
   assert.equal(result.status, "evaluated");
   if (result.status !== "evaluated") return;
   assert.equal(result.outcome, "recovered");
@@ -114,7 +132,7 @@ test("failed fresh probe runs at most one configured write, with outcome determi
   assert.deepEqual(requests, ["/live", "/ready"]);
   assert.equal(await readFile(marker, "utf8"), "one\n");
 
-  const blocked = await evaluateDiagnosisRecovery(config, [rule], report(), { stateDir });
+  const blocked = await evaluateDiagnosisRecovery(config, [rule], report(), { requestId, stateDir });
   assert.equal(blocked.status, "evaluated");
   if (blocked.status !== "evaluated") return;
   assert.equal(blocked.action, "none");
@@ -122,7 +140,7 @@ test("failed fresh probe runs at most one configured write, with outcome determi
 
   ready = false;
   const failedDir = join(dir, "failed-state");
-  const failed = await evaluateDiagnosisRecovery(config, [rule], report(), { stateDir: failedDir });
+  const failed = await evaluateDiagnosisRecovery(config, [rule], report(), { requestId, stateDir: failedDir });
   assert.equal(failed.status, "evaluated");
   if (failed.status !== "evaluated") return;
   assert.equal(failed.action, "completed");
