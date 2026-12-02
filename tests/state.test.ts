@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import {
   listTargetStates,
   loadTargetState,
   MAX_PAUSE_MS,
+  readTargetLockStatus,
   saveTargetState,
   setTargetPause,
 } from "../src/supervisor/state.ts";
@@ -34,9 +35,11 @@ test("saves and loads target state safely including traversal-like target names"
 
 test("enforces mutual exclusion with per-target lock", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-lock-"));
+  assert.equal(await readTargetLockStatus("svc-a", stateDir), "unlocked");
   const lock1 = await acquireTargetLock("svc-a", stateDir);
   assert.ok(lock1 !== null);
 
+  assert.equal(await readTargetLockStatus("svc-a", stateDir), "held");
   const lock2 = await acquireTargetLock("svc-a", stateDir);
   assert.equal(lock2, null);
 
@@ -205,26 +208,41 @@ test("corrupt ownership, permission errors and an existing reaper guard stay bus
   for (const corrupt of ["{broken", JSON.stringify(record), JSON.stringify({ ...record, pid: 0 })]) {
     await writeFile(path, corrupt);
     await utimes(path, past, past);
+    assert.equal(await readTargetLockStatus("svc-reap", stateDir), "corrupt");
     assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
     assert.equal(await readFile(path, "utf8"), corrupt);
   }
   await writeFile(path, owner);
+  assert.equal(await readTargetLockStatus("svc-reap", stateDir), "orphaned");
   const realKill = process.kill;
   const killMock = t.mock.method(process, "kill", (candidate: number, signal?: number | NodeJS.Signals) => {
     if (candidate === pid && signal === 0) throw Object.assign(new Error("permission denied"), { code: "EPERM" });
     return realKill(candidate, signal);
   });
   try {
+    assert.equal(await readTargetLockStatus("svc-reap", stateDir), "permission_denied");
     assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
   } finally {
     killMock.mock.restore();
   }
 
   const guard = path + ".reap";
+  await writeFile(guard, JSON.stringify({ pid: process.pid, token: "live-guard", acquiredAt: past.toISOString() }));
+  assert.equal(await readTargetLockStatus("svc-reap", stateDir), "reaping");
   await writeFile(guard, JSON.stringify({ pid, token: "existing-guard", acquiredAt: past.toISOString() }));
   assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
+  assert.equal(await readTargetLockStatus("svc-reap", stateDir), "reap_blocked");
   assert.equal(await readFile(path, "utf8"), owner);
   assert.match(await readFile(guard, "utf8"), /existing-guard/);
+
+  await rm(guard);
+  await symlink(join(stateDir, "missing"), guard);
+  assert.equal(await readTargetLockStatus("svc-reap", stateDir), "reap_blocked");
+  assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
+  await rm(path);
+  await mkdir(path);
+  assert.equal(await readTargetLockStatus("svc-reap", stateDir), "unreadable");
+  assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
 });
 
 test("setTargetPause validates ttlMs bounds directly", async (t) => {

@@ -67,6 +67,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 `status --config <path>` 的 `stateStatus` 区分状态可读（`available`）、文件缺失（`missing`）、内容损坏（`corrupt`）和读取失败（`unreadable`）。损坏或读取失败的目标显示未知的生命周期、失败计数和维护状态，其余目标照常展示。
 
+同一输出中的 `lockStatus` 是查询时的只读快照。其值包括未持锁（`unlocked`）、当前 PID 存活（`held`）、所有者已退出且可尝试回收（`orphaned`）、正在回收（`reaping`）、回收被协调文件阻塞（`reap_blocked`）、所有者记录损坏（`corrupt`）、权限不足（`permission_denied`）、读取失败（`unreadable`）和无法确认进程状态（`owner_unknown`）。持续阻塞时可用 `status --config <path> -t <name>` 排查。常规 `watch` 遇到目标锁占用会跳过本轮，避免每轮写入重复的事故和默认输出。`watch --all-records` 仍会输出每轮结果，手动 `handle` 也会保留本次结果。
+
 ## 文档
 
 - [配置监控目标](./docs/target-authoring-guide.md)

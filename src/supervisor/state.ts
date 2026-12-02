@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { constants, link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isCompositeCheckId, isLeafProbeKind, MAX_COMPOSITE_CHECKS } from "../config.ts";
 import { defaultStateDir } from "../incidents/store.ts";
@@ -71,7 +71,7 @@ function isProbeVerdict(value: unknown): boolean {
   return value === "healthy" || value === "unhealthy" || value === "indeterminate";
 }
 
-function isObservationTime(value: unknown): boolean {
+function isObservationTime(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
@@ -217,31 +217,72 @@ export async function listTargetStates(stateDir = defaultStateDir()): Promise<Ta
   return states.sort((a, b) => a.target.localeCompare(b.target));
 }
 
-// A missing file can be acquired. Unreadable or invalid ownership must remain busy.
-async function readLock(lockPath: string): Promise<LockPayload | null | undefined> {
+type LockReadFailure = "unlocked" | "corrupt" | "permission_denied" | "unreadable";
+type LockRead = { status: "read"; payload: LockPayload } | { status: LockReadFailure };
+type OwnerStatus = "held" | "orphaned" | "permission_denied" | "owner_unknown";
+type TargetLockStatus = LockReadFailure | OwnerStatus | "reaping" | "reap_blocked";
+
+async function readLock(lockPath: string): Promise<LockRead> {
+  let raw: string;
   try {
-    const raw = await readFile(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<LockPayload> | null;
-    if (typeof parsed?.pid !== "number" || !Number.isInteger(parsed.pid) ||
-        parsed.pid <= 0 || parsed.pid > 0x7fff_ffff ||
-        typeof parsed.token !== "string" || parsed.token.length === 0 ||
-        typeof parsed.acquiredAt !== "string" || !Number.isFinite(Date.parse(parsed.acquiredAt))) {
-      return undefined;
+    // A misplaced symlink or special file must stay busy without trapping status in a read.
+    const file = await open(lockPath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      if (!(await file.stat()).isFile()) return { status: "unreadable" };
+      raw = await file.readFile("utf8");
+    } finally {
+      await file.close();
     }
-    return { pid: parsed.pid, token: parsed.token, acquiredAt: parsed.acquiredAt };
   } catch (error) {
-    return isEnoent(error) ? null : undefined;
+    if (isEnoent(error)) return { status: "unlocked" };
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "EACCES" || code === "EPERM") return { status: "permission_denied" };
+    return { status: "unreadable" };
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<LockPayload> | null;
+    if (typeof parsed?.pid === "number" && Number.isInteger(parsed.pid) &&
+        parsed.pid > 0 && parsed.pid <= 0x7fff_ffff &&
+        typeof parsed.token === "string" && parsed.token.length > 0 &&
+        isObservationTime(parsed.acquiredAt)) {
+      return { status: "read", payload: { pid: parsed.pid, token: parsed.token, acquiredAt: parsed.acquiredAt } };
+    }
+  } catch {
+    // Do not include the lock payload in diagnostics.
+  }
+  return { status: "corrupt" };
+}
+
+function checkOwner(pid: number): OwnerStatus {
+  try {
+    process.kill(pid, 0);
+    return "held";
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    // Only ESRCH proves PID absence. Possible PID reuse stays busy.
+    if (code === "ESRCH") return "orphaned";
+    if (code === "EPERM" || code === "EACCES") return "permission_denied";
+    return "owner_unknown";
   }
 }
 
-function ownerHasExited(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    // Only ESRCH proves the PID is absent. EPERM and possible PID reuse stay busy.
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
-  }
+/** Point-in-time diagnostic. Only an orphaned target lock needs a reaper. */
+export async function readTargetLockStatus(
+  targetName: string,
+  stateDir = defaultStateDir(),
+): Promise<TargetLockStatus> {
+  const lockPath = lockFilePath(targetName, stateDir);
+  const result = await readLock(lockPath);
+  if (result.status !== "read") return result.status;
+  const owner = checkOwner(result.payload.pid);
+  if (owner !== "orphaned") return owner;
+
+  const guard = await readLock(`${lockPath}.reap`);
+  if (guard.status === "unlocked") return "orphaned";
+  return guard.status === "read" && checkOwner(guard.payload.pid) === "held"
+    ? "reaping"
+    : "reap_blocked";
 }
 
 function newLockPayload(): LockPayload {
@@ -271,7 +312,8 @@ async function tryCreateLock(lockPath: string, payload: LockPayload): Promise<bo
 }
 
 async function releaseLock(lockPath: string, token: string): Promise<void> {
-  if ((await readLock(lockPath))?.token === token) {
+  const result = await readLock(lockPath);
+  if (result.status === "read" && result.payload.token === token) {
     await unlink(lockPath).catch(() => undefined);
   }
 }
@@ -290,9 +332,9 @@ export async function acquireTargetLock(
   let acquired = await tryCreateLock(lockPath, payload);
   if (!acquired) {
     const snapshot = await readLock(lockPath);
-    if (snapshot === null) {
+    if (snapshot.status === "unlocked") {
       acquired = await tryCreateLock(lockPath, payload);
-    } else if (snapshot !== undefined && ownerHasExited(snapshot.pid)) {
+    } else if (snapshot.status === "read" && checkOwner(snapshot.payload.pid) === "orphaned") {
       const reapPath = `${lockPath}.reap`;
       const guard = newLockPayload();
       // An abandoned guard requires operator inspection. Unlinking it from
@@ -300,13 +342,13 @@ export async function acquireTargetLock(
       if (await tryCreateLock(reapPath, guard)) {
         try {
           const current = await readLock(lockPath);
-          if (current?.token === snapshot.token &&
-              current.pid === snapshot.pid && ownerHasExited(current.pid)) {
+          if (current.status === "read" && current.payload.token === snapshot.payload.token &&
+              current.payload.pid === snapshot.payload.pid && checkOwner(current.payload.pid) === "orphaned") {
             await unlink(lockPath).catch((error: unknown) => {
               if (!isEnoent(error)) throw error;
             });
             acquired = await tryCreateLock(lockPath, payload);
-          } else if (current === null) {
+          } else if (current.status === "unlocked") {
             acquired = await tryCreateLock(lockPath, payload);
           }
         } finally {

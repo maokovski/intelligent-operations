@@ -66,6 +66,7 @@ export async function watchTargets(config: Config, options: WatchOptions = {}): 
           signal: options.signal,
           allTargets: options.allTargets ?? config.targets,
           recordHealthyHeartbeat: false,
+          recordLockContention: false,
           onIncident: options.onIncident,
         });
         // Per-cycle consumers still receive samples omitted from the incident ledger.
