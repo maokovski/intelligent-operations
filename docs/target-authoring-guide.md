@@ -109,6 +109,36 @@ node src/cli.ts watch --config "$ioa_config"
 
 `validate` 检查结构和依赖。`--probe` 再按配置试探一次每个目标，探测不健康或无法判定时退出码为 1，仍会输出各目标结果。仅想试跑一个目标时，可加 `--target <name>`。
 
+## 从另一台机器检查远程可达性
+
+本机 `launchd` 探针可以确认指定服务在运行。要验证另一台机器是否能经私网连接 SSH 端口，需在那台机器上另跑 TCP 探针。TCP 成功只证明这次连接握手成功。SSH 主机指纹和登录应独立验证。
+
+在观察机器上，把以下配置存到仓库外，并将示例域名换成已获准检查的远程主机的私网域名或地址。
+
+```json
+{
+  "targets": [{
+    "name": "peer-ssh-tcp",
+    "probe": { "kind": "tcp", "host": "mini.tailnet.example", "port": 22, "timeoutMs": 3000 },
+    "policy": { "handler": "observe" }
+  }]
+}
+```
+
+在观察机器的 IOA 仓库根目录运行。使用 `probe` 时只返回当次结果，使用 `handle` 可将只读判定和证据留在观察机自己的状态目录。
+
+```sh
+peer_config="$HOME/.config/ioa/peer-targets.json"
+export IOA_STATE_DIR="$(mktemp -d)"
+node src/cli.ts validate --config "$peer_config"
+node src/cli.ts handle --config "$peer_config" --target peer-ssh-tcp
+node src/cli.ts incidents --target peer-ssh-tcp
+```
+
+- 查看观察机记录的 `evidence.initialProbe`，将它与目标机的本机服务探测结果按时间对照。端口拒绝连接或超时说明这一次从该观察点连接失败，不能单凭它定位根因。
+- 观察机睡眠、离线或没有运行检查时，外部可达性没有新证据。历史记录仍可用于排查，本机服务结果也继续独立更新。`composite` 的子探针都由同一 IOA 进程执行，两台机器的结果需要分别查看。
+- 隔离验证时，可以在目标机临时启动一个只绑定回环地址的监听器。同端口的本机 TCP 检查应成功，另一台机器经私网地址检查应失败。用临时配置和状态目录保存两份证据，演练结束后停止临时监听器。
+
 ## 安装或更新 macOS 常驻巡检
 
 在目标 Mac 上准备 Node.js 24 或更新版本和一份 IOA 源码，再用普通登录用户运行下面的命令。首次安装和更新使用同一个入口。把端口、主机名、网卡名及服务标签改成目标机实际使用的值。
