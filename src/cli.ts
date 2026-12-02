@@ -27,7 +27,7 @@ Commands:
   list       Show configured targets and whether recovery is authorized.
   probe      Run one read-only health probe; exit 0 when healthy.
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
-             exit 0 on healthy/recovered/stopped, 1 on escalated/unknown.
+             exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
   status     Inspect persisted guardrails, maintenance, and pending alerts.
   pause      Pause automated actions for one target; exit 3 if busy (retry).

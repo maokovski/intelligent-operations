@@ -279,11 +279,14 @@ test("watch records transitions but leaves steady health out of the ledger and s
   healthy = false;
   await waitFor(async () => output().some((record) => record.outcome === "escalated"));
   healthy = true;
-  await waitFor(async () => output().filter((record) => record.outcome === "healthy").length === 2);
+  await waitFor(async () => output().some((record) => record.outcome === "resolved_externally"));
   const transition = (await loadTargetState(target, stateDir)).lastProbeAt;
   await waitFor(async () => (await loadTargetState(target, stateDir)).lastProbeAt !== transition);
   const ledger = await readRecentIncidents(stateDir);
-  assert.equal(ledger.filter((record) => record.outcome === "healthy").length, 2);
+  assert.equal(ledger.filter((record) => record.outcome === "healthy").length, 1);
+  const closure = ledger.find((record) => record.outcome === "resolved_externally");
+  assert.equal(closure?.evidence.initialProbe?.ok, true);
+  assert.ok(closure?.evidence.resolvedIncidentId);
   assert.ok(ledger.some((record) => record.outcome === "escalated"));
   assert.deepEqual(output().map((record) => record.id), ledger.toReversed().map((record) => record.id));
 });

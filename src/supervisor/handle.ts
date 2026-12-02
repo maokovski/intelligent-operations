@@ -215,7 +215,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
       const alertIncidentId = nextState.openIncidentId ?? state.openIncidentId ?? record.id;
       let stateToSave: TargetState =
-        record.outcome === "healthy" || record.outcome === "recovered"
+        record.outcome === "healthy" || record.outcome === "recovered" || record.outcome === "resolved_externally"
           ? nextState
           : {
               ...nextState,
@@ -252,8 +252,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
 
       if (persist) {
+        if (record.outcome === "resolved_externally") {
+          // Keep the incident open if writing its closure evidence fails.
+          await appendIncident(record, stateDir);
+        }
         await saveTargetState(stateToSave, stateDir);
-        if (recordIncident || record.evidence.alertId !== undefined || alertError !== undefined) {
+        if (record.outcome === "resolved_externally") {
+          options.onIncident?.(record);
+        } else if (recordIncident || record.evidence.alertId !== undefined || alertError !== undefined) {
           await writeIncident(record);
         }
       }
@@ -328,10 +334,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     record.evidence.classification = compactClass;
 
     if (classification.decision === "healthy") {
+      if (state.openIncidentId !== undefined) {
+        record.outcome = "resolved_externally";
+        record.evidence.resolvedIncidentId = state.openIncidentId;
+        return await finish({ ...classification.nextState, lastOutcome: "healthy" });
+      }
       record.outcome = "healthy";
       const recordHealthy = options.recordHealthyHeartbeat !== false ||
         state.lastOutcome !== "healthy" ||
-        state.openIncidentId !== undefined ||
         state.lastUnknownAt !== undefined ||
         state.consecutiveFailures > 0;
       return await finish({ ...classification.nextState, lastOutcome: "healthy" }, recordHealthy);
