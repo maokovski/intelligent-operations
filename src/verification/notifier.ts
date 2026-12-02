@@ -1,16 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { defaultStateDir } from "../incidents/store.ts";
+import { acquireTargetLock } from "../supervisor/state.ts";
 import type { AlertNotifier, AlertRecord, IncidentOutcome, IncidentRecord, Priority, Severity } from "../types.ts";
 
 const VALID_SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info"]);
 const VALID_PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
-const VALID_OUTCOMES = new Set<IncidentOutcome>(["healthy", "stopped", "recovered", "escalated", "unknown"]);
-
-function alertsFilePath(stateDir: string): string {
-  return join(stateDir, "alerts", "pending.jsonl");
-}
+const VALID_OUTCOMES = new Set<IncidentOutcome>([
+  "healthy", "stopped", "recovered", "resolved_externally", "escalated", "unknown",
+]);
+const LOCK_WAIT_MS = 5_000;
+const LOCK_RETRY_MS = 25;
 
 function isEnoent(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT";
@@ -33,7 +35,7 @@ function isValidAlertRecord(value: unknown): value is AlertRecord {
     VALID_OUTCOMES.has(candidate.outcome as IncidentOutcome) &&
     typeof candidate.reason === "string" &&
     typeof candidate.createdAt === "string" &&
-    candidate.status === "pending"
+    (candidate.status === "pending" || candidate.status === "resolved" || candidate.status === "sent")
   );
 }
 
@@ -54,26 +56,10 @@ export function createAlertRecord(
   };
 }
 
-/**
- * Persist pending alerts locally as JSONL so they survive network outages.
- * Delivery and acknowledgement belong to a separate consumer.
- */
-export async function enqueueAlert(
-  alert: AlertRecord,
-  stateDir = defaultStateDir(),
-): Promise<string> {
-  const dir = join(stateDir, "alerts");
-  await mkdir(dir, { recursive: true });
-  const file = alertsFilePath(stateDir);
-  await appendFile(file, `${JSON.stringify(alert)}\n`, { encoding: "utf8", mode: 0o600 });
-  return file;
-}
-
-export async function readPendingAlerts(stateDir = defaultStateDir()): Promise<AlertRecord[]> {
-  const file = alertsFilePath(stateDir);
+async function readLegacyAlerts(dir: string): Promise<AlertRecord[]> {
   let raw: string;
   try {
-    raw = await readFile(file, "utf8");
+    raw = await readFile(join(dir, "pending.jsonl"), "utf8");
   } catch (error) {
     if (isEnoent(error)) {
       return [];
@@ -89,20 +75,100 @@ export async function readPendingAlerts(stateDir = defaultStateDir()): Promise<A
     }
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      if (isValidAlertRecord(parsed)) {
+      if (isValidAlertRecord(parsed) && parsed.status === "pending") {
         alerts.push(parsed);
       }
     } catch {
-      // Ignore malformed/truncated lines when reading outbox.
+      // Preserve legacy tolerance for malformed or truncated JSONL lines.
     }
   }
   return alerts;
 }
 
-export function createFileAlertNotifier(stateDir = defaultStateDir()): AlertNotifier {
+async function readOutbox(dir: string): Promise<AlertRecord[]> {
+  let raw: string;
+  try {
+    raw = await readFile(join(dir, "outbox.json"), "utf8");
+  } catch (error) {
+    if (isEnoent(error)) return readLegacyAlerts(dir);
+    throw error;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("invalid alerts/outbox.json");
+  }
+  // Falling back after corruption could make resolved legacy alerts pending again.
+  if (!Array.isArray(parsed) || !parsed.every(isValidAlertRecord)) {
+    throw new Error("invalid alerts/outbox.json");
+  }
+  return parsed;
+}
+
+async function updateOutbox(
+  stateDir: string,
+  update: (alerts: AlertRecord[]) => boolean,
+): Promise<string> {
+  const dir = join(stateDir, "alerts");
+  // Keep the shared outbox lock separate from per-target recovery locks.
+  const deadline = performance.now() + LOCK_WAIT_MS;
+  let lock = await acquireTargetLock("outbox", dir);
+  while (lock === null && performance.now() < deadline) {
+    await sleep(LOCK_RETRY_MS);
+    lock = await acquireTargetLock("outbox", dir);
+  }
+  if (lock === null) throw new Error("alerts/outbox.json is locked");
+
+  const file = join(dir, "outbox.json");
+  try {
+    const alerts = await readOutbox(dir);
+    if (update(alerts)) {
+      const tmp = `${file}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmp, `${JSON.stringify(alerts)}\n`, { flag: "wx", mode: 0o600 });
+        await rename(tmp, file);
+      } finally {
+        await unlink(tmp).catch(() => undefined);
+      }
+    }
+    return file;
+  } finally {
+    await lock.release();
+  }
+}
+
+export async function enqueueAlert(alert: AlertRecord, stateDir = defaultStateDir()): Promise<string> {
+  if (!isValidAlertRecord(alert) || alert.status !== "pending") {
+    throw new Error("outbox enqueue requires a valid pending alert");
+  }
+  return updateOutbox(stateDir, (alerts) => {
+    alerts.push(alert);
+    return true;
+  });
+}
+
+export async function readPendingAlerts(stateDir = defaultStateDir()): Promise<AlertRecord[]> {
+  return (await readOutbox(join(stateDir, "alerts"))).filter((alert) => alert.status === "pending");
+}
+
+export function createFileAlertNotifier(stateDir = defaultStateDir()): Required<AlertNotifier> {
   return {
     enqueue(alert: AlertRecord): Promise<string> {
       return enqueueAlert(alert, stateDir);
+    },
+    async resolve(target, incidentId) {
+      await updateOutbox(stateDir, (alerts) => {
+        let changed = false;
+        for (const alert of alerts) {
+          if (alert.status === "pending" && alert.target === target && alert.incidentId === incidentId) {
+            alert.status = "resolved";
+            changed = true;
+          }
+        }
+        return changed;
+      });
     },
   };
 }

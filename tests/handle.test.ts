@@ -12,7 +12,7 @@ import { readRecentIncidents } from "../src/incidents/store.ts";
 import { handleTarget } from "../src/supervisor/handle.ts";
 import { initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { ActionEvent, TargetConfig } from "../src/types.ts";
-import { readPendingAlerts } from "../src/verification/notifier.ts";
+import { createAlertRecord, enqueueAlert, readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, httpHealthy, waitFor } from "./helpers.ts";
 
 const servicePath = fileURLToPath(new URL("./fixtures/service.mjs", import.meta.url));
@@ -658,6 +658,7 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   assert.equal(blocked.outcome, "unknown");
   assert.equal(blocked.evidence.classification?.decision, "unknown_guard");
   assert.equal(execCalls, 1);
+  assert.equal((await readPendingAlerts(stateDir))[0]?.incidentId, first.id);
 
   now += 1000;
   healthy = true;
@@ -668,6 +669,7 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   const resolvedState = await loadTargetState(target.name, stateDir);
   assert.equal(resolvedState.openIncidentId, undefined);
   assert.equal(resolvedState.lastUnknownAt, undefined);
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
 
   now += 1000;
   healthy = false;
@@ -676,17 +678,24 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   assert.equal(execCalls, 2);
 });
 
-test("a closure write failure leaves the incident and guard available for retry", async () => {
+test("a closure write or outbox failure preserves the incident and guard for retry", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-closure-write-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
   const now = Date.parse("2026-12-02T01:00:00Z");
   const at = new Date(now).toISOString();
   const target: TargetConfig = { name: "closure", probe: { url: "http://127.0.0.1:9" } };
+  const incidentId = "existing-incident";
   await saveTargetState({
     ...initialTargetState(target.name, at),
     lifecycle: "escalated",
-    openIncidentId: "existing-incident",
+    openIncidentId: incidentId,
     lastUnknownAt: at,
   }, stateDir);
+  const alert = createAlertRecord({
+    id: incidentId, target: target.name, startedAt: at, endedAt: at, outcome: "unknown", evidence: {},
+  }, { severity: "high", priority: "P1" });
+  const outbox = await enqueueAlert(alert, stateDir);
+  const outboxBefore = await readFile(outbox, "utf8");
   const blockedLedger = join(stateDir, "incidents", "2026-12-02.jsonl");
   await mkdir(blockedLedger, { recursive: true });
   const run = () => handleTarget(target, {
@@ -695,12 +704,56 @@ test("a closure write failure leaves the incident and guard available for retry"
     probeImpl: async () => ({ ok: true, at, latencyMs: 0 }),
   });
   await assert.rejects(run);
-  const preserved = await loadTargetState(target.name, stateDir);
-  assert.equal(preserved.openIncidentId, "existing-incident");
-  assert.equal(preserved.lastUnknownAt, at);
+  assert.deepEqual(await readPendingAlerts(stateDir), [alert]);
   await rmdir(blockedLedger);
+  await writeFile(outbox, "invalid snapshot");
+  await assert.rejects(run, /invalid alerts\/outbox.json/);
+  const preserved = await loadTargetState(target.name, stateDir);
+  assert.equal(preserved.openIncidentId, incidentId);
+  assert.equal(preserved.lastUnknownAt, at);
+  const closures = await readRecentIncidents(stateDir);
+  assert.equal(closures[0]?.outcome, "resolved_externally");
+  assert.equal(closures[0]?.evidence.resolvedIncidentId, incidentId);
+  await writeFile(outbox, outboxBefore);
   assert.equal((await run()).outcome, "resolved_externally");
+  assert.deepEqual(await readPendingAlerts(stateDir), []);
   assert.equal((await run()).outcome, "healthy");
+});
+
+test("healthy post-action evidence reconciles an open incident even when the action was skipped", async (t) => {
+  for (const skipped of [false, true]) {
+    const stateDir = await mkdtemp(join(tmpdir(), "ioa-closure-verify-"));
+    t.after(() => rm(stateDir, { recursive: true, force: true }));
+    const at = "2026-12-02T01:00:00.000Z";
+    const target: TargetConfig = {
+      name: "closure-verification",
+      probe: { url: "http://127.0.0.1:9" },
+      recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+      verification: { attempts: 1, delayMs: 1 },
+    };
+    const incidentId = "existing-incident";
+    await saveTargetState({ ...initialTargetState(target.name, at), openIncidentId: incidentId }, stateDir);
+    await enqueueAlert(createAlertRecord({
+      id: incidentId, target: target.name, startedAt: at, endedAt: at, outcome: "escalated", evidence: {},
+    }, { severity: "high", priority: "P1" }), stateDir);
+    let probeCalls = 0;
+    const record = await handleTarget(target, {
+      stateDir,
+      now: () => Date.parse(at),
+      probeImpl: async () => ({ ok: ++probeCalls === 2, at, latencyMs: 0 }),
+      executor: {
+        execute: async () => ({
+          ok: !skipped, exitCode: skipped ? null : 0, durationMs: 0,
+          stdout: "", stderr: "", signal: null, uncertain: false, skipped, at,
+        }),
+      },
+    });
+    assert.equal(record.outcome, skipped ? "resolved_externally" : "recovered");
+    assert.equal(record.evidence.resolvedIncidentId, incidentId);
+    assert.equal(record.evidence.verification?.ok, true);
+    assert.equal((await loadTargetState(target.name, stateDir)).openIncidentId, undefined);
+    assert.deepEqual(await readPendingAlerts(stateDir), []);
+  }
 });
 
 test("guardrails: enforces retry budget, expires old attempts, and does not charge skipped cancellations", async () => {
