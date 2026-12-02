@@ -138,7 +138,7 @@ test("HTTP JSON checks combine status and field equality without retaining respo
   assert.equal(oversized.indeterminate, true);
 });
 
-test("HTTP JSON checks bound a stalled body and distinguish cancellation from timeout", async (t) => {
+test("HTTP body timeout preserves status evidence and differs from cancellation", async (t) => {
   let started: (() => void) | undefined;
   const server = http.createServer((_request, response) => {
     response.writeHead(200);
@@ -156,6 +156,19 @@ test("HTTP JSON checks bound a stalled body and distinguish cancellation from ti
     probe: { url, timeoutMs: 350, jsonEquals: [{ path: ["ready"], equals: true }] },
   };
   assert.equal((await probe(targetFor(url))).ok, true);
+  const evidence = await readHttpEvidence({ url, timeoutMs: 350, readBodyForStatus: 200 });
+  assert.ok(evidence.received);
+  assert.equal(evidence.status, 200);
+  assert.equal(evidence.body.state, "failed");
+  assert.equal(testHttpEvidence(evidence, { expectedStatus: 200 }).ok, true);
+  assert.equal(testHttpEvidence(evidence, { expectedStatus: 204 }).ok, false);
+  const jsonEquals = [{ path: ["ready"], equals: true }];
+  const bodyCheck = testHttpEvidence(evidence, { jsonEquals });
+  assert.equal(bodyCheck.ok, false);
+  assert.equal(bodyCheck.status, 200);
+  assert.equal(bodyCheck.indeterminate, undefined);
+  assert.match(bodyCheck.error ?? "", /JSON response timed out/);
+
   const timedOut = await probe(target);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.status, 200);

@@ -162,13 +162,16 @@ export async function readHttpEvidence(
     }
     return { ...stamp(), received: true, status, body };
   } catch (error) {
-    const detail = status === undefined ? describeError(error)
-      : options.signal?.aborted ? "HTTP JSON response read cancelled"
-      : timeoutSignal.aborted ? "HTTP JSON response timed out"
-      : "HTTP JSON response could not be read";
     const unavailable = !options.signal?.aborted &&
       (timeoutSignal.aborted || networkFailure(error, ENDPOINT_FAILURES));
-    return { ...stamp(), received: false, status, unavailable, error: detail };
+    if (status === undefined) {
+      return { ...stamp(), received: false, unavailable, error: describeError(error) };
+    }
+    const detail = options.signal?.aborted ? "HTTP JSON response read cancelled"
+      : timeoutSignal.aborted ? "HTTP JSON response timed out"
+      : "HTTP JSON response could not be read";
+    // Once headers arrive, a body failure only affects checks that require the body.
+    return { ...stamp(), received: true, status, body: { state: "failed", unavailable, error: detail } };
   }
 }
 
@@ -178,10 +181,14 @@ function isHttpEvidence(value: unknown): value is HttpEvidence {
   if (kind !== "http" || typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
       typeof latencyMs !== "number" || !Number.isFinite(latencyMs) || latencyMs < 0) return false;
   if (received === false) {
-    return (status === undefined || isHttpStatus(status)) && typeof unavailable === "boolean" && typeof error === "string";
+    return status === undefined && typeof unavailable === "boolean" && typeof error === "string" && body === undefined;
   }
   if (received !== true || !isHttpStatus(status) || typeof body !== "object" || body === null) return false;
   const { state, bytes } = body as Record<string, unknown>;
+  if (state === "failed") {
+    const { unavailable, error } = body as Record<string, unknown>;
+    return typeof unavailable === "boolean" && typeof error === "string" && bytes === undefined;
+  }
   return state === "not-requested" || state === "missing" || state === "too-large" ||
     (state === "complete" && bytes instanceof Uint8Array && bytes.byteLength <= MAX_HTTP_JSON_BYTES);
 }
@@ -205,6 +212,11 @@ export function testHttpEvidence(evidence: HttpEvidence, conditions: HttpTestCon
       return { ...event, ok: false, indeterminate: true, error: "HTTP JSON response body was not requested" };
     case "too-large":
       return { ...event, ok: false, indeterminate: true, error: "HTTP JSON response exceeded 64 KiB" };
+    case "failed":
+      return {
+        ...event, ok: false, error: evidence.body.error,
+        ...(evidence.body.unavailable ? {} : { indeterminate: true }),
+      };
     case "complete":
       return { ...event, ...testHttpJson(evidence.body.bytes, jsonEquals) };
   }

@@ -37,14 +37,17 @@ export type HttpReadRequest = Pick<HttpProbeSettings, "url" | "method"> & {
 
 export type HttpTestConditions = Pick<HttpProbeSettings, "expectedStatus" | "jsonEquals">;
 
+type HttpReadFailure = { unavailable: boolean; error: string };
+
 export type HttpBodyEvidence =
   | { state: "not-requested" | "missing" | "too-large" }
-  | { state: "complete"; bytes: Uint8Array };
+  | { state: "complete"; bytes: Uint8Array }
+  | ({ state: "failed" } & HttpReadFailure);
 
 // Volatile input to a test. Only the reduced ProbeEvent reaches state and incident records.
 export type HttpEvidence = { kind: "http"; at: string; latencyMs: number } & (
   | { received: true; status: number; body: HttpBodyEvidence }
-  | { received: false; status?: number; unavailable: boolean; error: string }
+  | ({ received: false; status?: never } & HttpReadFailure)
 );
 
 export type TcpProbeSettings = {
