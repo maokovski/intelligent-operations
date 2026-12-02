@@ -30,33 +30,56 @@ task.
   dependency direction, data ownership, and established contracts.
   Change these deliberately, not as a side effect.
 - **Prefer the smallest complete solution.** Keep changes focused.
-  Avoid unrelated cleanup, speculative abstractions, and unnecessary
+  Introduce abstractions only when concrete requirements or observed
+  problems justify them. Avoid unrelated cleanup and unnecessary
   compatibility code.
 - **Optimize for maintainability.** Prefer clear, cohesive code that
   another developer can understand, verify, and change.
 - **Use evidence.** Distinguish what is implemented, what is planned,
   and what has actually been tested.
 
+## Role Ownership
+
+- **Developer:** own the design, implementation, relevant tests, and
+  self-review of the assigned change. Report verification gaps and
+  significant risks rather than silently expanding scope.
+- **Reviewer:** independently challenge the design and implementation,
+  including correctness, complexity, and risks. Report findings rather
+  than changing production code.
+- **Tester:** independently design and execute behavioral verification,
+  report reproducible defects and coverage gaps, and avoid changing
+  production code or redefining acceptance criteria.
+- Own the assigned role; do not silently take on another major role.
+  Ordinary checks within a role are encouraged but do not constitute
+  independent verification. When independent review or testing is
+  warranted, use fresh sessions separate from implementation and each
+  other. Share requirements, contracts, and artifacts; withhold prior
+  reasoning and approval conclusions until an initial independent
+  assessment is complete. The maintainer coordinates roles and decides
+  whether further work is needed.
+
 ## Workflow
 
-For each task, work through the following stages. Scale the depth to the
-size and risk of the change.
+For implementation tasks, work through the following stages. For other
+roles, use the relevant stages without assuming implementation duties.
+Scale the depth to the size and risk of the change.
 
 1. **Understand** — Inspect the relevant repository context, existing
    patterns, dependencies, and current Git state. Look for an existing
    solution before creating a new one.
 2. **Plan** — Identify the intended behavior, affected areas, scope,
-   and a proportionate way to verify the result. For substantial work,
-   share a short plan before implementation.
+   acceptance criteria, and proportionate verification. For substantial
+   work, share a short plan before implementation.
 3. **Design** — Consider module boundaries, data and interface
    contracts, failure behavior, and compatibility where relevant.
    Prefer fitting the existing system over introducing a parallel
-   design.
+   design. Explain consequential design choices, their rationale, and
+   simpler alternatives before implementation.
 4. **Implement** — Make focused changes. Keep production code simple
    and avoid mixing unrelated refactors with behavior changes.
-5. **Verify** — Run the checks that are relevant and safe for the
-   change. Inspect the actual result rather than assuming the
-   implementation is correct.
+5. **Verify** — Run relevant and safe checks, test expected behavior,
+   and inspect the actual results. Distinguish self-review from
+   independent review and testing.
 6. **Deliver** — Review the complete diff, update relevant
    documentation, and report what changed, what was verified, and what
    remains uncertain.
@@ -64,6 +87,16 @@ size and risk of the change.
 If repository facts conflict with the request, or a decision could
 materially affect data, security, compatibility, or architecture, pause
 and explain the issue before proceeding.
+
+## Human–Agent Communication
+
+- Explain what a mechanism does and why it is needed before diving
+  into implementation details. Keep the overall explanation intuitive
+  and the technical details precise. Ground explanations in actual
+  code, data structures, and data flow where relevant.
+- Proactively communicate consequential decisions, trade-offs,
+  assumptions, and risks. Scale the depth to the task and its
+  consequences rather than assuming the maintainer's familiarity.
 
 ## Engineering Taste
 
@@ -92,13 +125,6 @@ and explain the issue before proceeding.
 - **Dependencies are design decisions.** Add a package or service only
   when it solves a concrete problem better than the existing stack.
   Consider maintenance, security, licensing, and operational cost.
-- **Tests should prove behavior.** Prefer meaningful assertions and
-  realistic boundary cases. Use unit, integration, or end-to-end tests
-  according to the behavior and boundary being changed; mocks should
-  not hide the contract that needs verification.
-- **Avoid fragile tests.** Prefer waiting for observable state over
-  arbitrary sleeps, and choose fixtures where the correct result
-  cannot accidentally pass through a default or fallback.
 - **Document decisions, not noise.** Comments and documents should
   explain intent, constraints, trade-offs, and non-obvious behavior.
   Keep documentation aligned with the implementation.
@@ -125,9 +151,15 @@ and explain the issue before proceeding.
 - Discover the commands and test layers the repository actually
   supports; do not invent scripts or assume every project uses the
   same toolchain.
-- Choose verification proportional to the risk and impact of the
-  change. A user-visible workflow or cross-component contract may need
-  broader testing than a local pure-function change.
+- Design tests from requirements, invariants, boundary conditions,
+  failure scenarios, and component interactions, not merely from the
+  implementation's assumptions. Use meaningful assertions.
+- Choose unit, integration, end-to-end, or operational tests according
+  to risk and impact. Mocks should not hide the contract being tested.
+  Prefer observable state over arbitrary sleeps; avoid fixtures that
+  can pass accidentally through defaults or fallbacks.
+- Reproduce defects, verify fixes, and retain meaningful regression
+  coverage. Distinguish independent findings from developer self-review.
 - Report commands and checks truthfully. Clearly distinguish passed,
   failed, not run, mocked, and environment-dependent verification.
 - A successful build or test suite is evidence for the behavior it
@@ -157,8 +189,8 @@ rules.
 ## Authority
 
 - The repository is maintained by a single owner with AI-led
-  development: the agent implements, verifies, self-reviews, and
-  records its work. Execution authority comes from the user's
+  development: the development agent implements, verifies, self-reviews,
+  and records its work. Execution authority comes from the user's
   instructions and the runtime environment's constraints; no
   additional human reviewer is required.
 - **This part is the repository authorization referred to in Part 1
@@ -176,7 +208,7 @@ rules.
 ## Every Change Follows One Path
 
 ```text
-fetch origin → branch from latest main → implement → check → commit → push branch → open PR → self-review and record → [when authorized] squash merge → delete branch
+fetch origin → branch from latest main → implement → check → commit → push branch → open PR → self-review and record → [risk-based independent review/testing] → [when authorized] squash merge → delete branch
 ```
 
 Forbidden: `git commit` on `main`, `git push origin main`, force-pushing
@@ -238,19 +270,26 @@ Commit message format:
   roughly 400 lines as a guideline rather than a hard limit, and split
   when a PR mixes unrelated concerns or cannot be summarized in one
   sentence.
-- The description starts with what the PR does and does not do, then
-  explains why, the verification commands and results, and, where
-  relevant, risks and rollback. Link related issues.
+- Write PR descriptions for the maintainer, not as a narration of the
+  diff. Start with a concise explanation of what changes, why it
+  matters, and what is out of scope. Explain observable behavior
+  changes, key design decisions, and affected boundaries where relevant.
+  Keep technical details precise; avoid unexplained jargon and
+  exhaustive file-by-file summaries.
+- Report verification methods, actual results, important limitations,
+  and risks and rollback where relevant. Link related issues. Keep
+  the description proportional to the complexity and risk of the change.
 - Before merging, review the complete diff: no debug leftovers,
   accidental deletions, or unrelated changes.
-- Every PR, code or documentation, is self-reviewed by the agent, and
-  the result is recorded in the PR: requirements and scope, complete
-  diff, test results, risks and rollback. Self-review is not an
-  independent review; never claim approval by someone else.
-- Independent review by a human or another agent may be added when
-  available; its absence does not block once the user authorizes
-  merging. Merge only when explicitly authorized by the user and
-  permitted by environment constraints.
+- Every PR, code or documentation, requires developer self-review of
+  requirements, scope, the full diff, verification results, and risks.
+  Record the outcome in the PR. Never present self-review as independent
+  approval.
+- Apply independent review and testing according to the risk and impact
+  of the change. Keep independent findings, developer responses, and
+  verification evidence distinguishable. The maintainer determines
+  whether verification is sufficient. Merge only when explicitly
+  authorized by the user and permitted by environment constraints.
 - Merge with squash (keeping `main` linear) and delete the branch
   afterwards; do not use merge commits.
 - Avoid stacked PRs; if truly unavoidable, retarget every unmerged
