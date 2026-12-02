@@ -65,6 +65,7 @@ node src/cli.ts watch --config config/targets.example.json
 
 ## 文档
 
+- [配置监控目标](./docs/target-authoring-guide.md)
 - [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md)
 - [持续监控与分级处置的需求规格](./docs/requirements-daemon-monitoring-and-tiered-remediation.md)
 
