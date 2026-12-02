@@ -15,6 +15,27 @@ function xml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+export async function renderLaunchAgent({ label, nodePath, cliPath, configPath, stateDir }: {
+  label: string;
+  nodePath: string;
+  cliPath: string;
+  configPath: string;
+  stateDir: string;
+}): Promise<string> {
+  const values: Record<string, string> = {
+    [WATCH_LABEL]: label,
+    "/path/to/node": nodePath,
+    "/path/to/intelligent-operations/src/cli.ts": cliPath,
+    "/path/to/config/targets.json": configPath,
+    "/path/to/intelligent-operations": dirname(dirname(cliPath)),
+    "/path/to/state/intelligent-operations": stateDir,
+  };
+  return (await readFile(template, "utf8")).replace(
+    /com\.intelligent-operations\.watch|\/path\/to\/(?:intelligent-operations\/src\/cli\.ts|intelligent-operations|config\/targets\.json|state\/intelligent-operations|node)/g,
+    (placeholder) => xml(values[placeholder] ?? placeholder),
+  );
+}
+
 export function createLaunchAgentService(
   label = WATCH_LABEL,
   manifestPath = join(homedir(), "Library", "LaunchAgents", `${label}.plist`),
@@ -59,19 +80,8 @@ export function createLaunchAgentService(
 
   return {
     manifestPath,
-    async render({ cliPath, configPath, stateDir }) {
-      const values: Record<string, string> = {
-        [WATCH_LABEL]: label,
-        "/path/to/node": process.execPath,
-        "/path/to/intelligent-operations/src/cli.ts": cliPath,
-        "/path/to/config/targets.json": configPath,
-        "/path/to/intelligent-operations": dirname(dirname(cliPath)),
-        "/path/to/state/intelligent-operations": stateDir,
-      };
-      return (await readFile(template, "utf8")).replace(
-        /com\.intelligent-operations\.watch|\/path\/to\/(?:intelligent-operations\/src\/cli\.ts|intelligent-operations|config\/targets\.json|state\/intelligent-operations|node)/g,
-        (placeholder) => xml(values[placeholder] ?? placeholder),
-      );
+    render(settings) {
+      return renderLaunchAgent({ ...settings, label, nodePath: process.execPath });
     },
     async isLoaded() {
       return (await inspect()) !== undefined;

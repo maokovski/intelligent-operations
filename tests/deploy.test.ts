@@ -4,6 +4,7 @@ import { access, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { renderLaunchAgent } from "../src/deploy/launch-agent.ts";
 import { deployWatch } from "../src/deploy/watch.ts";
 import type { WatchService } from "../src/deploy/watch.ts";
 import { readWatchRuntime } from "../src/monitor/watch-runtime.ts";
@@ -16,6 +17,22 @@ function config(intervalMs: number) {
     policy: { handler: "observe" },
   }] };
 }
+
+test("the LaunchAgent template escapes paths and fills runtime placeholders", async () => {
+  const manifest = await renderLaunchAgent({
+    label: "com.example.watch", nodePath: "/opt/Node & tools/node",
+    cliPath: "/opt/IOA <release>/src/cli.ts", configPath: "/opt/Configs & plans/targets.json",
+    stateDir: "/opt/State <active>",
+  });
+  for (const value of [
+    "com.example.watch", "/opt/Node &amp; tools/node", "/opt/IOA &lt;release&gt;/src/cli.ts",
+    "/opt/Configs &amp; plans/targets.json", "/opt/IOA &lt;release&gt;", "/opt/State &lt;active&gt;",
+    "/opt/State &lt;active&gt;/logs/watch.out.log", "/opt/State &lt;active&gt;/logs/watch.err.log",
+  ]) {
+    assert.ok(manifest.includes(`<string>${value}</string>`), value);
+  }
+  assert.doesNotMatch(manifest, /\/path\/to\/|com\.intelligent-operations\.watch/);
+});
 
 test("deploy installs and updates frozen snapshots, then rolls back a failed update", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-deploy-"));
@@ -32,6 +49,7 @@ test("deploy installs and updates frozen snapshots, then rolls back a failed upd
       return child !== undefined && child.exitCode === null && child.signalCode === null;
     },
     async start() {
+      assert.ok((await stat(join(stateDir, "logs"))).isDirectory());
       if (failNextStart) {
         failNextStart = false;
         throw new Error("injected bootstrap failure");
