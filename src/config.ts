@@ -22,7 +22,14 @@ const SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info
 const PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
 const HANDLERS = new Set<HandlerPolicy>(["observe", "deterministic", "local-agent", "escalate"]);
 const ESCALATE_OUTCOMES = new Set<EscalateOutcome>(["escalated", "unknown"]);
-const PROBE_KINDS = new Set<LeafProbeKind>(["http", "tcp", "launchd", "interface", "dns", "command"]);
+const LEAF_PROBE_FIELDS = {
+  http: ["url", "method", "expectedStatus", "jsonEquals"],
+  tcp: ["host", "port"],
+  launchd: ["label", "domain", "requireRunning"],
+  interface: ["interface", "requireIpv4"],
+  dns: ["hostname", "family"],
+  command: ["argv", "expectedExitCode", "matchStdout"],
+} satisfies Record<LeafProbeKind, readonly string[]>;
 export const MAX_COMPOSITE_CHECKS = 8;
 const COMPOSITE_CHECK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const ALLOWED_COMMAND_PROBE = ["/usr/sbin/scutil", "--dns"] as const;
@@ -45,8 +52,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function rejectUnknownFields(value: Record<string, unknown>, field: string, allowed: readonly string[]): void {
+  for (const key of Object.keys(value)) {
+    if (allowed.includes(key)) continue;
+    const suffix = /^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`;
+    throw new Error(`${field}${suffix} is an unknown field`);
+  }
+}
+
 export function isLeafProbeKind(value: unknown): value is LeafProbeKind {
-  return typeof value === "string" && PROBE_KINDS.has(value as LeafProbeKind);
+  return typeof value === "string" && Object.hasOwn(LEAF_PROBE_FIELDS, value);
 }
 
 export function isCompositeCheckId(value: unknown): value is string {
@@ -109,9 +124,10 @@ function validateJsonEquals(value: unknown, field: string): JsonFieldCheck[] {
   }
   return Array.from(value, (check: unknown, index) => {
     const entry = `${field}[${index}]`;
-    if (!isRecord(check) || Object.keys(check).some((key) => key !== "path" && key !== "equals")) {
+    if (!isRecord(check)) {
       throw new Error(`${entry} must contain path and equals`);
     }
+    rejectUnknownFields(check, entry, ["path", "equals"]);
     const { path, equals } = check;
     if (!Array.isArray(path) || path.length === 0 || path.length > 8 ||
         ![...path].every((key) => typeof key === "string" && key.length > 0 && key.length <= 128)) {
@@ -131,9 +147,7 @@ export function isHttpStatus(value: unknown): value is number {
 
 export function validateHttpReadRequest(value: unknown, field = "HTTP read request"): HttpReadRequest {
   if (!isRecord(value)) throw new Error(`${field} must be an object`);
-  if (Object.keys(value).some((key) => !["url", "method", "timeoutMs", "readBodyForStatus"].includes(key))) {
-    throw new Error(`${field} contains unknown fields`);
-  }
+  rejectUnknownFields(value, field, ["url", "method", "timeoutMs", "readBodyForStatus"]);
   const { url, method, readBodyForStatus } = value;
   if (typeof url !== "string" || !/^https?:\/\//.test(url) || URL.parse(url) === null) {
     throw new Error(`${field}.url must be an http(s) URL`);
@@ -152,9 +166,7 @@ export function validateHttpReadRequest(value: unknown, field = "HTTP read reque
 
 export function validateHttpTestConditions(value: unknown, field = "HTTP test conditions"): HttpTestConditions {
   if (!isRecord(value)) throw new Error(`${field} must be an object`);
-  if (Object.keys(value).some((key) => key !== "expectedStatus" && key !== "jsonEquals")) {
-    throw new Error(`${field} contains unknown fields`);
-  }
+  rejectUnknownFields(value, field, ["expectedStatus", "jsonEquals"]);
   const { expectedStatus, jsonEquals } = value;
   if (expectedStatus !== undefined && !isHttpStatus(expectedStatus)) {
     throw new Error(`${field}.expectedStatus must be an HTTP status code`);
@@ -185,6 +197,7 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
   if (probe.jsonEquals !== undefined && kind !== "http") {
     throw new Error(`${where}.probe.jsonEquals requires an HTTP GET probe`);
   }
+  rejectUnknownFields(probe, `${where}.probe`, ["kind", "timeoutMs", "intervalMs", ...LEAF_PROBE_FIELDS[kind]]);
   const timeoutMs = optionalInt(probe.timeoutMs, `${where}.probe.timeoutMs`, MAX_TIMEOUT_MS, 3000);
   const intervalMs =
     probe.intervalMs === undefined
@@ -331,9 +344,7 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
 function validateCompositeProbe(probe: Record<string, unknown>, where: string): CompositeProbeSettings {
   const field = `${where}.probe`;
   const { mode, checks, intervalMs } = probe;
-  if (Object.keys(probe).some((key) => !["kind", "mode", "intervalMs", "checks"].includes(key))) {
-    throw new Error(`${field} accepts only kind, mode, intervalMs and checks`);
-  }
+  rejectUnknownFields(probe, field, ["kind", "mode", "intervalMs", "checks"]);
   if (mode !== "all" && mode !== "any") throw new Error(`${field}.mode must be all or any`);
   if (!Array.isArray(checks) || checks.length < 2 || checks.length > MAX_COMPOSITE_CHECKS) {
     throw new Error(`${field}.checks must contain 2 to ${MAX_COMPOSITE_CHECKS} checks`);
@@ -345,10 +356,11 @@ function validateCompositeProbe(probe: Record<string, unknown>, where: string): 
     intervalMs: intervalMs === undefined ? 30_000 : boundedInt(intervalMs, `${field}.intervalMs`, 100, 3_600_000),
     checks: checks.map((check: unknown, index) => {
       const entry = `${field}.checks[${index}]`;
-      if (!isRecord(check) || !isCompositeCheckId(check.id) ||
-          Object.keys(check).some((key) => key !== "id" && key !== "probe")) {
+      if (!isRecord(check)) {
         throw new Error(`${entry} requires a valid id and a probe`);
       }
+      rejectUnknownFields(check, entry, ["id", "probe"]);
+      if (!isCompositeCheckId(check.id)) throw new Error(`${entry}.id must be a valid check ID`);
       if (ids.has(check.id)) throw new Error(`${entry} has duplicate check id: ${check.id}`);
       ids.add(check.id);
       if (isRecord(check.probe) && (check.probe.kind === "composite" || check.probe.intervalMs !== undefined)) {
@@ -371,6 +383,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
   if (!isRecord(value)) {
     throw new Error(`${where} must be an object`);
   }
+  rejectUnknownFields(value, where, ["name", "probe", "dependsOn", "recovery", "verification", "guardrails", "policy"]);
 
   const name = value.name;
   if (typeof name !== "string" || name.trim() === "") {
@@ -409,6 +422,8 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (!isRecord(recovery)) {
       throw new Error(`${where}.recovery must be an object`);
     }
+    const field = `${where}.recovery`;
+    rejectUnknownFields(recovery, field, ["kind", "allowed", "executable", "args", "timeoutMs", "command"]);
     if (recovery.kind !== "restart") {
       throw new Error(`${where}.recovery.kind must be "restart"`);
     }
@@ -418,7 +433,9 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (composite && recovery.allowed) {
       throw new Error(`${where}.recovery cannot enable actions for a read-only composite probe`);
     }
-    const field = `${where}.recovery`;
+    if (!recovery.allowed && recovery.command !== undefined && typeof recovery.command !== "string") {
+      throw new Error(`${field}.command must be a string in a disabled legacy recovery`);
+    }
     // Old disabled entries can load safely because their shell commands are discarded.
     if (!recovery.allowed && (
       typeof recovery.command === "string" ||
@@ -443,6 +460,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (!isRecord(verification)) {
       throw new Error(`${where}.verification must be an object`);
     }
+    rejectUnknownFields(verification, `${where}.verification`, ["attempts", "delayMs"]);
     target.verification = {
       attempts: optionalInt(verification.attempts, `${where}.verification.attempts`, 20, 5),
       delayMs: optionalInt(verification.delayMs, `${where}.verification.delayMs`, 10_000, 1000),
@@ -454,6 +472,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (!isRecord(guardrails)) {
       throw new Error(`${where}.guardrails must be an object`);
     }
+    rejectUnknownFields(guardrails, `${where}.guardrails`, ["confirmFailures", "cooldownMs", "maxAttempts", "windowMs"]);
     target.guardrails = {
       confirmFailures: optionalInt(
         guardrails.confirmFailures,
@@ -481,6 +500,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (!isRecord(policy)) {
       throw new Error(`${where}.policy must be an object`);
     }
+    rejectUnknownFields(policy, `${where}.policy`, ["severity", "priority", "handler", "escalateOn"]);
     const severity = policy.severity === undefined ? "medium" : policy.severity;
     if (typeof severity !== "string" || !SEVERITIES.has(severity as Severity)) {
       throw new Error(`${where}.policy.severity must be one of critical, high, medium, low, info`);
@@ -527,6 +547,7 @@ export function validateConfig(value: unknown): Config {
   if (!isRecord(value) || !Array.isArray(value.targets)) {
     throw new Error("config.targets must be an array");
   }
+  rejectUnknownFields(value, "config", ["targets"]);
   const targets = value.targets.map(validateTarget);
   const byName = new Map<string, TargetConfig>();
   for (const target of targets) {
