@@ -49,11 +49,14 @@ task.
 - **Tester:** independently design and execute behavioral verification,
   report reproducible defects and coverage gaps, and avoid changing
   production code or redefining acceptance criteria.
-- Own the assigned role; do not silently take on another major role.
-  Ordinary checks within a role are encouraged but do not constitute
-  independent verification. When independent review or testing is
-  warranted, use fresh sessions separate from implementation and each
-  other. Share requirements, contracts, and artifacts; withhold prior
+- Proactively maintain assigned role boundaries. Identify and report work
+  that belongs to another role, naming the role responsible for follow-up.
+  Taking on that work requires explicit reassignment.
+- Developer-owned verification, relevant testing, and self-review remain
+  part of implementation responsibility. They do not replace independent
+  review or testing. When independent review or testing is warranted, use
+  fresh sessions separate from implementation and each other. Share
+  requirements, contracts, and artifacts. Withhold prior
   reasoning and approval conclusions until an initial independent
   assessment is complete. The maintainer coordinates roles and decides
   whether further work is needed.
@@ -169,6 +172,49 @@ and explain the issue before proceeding.
 - State important limitations and unresolved risks plainly. Never
   claim a change was tested, pushed, reviewed, or merged unless that
   actually happened.
+
+## Documentation Maintenance
+
+- Keep project documentation aligned with actual implementation, verified
+  behavior, and approved design decisions. Maintain one source of truth
+  for each concern.
+- Identify documentation affected by the assigned task. Update relevant
+  documentation as part of the change when behavior, interfaces,
+  configuration, or architectural contracts change.
+- Determine documentation responsibilities from the assigned role, task
+  scope, and the impact of the change.
+  - Developers maintain documentation affected by their changes and
+    approved design decisions.
+  - Reviewers identify documentation inconsistencies, stale assumptions,
+    missing updates, and design drift.
+  - Testers provide accurate verification evidence, coverage, and
+    limitations.
+  - The maintainer owns project direction, major design decisions, and
+    documentation maintenance priorities.
+- Report issues outside the assigned scope with the affected documents and
+  the role responsible for follow-up. Further work follows the role
+  assignment rules above.
+- The maintainer must define a project-specific documentation review
+  interval. If no interval is defined, review documentation at least
+  every 7 days during active development. Review documentation upon
+  completion of each major milestone regardless of the periodic interval.
+- At the start of an assigned task, agents should use available records
+  to check whether a documentation review is overdue. Report overdue
+  reviews to the maintainer. If records are missing or insufficient,
+  report that review status could not be confirmed. Leave the review to
+  the assigned reviewer.
+- The maintainer initiates each review and assigns a reviewer. The
+  reviewer checks documentation against current implementation,
+  verified behavior, approved design decisions, and project direction.
+- The reviewer records each review's date, scope, findings, and
+  unresolved follow-up items, including when no changes are needed.
+- Changes to project direction, requirements, or architectural decisions
+  require explicit maintainer confirmation. Other corrections may be
+  delegated according to role ownership.
+- Keep historical decisions and experimental results distinct from
+  current requirements, implementation status, and future plans.
+  Establish the intended design before resolving conflicts between
+  documentation and implementation.
 
 ## Project-Specific Rules
 
@@ -326,11 +372,9 @@ Commit message format:
 
 文档与代码冲突时，先停下来说明冲突，不要用代码默默改写设计。
 
-## 1. 当前阶段
+## 1. 项目进度
 
-**Phase 1（进行中）：已完成守护进程基础闭环**（HTTP 探针、护栏去抖/冷却/滑窗预算/文件排他锁、策略路由、授权重启、独立验证、JSONL 事故记录、离线告警出箱、`watch` / `status` / `incidents` CLI，无模型）。尚未实现多态能力探针、`dependsOn` 依赖抑制、人工接管结案与本地模型接入。
-
-不要假装已有完整 AIOps 能力。实现顺序按基线文档第 7 节：环境与成熟机制 → 最小事件闭环 → 引入本地模型 → 跨项目集成与故障测试。上一阶段没有可复现证据，不进入下一阶段。
+已发布能力见 [Releases](https://github.com/maokovski/intelligent-operations/releases)，待办与验收进度见 [Open Issues](https://github.com/maokovski/intelligent-operations/issues?q=is%3Aissue+is%3Aopen)。未发布实现以当前分支的代码与可复现证据为准。阶段推进按[架构基线 §7](./Intelligent_Operations_Architecture_V0.1.md#7-验证路径)验收。
 
 ## 2. 不可违背的设计不变量
 
@@ -338,6 +382,8 @@ Commit message format:
 
 | 不变量 | 检查方式 |
 |---|---|
+| Read / Test / Logic / Write 职责分离 | 按[架构基线 §2.4](./Intelligent_Operations_Architecture_V0.1.md#24-能力与业务逻辑)实现。确定性规则和模型共用能力、护栏与验证 |
+| 运行时组合业务逻辑 | 依据业务目标和当前证据逐步选能力。禁止为单一业务新增专用诊断模块，禁止将手写流程文件或人工传递证据文件设为诊断必经步骤 |
 | 事件确认、执行、验证三者分离 | 验证不读取执行器的自述，只用独立探针 |
 | 权限与前置条件在模型之外校验 | 工具输入必须经过 Schema、目标、参数与状态校验 |
 | 恢复成功以独立健康检查为准 | 不以模型摘要、退出码或进程存在单独判定成功 |
