@@ -76,6 +76,8 @@ node src/cli.ts status --runtime
 
 `--probe` 是可选的只读预检，任一目标试探失败都会阻止本次切换。配置本来就包含暂时离线的目标时，可先运行 `validate` 检查结构，再用不带 `--probe` 的 `deploy` 上线。上线确认表示守护进程加载了快照，各目标的最新健康结果请用 `status --config <path>` 查看。如果配置包含恢复授权，部署前应审阅配置及目标机上的动作路径。
 
-部署和查询使用相同的 `IOA_STATE_DIR`。常驻入口目前使用 macOS 的 `launchd`。首次接管手工部署时，原 LaunchAgent 需在标准路径，并使用绝对配置路径。先把原配置复制成单独的候选文件，再编辑候选文件和部署，回退时仍可读取原配置。部署被强制中断后，如果残留 `.deploy.lock`，先查清当前服务和清单状态，再移除锁重试。
+部署和查询使用相同的 `IOA_STATE_DIR`。常驻入口目前使用 macOS 的 `launchd`。首次接管手工部署时，原 LaunchAgent 需在标准路径，以 `cli.ts watch` 启动并使用绝对配置路径。先复制原配置，再编辑候选文件和部署。原服务如果用过 `--target`，部署后将巡检候选配置里的全部目标，需要保留范围时请从候选文件中选好目标。
+
+强制中断后，如有残留锁，先用锁中的 PID、时间和当前 LaunchAgent 状态核对是否还有部署在运行。锁路径为 `~/Library/LaunchAgents/com.intelligent-operations.watch.plist.deploy.lock`，同目录的暂存文件匹配 `com.intelligent-operations.watch.plist.<uuid>.tmp`。
 
 `status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。查询线上部署时，可以从 `status --runtime` 取得服务实际加载的配置路径，再用该路径查询健康状态。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。

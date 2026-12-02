@@ -69,7 +69,13 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
     const failed: string[] = [];
     for (const target of config.targets) {
       signal?.throwIfAborted();
-      if (!(await probe(target, { signal })).ok) failed.push(target.name);
+      const result = await probe(target, { signal });
+      if (!result.ok) {
+        const code = result.error?.match(/^(?:Error|TypeError): ([A-Z][A-Z0-9_]+)$/)?.[1];
+        const reason = result.status !== undefined ? `status ${result.status}`
+          : code ?? (result.indeterminate ? "health indeterminate" : "health check failed");
+        failed.push(`${target.name} (${reason})`);
+      }
     }
     if (failed.length > 0) throw new Error(`read-only preflight failed for: ${failed.join(", ")}`);
   }
@@ -86,8 +92,10 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
 
   let generation: string | undefined;
   let retainGeneration = false;
+  let operationFailed = false;
   const stagedManifest = service.manifestPath + `.${randomUUID()}.tmp`;
   try {
+    await lock.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n");
     const previous = await readPriorManifest(service.manifestPath);
     const wasLoaded = await service.isLoaded();
     if (wasLoaded && previous === undefined) {
@@ -139,12 +147,19 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(`watch deployment failed: ${detail}. Previous manifest and service state restored.`, { cause: error });
     }
+  } catch (error) {
+    operationFailed = true;
+    throw error;
   } finally {
     await rm(stagedManifest, { force: true }).catch(() => undefined);
     if (generation !== undefined && !retainGeneration) {
       await rm(generation, { recursive: true, force: true }).catch(() => undefined);
     }
-    await lock.close();
-    await rm(lockPath, { force: true });
+    const closed = await Promise.allSettled([lock.close()]);
+    const removed = await Promise.allSettled([rm(lockPath, { force: true })]);
+    const failure = [...closed, ...removed].find((result) => result.status === "rejected");
+    if (!operationFailed && failure?.status === "rejected") {
+      throw new Error(`watch deployment finished, but lock cleanup failed: ${lockPath}`, { cause: failure.reason });
+    }
   }
 }
