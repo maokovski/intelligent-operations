@@ -194,9 +194,23 @@ and explain the issue before proceeding.
 - Report issues outside the assigned scope with the affected documents and
   the role responsible for follow-up. Further work follows the role
   assignment rules above.
-- Review documentation at meaningful milestones and at intervals suited
-  to the project's pace. Check for outdated assumptions, conflicting
-  information, and obsolete plans. Update documents when needed.
+- The maintainer must define a project-specific documentation review
+  interval. If no interval is defined, review documentation at least
+  every 7 days during active development. Review documentation upon
+  completion of each major milestone regardless of the periodic interval.
+- At the start of an assigned task, agents should use available records
+  to check whether a documentation review is overdue. Report overdue
+  reviews to the maintainer. If records are missing or insufficient,
+  report that review status could not be confirmed. Leave the review to
+  the assigned reviewer.
+- The maintainer initiates each review and assigns a reviewer. The
+  reviewer checks documentation against current implementation,
+  verified behavior, approved design decisions, and project direction.
+- The reviewer records each review's date, scope, findings, and
+  unresolved follow-up items, including when no changes are needed.
+- Changes to project direction, requirements, or architectural decisions
+  require explicit maintainer confirmation. Other corrections may be
+  delegated according to role ownership.
 - Keep historical decisions and experimental results distinct from
   current requirements, implementation status, and future plans.
   Establish the intended design before resolving conflicts between
