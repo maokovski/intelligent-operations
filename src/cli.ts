@@ -180,21 +180,30 @@ async function main(argv: string[]): Promise<number> {
       return 2;
     }
 
+    const describeTarget = (target: TargetConfig) => ({
+      target: target.name,
+      probeKind: target.probe.kind ?? "http",
+      probe: describeProbe(target.probe),
+      dependsOn: target.dependsOn ?? [],
+      authorized: target.recovery?.allowed === true,
+      ...(target.probe.kind === "composite" ? {
+        probePlan: {
+          mode: target.probe.mode,
+          intervalMs: target.probe.intervalMs ?? 30_000,
+          checks: target.probe.checks.map(({ id, probe }) => ({
+            id, kind: probe.kind ?? "http", timeoutMs: probe.timeoutMs ?? 3000,
+          })),
+        },
+      } : {}),
+    });
     if (values.probe !== true) {
-      const summary = selected.map((target) => ({
-        target: target.name,
-        probeKind: target.probe.kind ?? "http",
-        probe: describeProbe(target.probe),
-        dependsOn: target.dependsOn ?? [],
-        authorized: target.recovery?.allowed === true,
-      }));
       process.stdout.write(
         `${JSON.stringify(
           {
             valid: true,
             configPath,
             targetCount: selected.length,
-            targets: summary,
+            targets: selected.map(describeTarget),
           },
           null,
           2,
@@ -220,11 +229,7 @@ async function main(argv: string[]): Promise<number> {
           probesOk = false;
         }
         results.push({
-          target: target.name,
-          probeKind: target.probe.kind ?? "http",
-          probe: describeProbe(target.probe),
-          dependsOn: target.dependsOn ?? [],
-          authorized: target.recovery?.allowed === true,
+          ...describeTarget(target),
           probeResult,
         });
       }
@@ -297,6 +302,7 @@ async function main(argv: string[]): Promise<number> {
         lastUnknownAt: state?.lastUnknownAt ?? null,
         lastOutcome: state?.lastOutcome ?? null,
         lastProbeAt: state?.lastProbeAt ?? null,
+        ...(probeKind === "composite" ? { lastCompositeProbe: state?.lastCompositeProbe ?? null } : {}),
       };
     });
     const alerts =

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isCompositeCheckId, isLeafProbeKind, MAX_COMPOSITE_CHECKS } from "../config.ts";
 import { defaultStateDir } from "../incidents/store.ts";
 import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
 
@@ -73,6 +74,31 @@ function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === "string";
 }
 
+function isProbeVerdict(value: unknown): boolean {
+  return value === "healthy" || value === "unhealthy" || value === "indeterminate";
+}
+
+function isObservationTime(value: unknown): boolean {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isCompositeEvidence(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const { mode, verdict, at, checks } = value as Record<string, unknown>;
+  if ((mode !== "all" && mode !== "any") || !isProbeVerdict(verdict) || !isObservationTime(at) ||
+      !Array.isArray(checks) || checks.length < 2 || checks.length > MAX_COMPOSITE_CHECKS) return false;
+  const ids = new Set<string>();
+  return checks.every((check: unknown) => {
+    if (typeof check !== "object" || check === null) return false;
+    const { id, kind, verdict, at, status } = check as Record<string, unknown>;
+    if (!isCompositeCheckId(id) || ids.has(id) || !isLeafProbeKind(kind) ||
+        !isProbeVerdict(verdict) || !isObservationTime(at) ||
+        (status !== undefined && !Number.isInteger(status))) return false;
+    ids.add(id);
+    return true;
+  });
+}
+
 function isValidTargetState(value: unknown): value is TargetState {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -94,6 +120,7 @@ function isValidTargetState(value: unknown): value is TargetState {
     isOptionalString(candidate.lastUnknownAt) &&
     isOptionalString(candidate.lastStartFailure) &&
     isOptionalString(candidate.lastProbeAt) &&
+    (candidate.lastCompositeProbe === undefined || isCompositeEvidence(candidate.lastCompositeProbe)) &&
     isOptionalString(candidate.lastAlertedIncidentId) &&
     (candidate.lastAlertedOutcome === undefined ||
       candidate.lastAlertedOutcome === "escalated" ||

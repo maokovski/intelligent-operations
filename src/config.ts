@@ -1,12 +1,14 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type {
+  CompositeProbeSettings,
   Config,
   EscalateOutcome,
   HandlerPolicy,
   JsonFieldCheck,
   Priority,
-  ProbeKind,
+  LeafProbeKind,
+  LeafProbeSettings,
   ProbeSettings,
   Severity,
   TargetConfig,
@@ -18,7 +20,9 @@ const SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info
 const PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
 const HANDLERS = new Set<HandlerPolicy>(["observe", "deterministic", "local-agent", "escalate"]);
 const ESCALATE_OUTCOMES = new Set<EscalateOutcome>(["escalated", "unknown"]);
-const PROBE_KINDS = new Set<ProbeKind>(["http", "tcp", "launchd", "interface", "dns", "command"]);
+const PROBE_KINDS = new Set<LeafProbeKind>(["http", "tcp", "launchd", "interface", "dns", "command"]);
+export const MAX_COMPOSITE_CHECKS = 8;
+const COMPOSITE_CHECK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const ALLOWED_COMMAND_PROBE = ["/usr/sbin/scutil", "--dns"] as const;
 const LAUNCHD_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const LAUNCHD_DOMAIN_RE = /^(gui\/\d+|user\/\d+|system)$/;
@@ -37,6 +41,14 @@ export function isAllowedCommandProbe(argv: unknown): argv is [string, string] {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isLeafProbeKind(value: unknown): value is LeafProbeKind {
+  return typeof value === "string" && PROBE_KINDS.has(value as LeafProbeKind);
+}
+
+export function isCompositeCheckId(value: unknown): value is string {
+  return typeof value === "string" && COMPOSITE_CHECK_ID_RE.test(value);
 }
 
 function positiveInt(value: unknown, field: string, max: number): number {
@@ -111,17 +123,17 @@ function validateJsonEquals(value: unknown, field: string): JsonFieldCheck[] {
   });
 }
 
-function validateProbe(probe: unknown, where: string): ProbeSettings {
+function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
   if (!isRecord(probe)) {
     throw new Error(`${where}.probe must be an object`);
   }
 
   const rawKind = probe.kind;
-  const kind: ProbeKind =
+  const kind: LeafProbeKind =
     rawKind === undefined
       ? "http"
-      : typeof rawKind === "string" && PROBE_KINDS.has(rawKind as ProbeKind)
-        ? (rawKind as ProbeKind)
+      : isLeafProbeKind(rawKind)
+        ? rawKind
         : (() => {
             throw new Error(
               `${where}.probe.kind must be one of http, tcp, launchd, interface, dns, command`,
@@ -294,6 +306,44 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
   }
 }
 
+function validateCompositeProbe(probe: Record<string, unknown>, where: string): CompositeProbeSettings {
+  const field = `${where}.probe`;
+  const { mode, checks, intervalMs } = probe;
+  if (Object.keys(probe).some((key) => !["kind", "mode", "intervalMs", "checks"].includes(key))) {
+    throw new Error(`${field} accepts only kind, mode, intervalMs and checks`);
+  }
+  if (mode !== "all" && mode !== "any") throw new Error(`${field}.mode must be all or any`);
+  if (!Array.isArray(checks) || checks.length < 2 || checks.length > MAX_COMPOSITE_CHECKS) {
+    throw new Error(`${field}.checks must contain 2 to ${MAX_COMPOSITE_CHECKS} checks`);
+  }
+  const ids = new Set<string>();
+  return {
+    kind: "composite",
+    mode,
+    intervalMs: intervalMs === undefined ? 30_000 : boundedInt(intervalMs, `${field}.intervalMs`, 100, 3_600_000),
+    checks: checks.map((check: unknown, index) => {
+      const entry = `${field}.checks[${index}]`;
+      if (!isRecord(check) || !isCompositeCheckId(check.id) ||
+          Object.keys(check).some((key) => key !== "id" && key !== "probe")) {
+        throw new Error(`${entry} requires a valid id and a probe`);
+      }
+      if (ids.has(check.id)) throw new Error(`${entry} has duplicate check id: ${check.id}`);
+      ids.add(check.id);
+      if (isRecord(check.probe) && (check.probe.kind === "composite" || check.probe.intervalMs !== undefined)) {
+        throw new Error(`${entry}.probe must be a leaf probe without intervalMs`);
+      }
+      const { intervalMs: _unused, ...leaf } = validateLeafProbe(check.probe, entry);
+      return { id: check.id, probe: leaf };
+    }),
+  };
+}
+
+function validateProbe(probe: unknown, where: string): ProbeSettings {
+  return isRecord(probe) && probe.kind === "composite"
+    ? validateCompositeProbe(probe, where)
+    : validateLeafProbe(probe, where);
+}
+
 function validateTarget(value: unknown, index: number): TargetConfig {
   const where = `targets[${index}]`;
   if (!isRecord(value)) {
@@ -309,6 +359,7 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     name,
     probe: validateProbe(value.probe, where),
   };
+  const composite = target.probe.kind === "composite";
 
   if (value.dependsOn !== undefined) {
     if (!Array.isArray(value.dependsOn)) {
@@ -341,6 +392,9 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     }
     if (typeof recovery.allowed !== "boolean") {
       throw new Error(`${where}.recovery.allowed must be a boolean`);
+    }
+    if (composite && recovery.allowed) {
+      throw new Error(`${where}.recovery cannot enable actions for a read-only composite probe`);
     }
     const field = `${where}.recovery`;
     // Old disabled entries can load safely because their shell commands are discarded.
@@ -400,8 +454,8 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     };
   }
 
-  if (value.policy !== undefined) {
-    const policy = value.policy;
+  if (value.policy !== undefined || composite) {
+    const policy = value.policy === undefined ? {} : value.policy;
     if (!isRecord(policy)) {
       throw new Error(`${where}.policy must be an object`);
     }
@@ -413,7 +467,10 @@ function validateTarget(value: unknown, index: number): TargetConfig {
     if (typeof priority !== "string" || !PRIORITIES.has(priority as Priority)) {
       throw new Error(`${where}.policy.priority must be one of P0, P1, P2, P3, P4`);
     }
-    const handler = policy.handler === undefined ? "deterministic" : policy.handler;
+    const handler = policy.handler === undefined ? (composite ? "observe" : "deterministic") : policy.handler;
+    if (composite && handler !== "observe" && handler !== "escalate") {
+      throw new Error(`${where}.policy.handler must be observe or escalate for a read-only composite probe`);
+    }
     if (typeof handler !== "string" || !HANDLERS.has(handler as HandlerPolicy)) {
       throw new Error(
         `${where}.policy.handler must be one of observe, deterministic, local-agent, escalate`,

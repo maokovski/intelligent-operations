@@ -224,6 +224,43 @@ test("validates probe.intervalMs defaults and bounds", () => {
   }
 });
 
+test("validates flat read-only probe composition and keeps child scheduling at the target", () => {
+  const checks = [
+    { id: "listener", probe: { kind: "tcp", host: "127.0.0.1", port: 12345 } },
+    { id: "http", probe: { url: "http://127.0.0.1:12345/health" } },
+  ];
+  const probe = { kind: "composite", mode: "all", checks };
+  const validated = validateConfig({ targets: [{ name: "service", probe }] });
+  const target = validated.targets[0];
+  assert.equal(target?.policy?.handler, "observe");
+  assert.equal(target?.probe.intervalMs, 30_000);
+  assert.equal(target?.probe.kind, "composite");
+  assert.equal(target.probe.checks[0]?.probe.intervalMs, undefined);
+  assert.deepEqual(validateConfig(JSON.parse(JSON.stringify(validated))), validated);
+
+  for (const invalid of [
+    { ...probe, checks: [] },
+    { ...probe, checks: checks.slice(0, 1) },
+    { ...probe, checks: Array(9).fill(checks[0]) },
+    { ...probe, mode: "xor" },
+    { ...probe, reference: "another-target" },
+    { ...probe, checks: [checks[0], { ...checks[1], id: "listener" }] },
+    { ...probe, checks: [checks[0], { ...checks[1], id: "no spaces" }] },
+    { ...probe, checks: [checks[0], { id: "nested", probe }] },
+    { ...probe, checks: [checks[0], { id: "interval", probe: { ...checks[1]?.probe, intervalMs: 100 } }] },
+    { ...probe, checks: [checks[0], { id: "external", target: "another-target" }] },
+    { ...probe, checks: [checks[0], { id: "bad-leaf", probe: { kind: "command", argv: ["/usr/bin/true"] } }] },
+  ]) {
+    assert.throws(() => validateConfig({ targets: [{ name: "service", probe: invalid }] }), /probe/);
+  }
+  for (const policy of [{ handler: "local-agent" }, { handler: "deterministic" }]) {
+    assert.throws(() => validateConfig({ targets: [{ name: "service", probe, policy }] }), /read-only composite/);
+  }
+  assert.throws(() => validateConfig({
+    targets: [{ name: "service", probe, recovery: { kind: "restart", allowed: true } }],
+  }), /read-only composite/);
+});
+
 test("validates optional HTTP JSON field checks", () => {
   const url = "http://127.0.0.1:8080/health";
   const jsonEquals = [

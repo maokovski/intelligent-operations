@@ -6,7 +6,7 @@ import {
   requireAuthorizedRestart,
 } from "../executor/executor.ts";
 import { appendIncident, defaultStateDir } from "../incidents/store.ts";
-import { probe } from "../monitor/probe.ts";
+import { probe, probeTimeoutMs } from "../monitor/probe.ts";
 import { deterministicRecoveryHandler } from "../recovery/deterministic.ts";
 import type {
   ActionEvent,
@@ -72,19 +72,19 @@ function resolveParentTargets(
 }
 
 function computeStaleLockMs(target: TargetConfig, parents: readonly TargetConfig[]): number {
-  const probeTimeoutMs = target.probe.timeoutMs ?? 3000;
+  const targetProbeTimeoutMs = probeTimeoutMs(target.probe);
   const recoveryTimeoutMs = target.recovery?.timeoutMs ?? 15_000;
   const verifyAttempts = target.verification?.attempts ?? 5;
   const verifyDelayMs = target.verification?.delayMs ?? 1000;
   // Parent checks run sequentially under the lock. Reserve an extra second
   // per check for bounded subprocess cleanup after timeouts.
   const parentChecksMs = parents.reduce(
-    (total, parent) => total + (parent.probe.timeoutMs ?? 3000) + 1000,
+    (total, parent) => total + probeTimeoutMs(parent.probe) + 1000,
     0,
   );
   const maxRunMs =
-    probeTimeoutMs + parentChecksMs + recoveryTimeoutMs +
-    verifyAttempts * (probeTimeoutMs + verifyDelayMs) + 30_000;
+    targetProbeTimeoutMs + parentChecksMs + recoveryTimeoutMs +
+    verifyAttempts * (targetProbeTimeoutMs + verifyDelayMs) + 30_000;
   return Math.max(DEFAULT_STALE_LOCK_MS, maxRunMs);
 }
 
@@ -253,6 +253,12 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
 
       if (persist) {
+        if (initialProbe.composite !== undefined) {
+          stateToSave = { ...stateToSave, lastCompositeProbe: initialProbe.composite };
+        } else if (stateToSave.lastCompositeProbe !== undefined) {
+          const { lastCompositeProbe: _previous, ...withoutComposite } = stateToSave;
+          stateToSave = withoutComposite;
+        }
         if (record.outcome === "resolved_externally") {
           // Keep the incident open if writing its closure evidence fails.
           await appendIncident(record, stateDir);

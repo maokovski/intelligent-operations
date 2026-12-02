@@ -13,7 +13,8 @@ export type LifecycleState =
   | "cooldown"
   | "escalated";
 
-export type ProbeKind = "http" | "tcp" | "launchd" | "interface" | "dns" | "command";
+export type LeafProbeKind = "http" | "tcp" | "launchd" | "interface" | "dns" | "command";
+export type ProbeKind = LeafProbeKind | "composite";
 
 export type JsonFieldCheck = {
   path: string[];
@@ -72,13 +73,22 @@ export type CommandProbeSettings = {
   intervalMs?: number;
 };
 
-export type ProbeSettings =
+export type LeafProbeSettings =
   | HttpProbeSettings
   | TcpProbeSettings
   | LaunchdProbeSettings
   | InterfaceProbeSettings
   | DnsProbeSettings
   | CommandProbeSettings;
+
+export type CompositeProbeSettings = {
+  kind: "composite";
+  mode: "all" | "any";
+  intervalMs?: number;
+  checks: { id: string; probe: LeafProbeSettings }[];
+};
+
+export type ProbeSettings = LeafProbeSettings | CompositeProbeSettings;
 
 export type RecoverySettings = {
   kind: "restart";
@@ -123,6 +133,15 @@ export type Config = {
   targets: TargetConfig[];
 };
 
+export type ProbeVerdict = "healthy" | "unhealthy" | "indeterminate";
+
+export type CompositeProbeEvidence = {
+  mode: CompositeProbeSettings["mode"];
+  verdict: ProbeVerdict;
+  at: string;
+  checks: { id: string; kind: LeafProbeKind; verdict: ProbeVerdict; at: string; status?: number }[];
+};
+
 export type ProbeEvent = {
   ok: boolean;
   /** The observation could not establish whether the target met its health contract. */
@@ -133,6 +152,7 @@ export type ProbeEvent = {
   error?: string;
   latencyMs: number;
   at: string;
+  composite?: CompositeProbeEvidence;
 };
 
 export type ActionEvent = {
@@ -192,6 +212,7 @@ export type TargetState = {
   lastUnknownAt?: string;
   lastStartFailure?: string;
   lastProbeAt?: string;
+  lastCompositeProbe?: CompositeProbeEvidence;
   lastOutcome?: IncidentOutcome;
   lastAlertedIncidentId?: string;
   lastAlertedOutcome?: EscalateOutcome;

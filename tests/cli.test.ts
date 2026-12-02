@@ -12,7 +12,7 @@ import { readRecentIncidents } from "../src/incidents/store.ts";
 import { initialTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { IncidentRecord } from "../src/types.ts";
 import { createAlertRecord, enqueueAlert } from "../src/verification/notifier.ts";
-import { waitFor } from "./helpers.ts";
+import { freePort, waitFor } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
 const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -33,6 +33,143 @@ async function runCli(
     };
   }
 }
+
+test("CLI composes live proxy checks, explains failures, and records external recovery", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-composition-"));
+  const configPath = join(dir, "targets.json");
+  const stateDir = join(dir, "state");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  let upstreamBody = '{"forwarded":true}';
+  let forwarded = 0;
+  const upstream = http.createServer((request, response) => {
+    response.end(request.url === "/backup" ? '{"forwarded":true}' : upstreamBody);
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+  const proxy = http.createServer(async (_request, response) => {
+    forwarded += 1;
+    try {
+      const result = await fetch(upstreamUrl, { signal: AbortSignal.timeout(1000) });
+      const body = await result.text();
+      response.writeHead(result.status).end(body);
+    } catch {
+      response.writeHead(502).end();
+    }
+  });
+  const port = await freePort();
+  let stopWatch: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try {
+      await stopWatch?.();
+    } finally {
+      await Promise.all([proxy, upstream].map((server) => new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      })));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const readiness = (url: string) => ({
+    url, timeoutMs: 2000, jsonEquals: [{ path: ["forwarded"], equals: true }],
+  });
+  const forwardCheck = readiness(`http://127.0.0.1:${port}/check-forwarding?secret=isolated`);
+  await writeFile(configPath, JSON.stringify({
+    targets: [
+      {
+        name: "proxy",
+        probe: {
+          kind: "composite", mode: "all", intervalMs: 200,
+          checks: [
+            { id: "listener", probe: { kind: "tcp", host: "127.0.0.1", port } },
+            { id: "forwarding", probe: forwardCheck },
+          ],
+        },
+        guardrails: { confirmFailures: 2 },
+        policy: { handler: "escalate" },
+      },
+      {
+        name: "redundant-entry",
+        probe: {
+          kind: "composite", mode: "any",
+          checks: [
+            { id: "proxy", probe: forwardCheck },
+            { id: "backup", probe: readiness(upstreamUrl + "/backup") },
+          ],
+        },
+      },
+    ],
+  }));
+  const validate = (...args: string[]) => runCli(["validate", "-c", configPath, ...args], env);
+  const plan = await validate();
+  assert.equal(plan.code, 0);
+  assert.equal(forwarded, 0);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+  assert.doesNotMatch(plan.stdout, /secret=isolated/);
+  assert.deepEqual(JSON.parse(plan.stdout).targets[0].probePlan, {
+    mode: "all", intervalMs: 200,
+    checks: [{ id: "listener", kind: "tcp", timeoutMs: 3000 }, { id: "forwarding", kind: "http", timeoutMs: 2000 }],
+  });
+  const down = await validate("--probe");
+  assert.equal(down.code, 1);
+  const downTargets = JSON.parse(down.stdout).targets;
+  assert.equal(downTargets[0].probeResult.composite.verdict, "unhealthy");
+  assert.equal(downTargets[0].probeResult.composite.checks[0].verdict, "unhealthy");
+  assert.equal(downTargets[1].probeResult.composite.verdict, "healthy");
+  assert.deepEqual(downTargets[1].probeResult.composite.checks.map((check: { verdict: string }) => check.verdict),
+    ["unhealthy", "healthy"]);
+
+  await new Promise<void>((resolve) => proxy.listen(port, "127.0.0.1", resolve));
+  const child = spawn(process.execPath, [cliPath, "watch", "-c", configPath, "-t", "proxy"], {
+    env, stdio: "ignore",
+  });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  stopWatch = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    assert.equal(await closed, 0);
+  };
+  const readStatus = async () => {
+    const output = await runCli(["status", "-c", configPath, "-t", "proxy"], env);
+    assert.equal(output.code, 0, output.stderr);
+    assert.doesNotMatch(output.stdout, /secret=isolated|unsafe-fixture-body/);
+    return JSON.parse(output.stdout);
+  };
+  await waitFor(async () => (await readStatus()).targets[0].lastCompositeProbe?.verdict === "healthy");
+  assert.ok(forwarded > 0);
+
+  upstreamBody = "<html>unsafe-fixture-body</html>";
+  await waitFor(async () => (await readStatus()).targets[0].lastOutcome === "escalated");
+  const failed = await readStatus();
+  const unhealthy = failed.targets[0];
+  assert.deepEqual(unhealthy.lastCompositeProbe.checks.map((check: { verdict: string }) => check.verdict),
+    ["healthy", "unhealthy"]);
+  assert.equal(unhealthy.lastCompositeProbe.checks[1].status, 200);
+  assert.equal(failed.pendingAlerts.count, 1);
+
+  upstreamBody = JSON.stringify({ forwarded: true, pad: "x".repeat(65_536) });
+  await waitFor(async () => (await readStatus()).targets[0].lastCompositeProbe?.verdict === "indeterminate");
+  const unknown = await readStatus();
+  const firstUnknown = unknown.targets[0];
+  await waitFor(async () => (await readStatus()).targets[0].lastCompositeProbe.at > firstUnknown.lastCompositeProbe.at);
+  const persistentUnknown = await readStatus();
+  assert.equal(persistentUnknown.targets[0].lastCompositeProbe.verdict, "indeterminate");
+  assert.equal(persistentUnknown.targets[0].consecutiveFailures, firstUnknown.consecutiveFailures);
+  assert.equal(persistentUnknown.pendingAlerts.count, 1);
+
+  upstreamBody = '{"forwarded":true}';
+  await waitFor(async () => {
+    const { targets: [target] } = await readStatus();
+    return target.openIncidentId === null && target.lastCompositeProbe?.verdict === "healthy";
+  });
+  const incidents = await runCli(["incidents", "-t", "proxy"], env);
+  assert.equal(incidents.code, 0);
+  assert.doesNotMatch(incidents.stdout, /secret=isolated|unsafe-fixture-body/);
+  const rows: IncidentRecord[] = JSON.parse(incidents.stdout).incidents;
+  assert.ok(rows.some((row) => row.outcome === "escalated" &&
+    row.evidence.initialProbe?.composite?.checks[1]?.verdict === "unhealthy"));
+  assert.ok(rows.some((row) => row.outcome === "resolved_externally" &&
+    row.evidence.resolvedIncidentId === failed.pendingAlerts.items[0].incidentId));
+});
 
 test("status --runtime shows the watch startup config across disk edits and process exit", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-runtime-"));

@@ -5,6 +5,8 @@ import { isAllowedCommandProbe } from "../config.ts";
 import type {
   CommandProbeRunResult,
   CommandProbeSettings,
+  CompositeProbeEvidence,
+  CompositeProbeSettings,
   DnsProbeSettings,
   HttpProbeSettings,
   InterfaceProbeSettings,
@@ -13,6 +15,7 @@ import type {
   ProbeEvent,
   ProbeOptions,
   ProbeSettings,
+  ProbeVerdict,
   TargetConfig,
   TcpProbeSettings,
 } from "../types.ts";
@@ -62,6 +65,8 @@ function describeError(error: unknown): string {
 
 export function describeProbe(probeConfig: ProbeSettings): string {
   switch (probeConfig.kind) {
+    case "composite":
+      return `composite:${probeConfig.mode}`;
     case undefined:
     case "http":
       return probeConfig.url;
@@ -76,6 +81,51 @@ export function describeProbe(probeConfig: ProbeSettings): string {
     case "command":
       return `command:${probeConfig.argv[0] ?? ""}`;
   }
+}
+
+export function probeTimeoutMs(settings: ProbeSettings): number {
+  return settings.kind === "composite"
+    ? Math.max(...settings.checks.map(({ probe }) => probe.timeoutMs ?? 3000))
+    : settings.timeoutMs ?? 3000;
+}
+
+async function probeComposite(
+  settings: CompositeProbeSettings,
+  name: string,
+  options: ProbeOptions,
+): Promise<ProbeObservation> {
+  const results = await Promise.allSettled(settings.checks.map(({ probe: child }) =>
+    probe({ name, probe: child }, options)
+  ));
+  // Persist results by configured ID without carrying endpoint or raw adapter output.
+  const checks: CompositeProbeEvidence["checks"] = settings.checks.map(({ id, probe: child }, index) => {
+    const result = results[index];
+    const event = result?.status === "fulfilled" ? result.value : undefined;
+    const verdict: ProbeVerdict = event?.ok ? "healthy"
+      : event === undefined || event.indeterminate ? "indeterminate" : "unhealthy";
+    return {
+      id,
+      kind: child.kind ?? "http",
+      verdict,
+      at: event?.at ?? new Date().toISOString(),
+      ...(event?.status === undefined ? {} : { status: event.status }),
+    };
+  });
+  const decisive = settings.mode === "all" ? "unhealthy" : "healthy";
+  let verdict: ProbeVerdict = settings.mode === "all" ? "healthy" : "unhealthy";
+  if (checks.some((check) => check.verdict === decisive)) {
+    verdict = decisive;
+  } else if (checks.some((check) => check.verdict === "indeterminate")) {
+    verdict = "indeterminate";
+  }
+  return {
+    ok: verdict === "healthy",
+    kind: "composite",
+    ...(verdict === "indeterminate"
+      ? { indeterminate: true, error: "composite probe could not determine health" }
+      : verdict === "unhealthy" ? { error: "composite probe conditions were not met" } : {}),
+    composite: { mode: settings.mode, verdict, at: new Date().toISOString(), checks },
+  };
 }
 
 async function checkHttpJson(
@@ -409,7 +459,7 @@ async function probeCommand(
  */
 export async function probe(target: TargetConfig, options: ProbeOptions = {}): Promise<ProbeEvent> {
   const started = Date.now();
-  const configuredTimeoutMs = target.probe.timeoutMs ?? 3000;
+  const configuredTimeoutMs = probeTimeoutMs(target.probe);
   // Verification may request one final observation with an already-aborted signal.
   const timeoutMs =
     options.signal?.aborted === true ? Math.min(configuredTimeoutMs, 1000) : configuredTimeoutMs;
@@ -418,6 +468,9 @@ export async function probe(target: TargetConfig, options: ProbeOptions = {}): P
 
   let outcome: ProbeObservation;
   switch (target.probe.kind) {
+    case "composite":
+      outcome = await probeComposite(target.probe, target.name, options);
+      break;
     case undefined:
     case "http":
       outcome = await probeHttp(target.probe, timeoutMs, activeSignal, options);
@@ -442,6 +495,6 @@ export async function probe(target: TargetConfig, options: ProbeOptions = {}): P
   return {
     ...outcome,
     latencyMs: Date.now() - started,
-    at: new Date().toISOString(),
+    at: outcome.composite?.at ?? new Date().toISOString(),
   };
 }

@@ -132,6 +132,49 @@ test("HTTP JSON checks bound a stalled body and distinguish cancellation from ti
   assert.equal(result.indeterminate, true);
 });
 
+test("composite probes evaluate the three-value truth table in either order and retain every check", async () => {
+  const cases = [
+    ["healthy", "healthy", "healthy", "healthy"],
+    ["healthy", "unhealthy", "unhealthy", "healthy"],
+    ["healthy", "indeterminate", "indeterminate", "healthy"],
+    ["unhealthy", "unhealthy", "unhealthy", "unhealthy"],
+    ["unhealthy", "indeterminate", "unhealthy", "indeterminate"],
+    ["indeterminate", "indeterminate", "indeterminate", "indeterminate"],
+  ] as const;
+  for (const [left, right, all, any] of cases) {
+    for (const mode of ["all", "any"] as const) {
+      for (const ordered of [[left, right], [right, left]]) {
+        let calls = 0;
+        const event = await probe({
+          name: "combo",
+          probe: {
+            kind: "composite",
+            mode,
+            checks: ordered.map((value, index) => ({
+              id: `check-${index}`,
+              probe: { url: `http://localhost/${value}?fixture-secret=hidden` },
+            })),
+          },
+        }, {
+          fetchImpl: async (url) => {
+            calls += 1;
+            const path = new URL(String(url)).pathname;
+            if (path === "/indeterminate") throw new Error("fixture-secret=hidden");
+            return new Response(null, { status: path === "/healthy" ? 200 : 503 });
+          },
+        });
+        const expected = mode === "all" ? all : any;
+        assert.equal(calls, 2);
+        assert.equal(event.composite?.verdict, expected);
+        assert.equal(event.ok, expected === "healthy");
+        assert.equal(event.indeterminate, expected === "indeterminate" ? true : undefined);
+        assert.deepEqual(event.composite?.checks.map((check) => check.verdict), ordered);
+        assert.doesNotMatch(JSON.stringify(event), /fixture-secret|localhost/);
+      }
+    }
+  }
+});
+
 test("probe reports an error when nothing listens", async () => {
   const port = await freePort();
   const result = await probe(targetFor(`http://127.0.0.1:${port}/health`));
