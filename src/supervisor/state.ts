@@ -142,28 +142,45 @@ export function initialTargetState(targetName: string, nowIso = new Date().toISO
   };
 }
 
+type TargetStateRead =
+  | { status: "available"; state: TargetState }
+  | { status: "missing" }
+  | { status: "corrupt" | "unreadable"; error: unknown };
+
+async function readStateFile(path: string, targetName?: string): Promise<TargetStateRead> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    return isEnoent(error) ? { status: "missing" } : { status: "unreadable", error };
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isValidTargetState(parsed) && (targetName === undefined || parsed.target === targetName)) {
+      return { status: "available", state: parsed };
+    }
+  } catch {
+    // Do not include raw JSON in diagnostics.
+  }
+  const subject = targetName === undefined ? "" : ` for target ${targetName}`;
+  return { status: "corrupt", error: new Error(`invalid state file${subject}: ${path}`) };
+}
+
+export function readTargetState(targetName: string, stateDir = defaultStateDir()): Promise<TargetStateRead> {
+  return readStateFile(stateFilePath(targetName, stateDir), targetName);
+}
+
 export async function loadTargetState(
   targetName: string,
   stateDir = defaultStateDir(),
   nowIso = new Date().toISOString(),
 ): Promise<TargetState> {
-  const path = stateFilePath(targetName, stateDir);
-  let raw: string;
-  try {
-    raw = await readFile(path, "utf8");
-  } catch (error) {
-    if (isEnoent(error)) {
-      return initialTargetState(targetName, nowIso);
-    }
-    throw error;
-  }
-
-  // Reject unreadable guardrails rather than treating a damaged file as a fresh target.
-  const parsed: unknown = JSON.parse(raw);
-  if (!isValidTargetState(parsed) || parsed.target !== targetName) {
-    throw new Error(`invalid state file for target ${targetName}: ${path}`);
-  }
-  return parsed;
+  const result = await readTargetState(targetName, stateDir);
+  if (result.status === "available") return result.state;
+  if (result.status === "missing") return initialTargetState(targetName, nowIso);
+  // Do not reset guardrails after a state file is damaged or unreadable.
+  throw result.error;
 }
 
 export async function saveTargetState(
@@ -201,15 +218,8 @@ export async function listTargetStates(stateDir = defaultStateDir()): Promise<Ta
     if (!entry.endsWith(".json")) {
       continue;
     }
-    try {
-      const raw = await readFile(join(dir, entry), "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (isValidTargetState(parsed)) {
-        states.push(parsed);
-      }
-    } catch {
-      // Ignore unreadable or partially removed entries when listing status.
-    }
+    const result = await readStateFile(join(dir, entry));
+    if (result.status === "available") states.push(result.state);
   }
   return states.sort((a, b) => a.target.localeCompare(b.target));
 }

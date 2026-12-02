@@ -65,6 +65,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 查询实际正在巡检的目标时，使用与守护进程相同的 `IOA_STATE_DIR` 运行 `node src/cli.ts status --runtime`。输出包含启动时加载的绝对配置路径、启动及最近心跳时间、实际巡检的目标与恢复授权。状态为 `running`、`stopped` 或 `unknown`。它反映巡检进程状态，单个目标的健康证据见 `status --config <path>`。后者显示本次读取的磁盘配置并按目标名关联状态，适合检查待部署配置。
 
+`status --config <path>` 的 `stateStatus` 区分状态可读（`available`）、文件缺失（`missing`）、内容损坏（`corrupt`）和读取失败（`unreadable`）。损坏或读取失败的目标显示未知的生命周期、失败计数和维护状态，其余目标照常展示。
+
 ## 文档
 
 - [配置监控目标](./docs/target-authoring-guide.md)
