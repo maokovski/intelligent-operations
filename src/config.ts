@@ -4,6 +4,7 @@ import type {
   Config,
   EscalateOutcome,
   HandlerPolicy,
+  JsonFieldCheck,
   Priority,
   ProbeKind,
   ProbeSettings,
@@ -88,6 +89,28 @@ function boundedInt(value: unknown, field: string, min: number, max: number): nu
   return value;
 }
 
+function validateJsonEquals(value: unknown, field: string): JsonFieldCheck[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 16) {
+    throw new Error(`${field} must contain 1 to 16 field checks`);
+  }
+  return value.map((check: unknown, index) => {
+    const entry = `${field}[${index}]`;
+    if (!isRecord(check) || Object.keys(check).some((key) => key !== "path" && key !== "equals")) {
+      throw new Error(`${entry} must contain path and equals`);
+    }
+    const { path, equals } = check;
+    if (!Array.isArray(path) || path.length === 0 || path.length > 8 ||
+        !path.every((key) => typeof key === "string" && key.length > 0 && key.length <= 128)) {
+      throw new Error(`${entry}.path must contain 1 to 8 non-empty object keys of at most 128 characters`);
+    }
+    if (equals !== null && typeof equals !== "string" && typeof equals !== "boolean" &&
+        !(typeof equals === "number" && Number.isFinite(equals))) {
+      throw new Error(`${entry}.equals must be a JSON scalar`);
+    }
+    return { path: [...path], equals };
+  });
+}
+
 function validateProbe(probe: unknown, where: string): ProbeSettings {
   if (!isRecord(probe)) {
     throw new Error(`${where}.probe must be an object`);
@@ -105,6 +128,9 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
             );
           })();
 
+  if (probe.jsonEquals !== undefined && kind !== "http") {
+    throw new Error(`${where}.probe.jsonEquals requires an HTTP GET probe`);
+  }
   const timeoutMs = optionalInt(probe.timeoutMs, `${where}.probe.timeoutMs`, MAX_TIMEOUT_MS, 3000);
   const intervalMs =
     probe.intervalMs === undefined
@@ -118,6 +144,12 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
       }
       if (probe.method !== undefined && probe.method !== "GET" && probe.method !== "HEAD") {
         throw new Error(`${where}.probe.method must be GET or HEAD`);
+      }
+      const jsonEquals = probe.jsonEquals === undefined
+        ? undefined
+        : validateJsonEquals(probe.jsonEquals, `${where}.probe.jsonEquals`);
+      if (jsonEquals !== undefined && probe.method === "HEAD") {
+        throw new Error(`${where}.probe.jsonEquals requires an HTTP GET probe`);
       }
       let expectedStatus: number | undefined;
       if (probe.expectedStatus !== undefined) {
@@ -133,6 +165,7 @@ function validateProbe(probe: unknown, where: string): ProbeSettings {
         method: probe.method,
         timeoutMs,
         expectedStatus,
+        ...(jsonEquals !== undefined ? { jsonEquals } : {}),
         intervalMs,
       };
     }

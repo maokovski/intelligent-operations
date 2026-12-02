@@ -8,6 +8,7 @@ import type {
   DnsProbeSettings,
   HttpProbeSettings,
   InterfaceProbeSettings,
+  JsonFieldCheck,
   LaunchdProbeSettings,
   ProbeEvent,
   ProbeOptions,
@@ -39,6 +40,7 @@ function networkFailure(error: unknown, codes: readonly string[]): boolean {
 }
 
 const ENDPOINT_FAILURES = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"];
+const MAX_HTTP_JSON_BYTES = 64 * 1024;
 
 function describeError(error: unknown): string {
   if (error instanceof Error) {
@@ -76,6 +78,54 @@ export function describeProbe(probeConfig: ProbeSettings): string {
   }
 }
 
+async function checkHttpJson(
+  body: ReadableStream<Uint8Array> | null,
+  checks: JsonFieldCheck[],
+): Promise<{ ok: boolean; error?: string; indeterminate?: true }> {
+  if (body === null) return { ok: false, error: "expected a JSON response body" };
+  const reader = body.getReader();
+  const bytes = new Uint8Array(MAX_HTTP_JSON_BYTES);
+  let length = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      if (length + value.byteLength > bytes.byteLength) {
+        return { ok: false, indeterminate: true, error: "HTTP JSON response exceeded 64 KiB" };
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+  } finally {
+    if (!complete) void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+
+  let json: unknown;
+  try {
+    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+  } catch {
+    return { ok: false, error: "HTTP response was not valid JSON" };
+  }
+
+  for (const check of checks) {
+    let value = json;
+    for (const key of check.path) {
+      // JSON keys are literal and must exist on the response object itself.
+      if (value === null || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, key)) {
+        return { ok: false, error: "HTTP JSON response did not contain a required field" };
+      }
+      value = (value as Record<string, unknown>)[key];
+    }
+    if (value !== check.equals) return { ok: false, error: "HTTP JSON response field did not match" };
+  }
+  return { ok: true };
+}
+
 async function probeHttp(
   config: HttpProbeSettings,
   timeoutMs: number,
@@ -87,6 +137,7 @@ async function probeHttp(
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const requestSignal =
     activeSignal !== undefined ? AbortSignal.any([timeoutSignal, activeSignal]) : timeoutSignal;
+  let status: number | undefined;
 
   try {
     const response = await fetchImpl(config.url, {
@@ -94,21 +145,26 @@ async function probeHttp(
       redirect: "manual", // Check the configured endpoint's response, including redirects.
       signal: requestSignal,
     });
-    const body = response.body;
-    if (body !== null) {
-      await body.cancel().catch(() => undefined);
+    status = response.status;
+    if (status === expectedStatus && config.jsonEquals !== undefined) {
+      return { kind: "http", status, ...await checkHttpJson(response.body, config.jsonEquals) };
     }
+    await response.body?.cancel().catch(() => undefined);
     return {
       ok: response.status === expectedStatus,
       kind: "http",
       status: response.status,
     };
   } catch (error) {
-    const detail = describeError(error);
-    return !activeSignal?.aborted &&
-        (timeoutSignal.aborted || networkFailure(error, ENDPOINT_FAILURES))
-      ? { ok: false, kind: "http", error: detail }
+    const detail = status === undefined ? describeError(error)
+      : activeSignal?.aborted ? "HTTP JSON response read cancelled"
+      : timeoutSignal.aborted ? "HTTP JSON response timed out"
+      : "HTTP JSON response could not be read";
+    const unavailable = !activeSignal?.aborted &&
+      (timeoutSignal.aborted || networkFailure(error, ENDPOINT_FAILURES));
+    const observation = unavailable ? { ok: false, kind: "http" as const, error: detail }
       : indeterminate("http", detail);
+    return status === undefined ? observation : { ...observation, status };
   }
 }
 

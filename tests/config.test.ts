@@ -224,6 +224,29 @@ test("validates probe.intervalMs defaults and bounds", () => {
   }
 });
 
+test("validates optional HTTP JSON field checks", () => {
+  const url = "http://127.0.0.1:8080/health";
+  const jsonEquals = [
+    { path: ["service", "ready"], equals: true },
+    { path: ["queued"], equals: 0 },
+    { path: ["error"], equals: null },
+  ];
+  const readProbe = (probe: unknown) => validateConfig({ targets: [{ name: "svc", probe }] }).targets[0]?.probe;
+  assert.deepEqual(readProbe({ url, jsonEquals }), { ...readProbe({ url }), jsonEquals });
+  assert.ok(!Object.hasOwn(readProbe({ url })!, "jsonEquals"));
+  for (const bad of [
+    [], null, [{ path: [], equals: true }], [{ path: [0], equals: true }],
+    [{ path: [""], equals: 0 }], [{ path: Array(9).fill("nested"), equals: true }],
+    [{ path: ["x".repeat(129)], equals: null }], Array(17).fill(jsonEquals[0]),
+    [{ path: ["ready"] }], [{ path: ["ready"], equals: {} }],
+    [{ path: ["ready"], equals: Infinity }], [{ path: ["ready"], equals: true, typo: true }],
+  ]) {
+    assert.throws(() => readProbe({ url, jsonEquals: bad }), /jsonEquals/);
+  }
+  assert.throws(() => readProbe({ url, method: "HEAD", jsonEquals }), /requires an HTTP GET/);
+  assert.throws(() => readProbe({ kind: "tcp", host: "127.0.0.1", port: 8080, jsonEquals }), /requires an HTTP GET/);
+});
+
 test("validates capability probe catalog kinds and rejects invalid definitions or unlisted commands", () => {
   const cfg = validateConfig({
     targets: [

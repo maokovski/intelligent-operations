@@ -15,12 +15,18 @@ export type LifecycleState =
 
 export type ProbeKind = "http" | "tcp" | "launchd" | "interface" | "dns" | "command";
 
+export type JsonFieldCheck = {
+  path: string[];
+  equals: string | number | boolean | null;
+};
+
 export type HttpProbeSettings = {
   kind?: "http";
   url: string;
   method?: "GET" | "HEAD";
   timeoutMs?: number;
   expectedStatus?: number;
+  jsonEquals?: JsonFieldCheck[];
   intervalMs?: number;
 };
 
