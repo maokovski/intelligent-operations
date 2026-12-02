@@ -9,7 +9,7 @@ import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts"
 import { watchTargets } from "./monitor/watcher.ts";
 import { activeDeadline } from "./supervisor/classifier.ts";
 import { handleTarget } from "./supervisor/handle.ts";
-import { DEFAULT_PAUSE_MS, listTargetStates, MAX_PAUSE_MS, setTargetPause } from "./supervisor/state.ts";
+import { DEFAULT_PAUSE_MS, MAX_PAUSE_MS, readTargetState, setTargetPause } from "./supervisor/state.ts";
 import type { IncidentRecord, TargetConfig } from "./types.ts";
 import { readPendingAlerts } from "./verification/notifier.ts";
 
@@ -268,17 +268,15 @@ async function main(argv: string[]): Promise<number> {
       return 2;
     }
     const stateDir = defaultStateDir();
-    const [persistedStates, allAlerts] = await Promise.all([
-      listTargetStates(stateDir),
-      readPendingAlerts(stateDir),
-    ]);
     // State is keyed by target name and may have been recorded under a different config.
-    const stateMap = new Map(persistedStates.map((entry) => [entry.target, entry]));
     const nowMs = Date.now();
-    const targets = selected.map((target) => {
-      const state = stateMap.get(target.name);
+    const targets = [];
+    for (const target of selected) {
+      const result = await readTargetState(target.name, stateDir);
+      const state = result.status === "available" ? result.state : undefined;
+      const missing = result.status === "missing";
       const probeKind = target.probe.kind ?? "http";
-      return {
+      targets.push({
         target: target.name,
         probeKind,
         probe: describeProbe(target.probe),
@@ -293,18 +291,20 @@ async function main(argv: string[]): Promise<number> {
           priority: target.policy?.priority ?? "P2",
           handler: target.policy?.handler ?? "deterministic",
         },
-        lifecycle: state?.lifecycle ?? "idle",
-        consecutiveFailures: state?.consecutiveFailures ?? 0,
+        stateStatus: result.status,
+        lifecycle: state?.lifecycle ?? (missing ? "idle" : null),
+        consecutiveFailures: state?.consecutiveFailures ?? (missing ? 0 : null),
         openIncidentId: state?.openIncidentId ?? null,
         cooldownUntil: state?.cooldownUntil ?? null,
-        paused: activeDeadline(state?.pausedUntil, nowMs) !== undefined,
+        paused: state === undefined ? (missing ? false : null) : activeDeadline(state.pausedUntil, nowMs) !== undefined,
         pausedUntil: state?.pausedUntil ?? null,
         lastUnknownAt: state?.lastUnknownAt ?? null,
         lastOutcome: state?.lastOutcome ?? null,
         lastProbeAt: state?.lastProbeAt ?? null,
         ...(probeKind === "composite" ? { lastCompositeProbe: state?.lastCompositeProbe ?? null } : {}),
-      };
-    });
+      });
+    }
+    const allAlerts = await readPendingAlerts(stateDir);
     const alerts =
       values.target === undefined
         ? allAlerts

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -33,6 +33,68 @@ async function runCli(
     };
   }
 }
+
+test("CLI status distinguishes missing, corrupt, and unreadable state without permitting recovery", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-state-read-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "targets.json");
+  const stateDir = join(dir, "state-root");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const marker = join(dir, "recovery-ran");
+  const probe = { url: `http://127.0.0.1:${await freePort()}/health` };
+  const names = ["healthy", "never-probed", "corrupt", "unreadable", "wrong-target"];
+  await writeFile(configPath, JSON.stringify({
+    targets: names.map((name) => ({
+      name, probe,
+      ...(name === "corrupt" ? {
+        recovery: {
+          kind: "restart", allowed: true, executable: process.execPath,
+          args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+        },
+      } : {}),
+    })),
+  }));
+
+  await saveTargetState({ ...initialTargetState("healthy"), lastOutcome: "healthy" }, stateDir);
+  const corruptPath = await saveTargetState({
+    ...initialTargetState("corrupt"), lifecycle: "escalated", lastUnknownAt: "2026-12-02T00:00:00.000Z",
+  }, stateDir);
+  const corrupt = '{"private-fixture-value"';
+  await writeFile(corruptPath, corrupt);
+  const unreadablePath = await saveTargetState(initialTargetState("unreadable"), stateDir);
+  await rm(unreadablePath);
+  await mkdir(unreadablePath);
+  const wrongPath = await saveTargetState(initialTargetState("wrong-target"), stateDir);
+  await writeFile(wrongPath, JSON.stringify(initialTargetState("healthy")));
+
+  const status = await runCli(["status", "-c", configPath], env);
+  assert.equal(status.code, 0, status.stderr);
+  assert.doesNotMatch(status.stdout, /private-fixture-value/);
+  const result = JSON.parse(status.stdout);
+  assert.deepEqual(result.targets.map((item: { target: string; stateStatus: string; lifecycle: string | null }) =>
+    [item.target, item.stateStatus, item.lifecycle]), [
+    ["healthy", "available", "idle"],
+    ["never-probed", "missing", "idle"],
+    ["corrupt", "corrupt", null],
+    ["unreadable", "unreadable", null],
+    ["wrong-target", "corrupt", null],
+  ]);
+  assert.equal(result.targets[0].lastOutcome, "healthy");
+  for (const degraded of result.targets.slice(2)) {
+    assert.equal(degraded.consecutiveFailures, null);
+    assert.equal(degraded.paused, null);
+  }
+
+  const selected = await runCli(["status", "-c", configPath, "-t", "unreadable"], env);
+  assert.equal(selected.code, 0, selected.stderr);
+  assert.deepEqual(JSON.parse(selected.stdout).targets.map((item: { stateStatus: string }) => item.stateStatus), ["unreadable"]);
+  const handle = await runCli(["handle", "-c", configPath, "-t", "corrupt"], env);
+  assert.equal(handle.code, 1);
+  assert.match(handle.stderr, /invalid state file for target corrupt/);
+  assert.doesNotMatch(handle.stderr, /private-fixture-value/);
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.equal(await readFile(corruptPath, "utf8"), corrupt);
+});
 
 test("CLI composes live proxy checks, explains failures, and records external recovery", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-composition-"));
