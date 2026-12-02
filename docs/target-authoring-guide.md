@@ -166,6 +166,38 @@ node src/cli.ts incidents --target peer-ssh-tcp
 - 观察机睡眠、离线或没有运行检查时，外部可达性没有新证据。历史记录仍可用于排查，本机服务结果也继续独立更新。`composite` 的子探针都由同一 IOA 进程执行，两台机器的结果需要分别查看。
 - 隔离验证时，可以在目标机临时启动一个只绑定回环地址的监听器。同端口的本机 TCP 检查应成功，另一台机器经私网地址检查应失败。用临时配置和状态目录保存两份证据，演练结束后停止临时监听器。
 
+### 按需诊断两端的 SSH 连通性
+
+发生故障时，在两端分别采样，再把脱敏文件拿到同一台机器汇总。用同一个新 UUID 标记一次诊断，并确保两端时钟同步。操作者负责选择对应的机器、端口与本机配置。证据文件记录操作者选定的观察角色和结果，来源身份需要由操作者确认。
+
+```sh
+# 在发起诊断的一端生成一次，将同一个值带到另一端。
+case_id=$(node -e 'console.log(require("node:crypto").randomUUID())')
+
+# 在观察机上，例如 MBP。使用上节的对端 TCP 配置。
+node src/cli.ts ssh-observe --case "$case_id" --check peer-ssh-tcp \
+  --config "$peer_config" --target peer-ssh-tcp > peer.json
+```
+
+如果对端握手失败，可在目标机（例如 Mini）执行报告给出的候选检查。用本机配置分别定义一个指向同一服务端口的回环 TCP 探针（`127.0.0.1` 或 `::1`），以及一个要求运行的 Tailnet 服务 `launchd` 探针。下面的目标名称对应本机配置中的条目。
+
+```sh
+node src/cli.ts ssh-observe --case "$case_id" --check local-ssh-tcp \
+  --config "$local_config" --target local-ssh-tcp > local.json
+node src/cli.ts ssh-observe --case "$case_id" --check local-tailnet-service \
+  --config "$local_config" --target local-tailnet-service > tailnet.json
+```
+
+通过已有可信渠道传递实际生成的文件。诊断时只附上已有证据，可随时加入一项新采样重新汇总。同一检查只接受一份证据。同一诊断的配置或对象换了之后，请生成新的 UUID 重新采样。
+
+```sh
+node src/cli.ts diagnose-ssh --evidence peer.json --evidence local.json --evidence tailnet.json
+```
+
+- `verdict` 表示对端的 TCP 握手结果。缺失、超过五分钟的样本或时间戳在未来时，结果为 `indeterminate`，`nextChecks` 会建议重新从对端采样。观察机睡眠或暂时无法接触时，可以先汇总已有文件。
+- 对端握手失败后，`nextChecks` 会列出缺少可判定结果的本机检查。回环端口和 Tailnet 进程状态帮助缩小范围。故障根因、SSH 主机身份与登录仍需要额外证据验证。
+- 两个子命令成功输出 JSON 时均返回退出码 0，包括失败或未知的观测。操作错误返回非零。文件和报告仅包含固定标识、时间与观测结果，报告省略诊断 UUID。命令按次执行，可将文件放在仓库外的临时目录。
+
 ## 安装或更新 macOS 常驻巡检
 
 在目标 Mac 上准备 Node.js 24 或更新版本和一份 IOA 源码，再用普通登录用户运行下面的命令。首次安装和更新使用同一个入口。把端口、主机名、网卡名及服务标签改成目标机实际使用的值。

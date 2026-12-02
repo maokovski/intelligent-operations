@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 import { loadConfig } from "./config.ts";
+import { collectSshEvidence, diagnoseSsh, isSshCaseId, isSshCheckId } from "./diagnostics/ssh.ts";
 import { createLaunchAgentService } from "./deploy/launch-agent.ts";
 import { deployWatch } from "./deploy/watch.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
@@ -27,6 +28,8 @@ Usage:
   node src/cli.ts pause     --config <path> --target <name> [--ttl <duration>]
   node src/cli.ts resume    --config <path> --target <name>
   node src/cli.ts incidents [--target <name>] [--limit <n>]
+  node src/cli.ts ssh-observe --case <uuid> --check <id> --config <path> --target <name>
+  node src/cli.ts diagnose-ssh [--evidence <file>]...
 
 Commands:
   validate   Validate config schema, capability catalog, and optional read-only probes.
@@ -40,6 +43,8 @@ Commands:
   pause      Pause automated actions for one target; exit 3 if busy (retry).
   resume     Clear the maintenance pause; exit 3 if busy (retry).
   incidents  Inspect recent incident records (newest first).
+  ssh-observe  Run one read-only SSH diagnostic check and print redacted evidence.
+  diagnose-ssh Inspect up to three evidence files and suggest the next checks.
 
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
@@ -100,6 +105,9 @@ async function main(argv: string[]): Promise<number> {
       runtime: { type: "boolean" },
       limit: { type: "string", short: "n" },
       ttl: { type: "string" },
+      case: { type: "string" },
+      check: { type: "string" },
+      evidence: { type: "string", multiple: true },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -118,6 +126,45 @@ async function main(argv: string[]): Promise<number> {
   if (values["all-records"] === true && command !== "watch") {
     process.stderr.write("--all-records requires watch\n");
     return 2;
+  }
+
+  if ((values.case !== undefined || values.check !== undefined) && command !== "ssh-observe") {
+    process.stderr.write("--case and --check require ssh-observe\n");
+    return 2;
+  }
+  if (values.evidence !== undefined && command !== "diagnose-ssh") {
+    process.stderr.write("--evidence requires diagnose-ssh\n");
+    return 2;
+  }
+  if (command === "ssh-observe" || command === "diagnose-ssh") {
+    if (positionals.length !== 1 || values.runtime !== undefined ||
+        values.probe !== undefined || values.limit !== undefined) {
+      process.stderr.write("unexpected SSH diagnostic arguments\n");
+      return 2;
+    }
+    if (command === "diagnose-ssh") {
+      if (values.config !== undefined || values.target !== undefined) {
+        process.stderr.write("diagnose-ssh accepts only --evidence files\n");
+        return 2;
+      }
+      const result = await diagnoseSsh(values.evidence ?? []);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    if (!isSshCaseId(values.case) || !isSshCheckId(values.check) ||
+        values.config === undefined || values.target === undefined) {
+      process.stderr.write("ssh-observe requires --case <uuid>, --check <id>, --config and --target\n");
+      return 2;
+    }
+    const config = await loadConfig(values.config);
+    const target = config.targets.find(({ name }) => name === values.target);
+    if (target === undefined) {
+      process.stderr.write("SSH diagnostic target is not configured\n");
+      return 2;
+    }
+    const observation = await collectSshEvidence(values.check, values.case, target);
+    process.stdout.write(`${JSON.stringify(observation, null, 2)}\n`);
+    return 0;
   }
 
   if (values.runtime === true) {
