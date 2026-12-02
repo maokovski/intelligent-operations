@@ -185,6 +185,91 @@ test("HTTP body timeout preserves status evidence and differs from cancellation"
   assert.equal(result.indeterminate, true);
 });
 
+test("composite probes evaluate the three-value truth table in either order and retain every check", async () => {
+  const cases = [
+    ["healthy", "healthy", "healthy", "healthy"],
+    ["healthy", "unhealthy", "unhealthy", "healthy"],
+    ["healthy", "indeterminate", "indeterminate", "healthy"],
+    ["unhealthy", "unhealthy", "unhealthy", "unhealthy"],
+    ["unhealthy", "indeterminate", "unhealthy", "indeterminate"],
+    ["indeterminate", "indeterminate", "indeterminate", "indeterminate"],
+  ] as const;
+  for (const [left, right, all, any] of cases) {
+    for (const mode of ["all", "any"] as const) {
+      for (const ordered of [[left, right], [right, left]]) {
+        let calls = 0;
+        const event = await probe({
+          name: "combo",
+          probe: {
+            kind: "composite",
+            mode,
+            checks: ordered.map((value, index) => ({
+              id: `check-${index}`,
+              probe: { url: `http://localhost/${value}?fixture-secret=hidden` },
+            })),
+          },
+        }, {
+          fetchImpl: async (url) => {
+            calls += 1;
+            const path = new URL(String(url)).pathname;
+            if (path === "/indeterminate") throw new Error("fixture-secret=hidden");
+            return new Response(null, { status: path === "/healthy" ? 200 : 503 });
+          },
+        });
+        const expected = mode === "all" ? all : any;
+        assert.equal(calls, 2);
+        assert.equal(event.composite?.verdict, expected);
+        assert.equal(event.ok, expected === "healthy");
+        assert.equal(event.indeterminate, expected === "indeterminate" ? true : undefined);
+        assert.deepEqual(event.composite?.checks.map((check) => check.verdict), ordered);
+        assert.doesNotMatch(JSON.stringify(event), /fixture-secret|localhost/);
+      }
+    }
+  }
+});
+
+test("composite probes keep HTTP evidence with its own check when checks finish out of order", { timeout: 5000 }, async () => {
+  let releasePrimary!: (response: Response) => void;
+  const primary = new Promise<Response>((resolve) => { releasePrimary = resolve; });
+  let markBackupRead!: () => void;
+  const backupRead = new Promise<void>((resolve) => { markBackupRead = resolve; });
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(new TextEncoder().encode('{"ready":false,"private":"response-only"}'));
+      controller.close();
+      markBackupRead();
+    },
+  }, { highWaterMark: 0 });
+  const running = probe({
+    name: "redundant-api",
+    probe: {
+      kind: "composite",
+      mode: "any",
+      checks: [
+        { id: "primary", probe: { url: "http://localhost/primary", expectedStatus: 204 } },
+        {
+          id: "backup",
+          probe: { url: "http://localhost/backup?private=fixture", jsonEquals: [{ path: ["ready"], equals: true }] },
+        },
+      ],
+    },
+  }, {
+    fetchImpl: async (url) => new URL(String(url)).pathname === "/primary"
+      ? primary
+      : new Response(body, { status: 200 }),
+  });
+  await backupRead;
+  releasePrimary(new Response(null, { status: 204 }));
+
+  const event = await running;
+  assert.equal(event.ok, true);
+  assert.deepEqual(event.composite?.checks.map(({ id, status, verdict }) => ({ id, status, verdict })), [
+    { id: "primary", status: 204, verdict: "healthy" },
+    { id: "backup", status: 200, verdict: "unhealthy" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(event), /localhost|response-only|private=fixture/);
+});
+
 test("probe reports an error when nothing listens", async () => {
   const port = await freePort();
   const result = await probe(targetFor(`http://127.0.0.1:${port}/health`));

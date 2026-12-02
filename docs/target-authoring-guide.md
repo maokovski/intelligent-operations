@@ -12,6 +12,7 @@
 | `interface` | `interface` | macOS 网卡已启用且链路就绪。设 `requireIpv4: true` 可同时检查 IPv4，外部连通性需另测 |
 | `dns` | `hostname` | 本机系统解析器返回记录，可用 `family` 指定 4 或 6。解析成功后仍需另测服务连接 |
 | `command` | `argv` | 当前仅允许 `["/usr/sbin/scutil", "--dns"]`。可以设 `expectedExitCode` 和 `matchStdout`，用于检查本机 DNS 配置。其他命令不能直接作为探针 |
+| `composite` | `mode`、`checks` | 在同一轮执行 2–8 个具名只读检查，按 `all` 或 `any` 合并判定 |
 
 工具无法启动或输出证据不足时，探针会报告 `indeterminate`。依赖目标异常或无法判定时，IOA 会暂缓对子目标的处置。
 
@@ -33,6 +34,32 @@
 每个探针可声明 1–16 个条件。每条路径由 1–8 个对象键组成，点号是普通字符。期望值支持字符串、数字、布尔值和 `null`，按类型和值精确比较。省略 `jsonEquals` 时沿用状态码检查。
 
 响应不是有效 JSON、缺字段、值不匹配或正文超时均判为异常。正文超过 64 KiB 或观测被取消时判为无法判定。探针结果只记录状态码和简短原因，响应正文及字段值不会写入巡检证据。
+
+### 组合多个只读检查
+
+下面是一份 `targets.json`。把两个 URL 换成实际业务的备用入口。只有都明确不可用时，整个入口才判为异常。
+
+```json
+{
+  "targets": [{
+    "name": "redundant-entry",
+    "probe": {
+      "kind": "composite",
+      "mode": "any",
+      "checks": [
+        { "id": "primary", "probe": { "url": "http://127.0.0.1:18080/health" } },
+        { "id": "backup", "probe": { "url": "http://127.0.0.1:18081/health" } }
+      ]
+    }
+  }]
+}
+```
+
+`all` 要求每项健康，有一项明确异常即可判异常。`any` 有一项健康即可判健康，全部明确异常才判异常。证据不足以判为健康或异常时，结果为 `indeterminate`，保留原失败计数。两种模式都会记录各项结果。
+
+检查 ID 在目标内唯一，使用字母或数字开头，后续可加 `_`、`-`，最多 64 个字符。子探针可声明超时，组合目标统一配置 `intervalMs`。组合只支持一层；策略默认 `observe`，可选择 `escalate` 发告警。
+
+`validate --config <path>` 会列出各项类型、超时和判定模式。加 `--probe` 实际检查一次。`status --config <path>` 的 `lastCompositeProbe` 是按目标名查询到的最近巡检结果，应结合 `status --runtime` 所报告的配置路径核对在跑的声明。
 
 ## 可复制的只读配置
 
