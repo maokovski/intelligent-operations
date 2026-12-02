@@ -326,11 +326,9 @@ Commit message format:
 
 文档与代码冲突时，先停下来说明冲突，不要用代码默默改写设计。
 
-## 1. 当前阶段
+## 1. 项目进度
 
-**Phase 1（进行中）：已完成守护进程基础闭环**（HTTP 探针、护栏去抖/冷却/滑窗预算/文件排他锁、策略路由、授权重启、独立验证、JSONL 事故记录、离线告警出箱、`watch` / `status` / `incidents` CLI，无模型）。尚未实现多态能力探针、`dependsOn` 依赖抑制、人工接管结案与本地模型接入。
-
-不要假装已有完整 AIOps 能力。实现顺序按基线文档第 7 节：环境与成熟机制 → 最小事件闭环 → 引入本地模型 → 跨项目集成与故障测试。上一阶段没有可复现证据，不进入下一阶段。
+已发布能力见 [Releases](https://github.com/maokovski/intelligent-operations/releases)，待办与验收进度见 [Open Issues](https://github.com/maokovski/intelligent-operations/issues?q=is%3Aissue+is%3Aopen)。未发布实现以当前分支的代码与可复现证据为准。阶段推进按[架构基线 §7](./Intelligent_Operations_Architecture_V0.1.md#7-验证路径)验收。
 
 ## 2. 不可违背的设计不变量
 
@@ -338,6 +336,8 @@ Commit message format:
 
 | 不变量 | 检查方式 |
 |---|---|
+| Read / Test / Logic / Write 职责分离 | 按[架构基线 §2.4](./Intelligent_Operations_Architecture_V0.1.md#24-能力与业务逻辑)实现。确定性规则和模型共用能力、护栏与验证 |
+| 运行时组合业务逻辑 | 依据业务目标和当前证据逐步选能力。禁止为单一业务新增专用诊断模块，禁止将手写流程文件或人工传递证据文件设为诊断必经步骤 |
 | 事件确认、执行、验证三者分离 | 验证不读取执行器的自述，只用独立探针 |
 | 权限与前置条件在模型之外校验 | 工具输入必须经过 Schema、目标、参数与状态校验 |
 | 恢复成功以独立健康检查为准 | 不以模型摘要、退出码或进程存在单独判定成功 |
