@@ -86,12 +86,6 @@ export function describeProbe(probeConfig: ProbeSettings): string {
   }
 }
 
-export function probeTimeoutMs(settings: ProbeSettings): number {
-  return settings.kind === "composite"
-    ? Math.max(...settings.checks.map(({ probe }) => probe.timeoutMs ?? 3000))
-    : settings.timeoutMs ?? 3000;
-}
-
 async function probeComposite(
   settings: CompositeProbeSettings,
   name: string,
@@ -510,7 +504,7 @@ async function probeCommand(
  */
 export async function probe(target: TargetConfig, options: ProbeOptions = {}): Promise<ProbeEvent> {
   const started = Date.now();
-  const configuredTimeoutMs = probeTimeoutMs(target.probe);
+  const configuredTimeoutMs = target.probe.kind === "composite" ? 3000 : target.probe.timeoutMs ?? 3000;
   // Verification may request one final observation with an already-aborted signal.
   const timeoutMs =
     options.signal?.aborted === true ? Math.min(configuredTimeoutMs, 1000) : configuredTimeoutMs;

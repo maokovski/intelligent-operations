@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import {
   saveTargetState,
   setTargetPause,
 } from "../src/supervisor/state.ts";
+import { leaveOrphanedTargetLock } from "./helpers.ts";
 
 test("saves and loads target state safely including traversal-like target names", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-state-"));
@@ -39,32 +40,55 @@ test("enforces mutual exclusion with per-target lock", async () => {
   const lock2 = await acquireTargetLock("svc-a", stateDir);
   assert.equal(lock2, null);
 
-  await lock1.release();
+  await Promise.all([lock1.release(), lock1.release()]);
   const lock3 = await acquireTargetLock("svc-a", stateDir);
   assert.ok(lock3 !== null);
+  await lock1.release();
+  assert.equal(await acquireTargetLock("svc-a", stateDir), null);
   await lock3.release();
 });
 
-test("recovers stale lock and prevents old holder from releasing newer holder lock", async () => {
-  const stateDir = await mkdtemp(join(tmpdir(), "ioa-stale-lock-"));
-  const baseNow = 1_700_000_000_000;
+test("a lock handle cannot release a replacement owned by a different token", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-lock-replaced-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const target = "replaced";
+  const original = await acquireTargetLock(target, stateDir);
+  assert.ok(original);
+  const dir = join(stateDir, "state");
+  const [name] = await readdir(dir);
+  assert.ok(typeof name === "string" && name.endsWith(".lock"));
+  const path = join(dir, name);
+  const before = JSON.parse(await readFile(path, "utf8"));
+  await rm(path);
+  const replacement = await acquireTargetLock(target, stateDir);
+  assert.ok(replacement);
+  const after = await readFile(path, "utf8");
+  assert.notEqual(JSON.parse(after).token, before.token);
 
-  const oldLock = await acquireTargetLock("svc-b", stateDir, 5000, baseNow);
-  assert.ok(oldLock !== null);
+  await original.release();
+  assert.equal(await readFile(path, "utf8"), after);
+  assert.equal(await acquireTargetLock(target, stateDir), null);
+  await replacement.release();
+});
 
-  // Stale takeover 10 seconds later
-  const newLock = await acquireTargetLock("svc-b", stateDir, 5000, baseNow + 10_000);
-  assert.ok(newLock !== null);
-
-  // Old holder releasing must NOT delete newLock's lock file
-  await oldLock.release();
-  const contended = await acquireTargetLock("svc-b", stateDir, 5000, baseNow + 11_000);
-  assert.equal(contended, null);
-
-  await newLock.release();
-  const reacquired = await acquireTargetLock("svc-b", stateDir, 5000, baseNow + 12_000);
-  assert.ok(reacquired !== null);
-  await reacquired.release();
+test("preserves live locks across forward and backward timestamp changes", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-live-lock-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const lock = await acquireTargetLock("svc-b", stateDir);
+  assert.ok(lock);
+  const statePath = join(stateDir, "state");
+  const [file] = await readdir(statePath);
+  assert.ok(typeof file === "string" && file.endsWith(".lock"));
+  const path = join(statePath, file);
+  const payload = JSON.parse(await readFile(path, "utf8"));
+  for (const delta of [-86_400_000, 86_400_000]) {
+    const shifted = new Date(Date.now() + delta);
+    await writeFile(path, JSON.stringify({ ...payload, acquiredAt: shifted.toISOString() }));
+    await utimes(path, shifted, shifted);
+    assert.equal(await acquireTargetLock("svc-b", stateDir), null);
+    assert.equal((await setTargetPause("svc-b", 60_000, stateDir)).status, "busy");
+  }
+  await lock.release();
 });
 
 test("listTargetStates skips malformed json files", async () => {
@@ -95,22 +119,17 @@ test("loadTargetState rejects invalid optional fields or invalid lifecycle", asy
   await assert.rejects(loadTargetState("svc-c", stateDir));
 });
 
-test("concurrent stale lock takeover grants at most one new lock", async () => {
-  const stateDir = await mkdtemp(join(tmpdir(), "ioa-concurrent-stale-"));
-  const baseNow = 1_700_000_000_000;
+test("concurrent orphaned lock takeover grants at most one new lock", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-concurrent-orphan-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  await leaveOrphanedTargetLock("svc-d", stateDir);
 
-  const stale = await acquireTargetLock("svc-d", stateDir, 1000, baseNow);
-  assert.ok(stale !== null);
-
-  const [a, b, c] = await Promise.all([
-    acquireTargetLock("svc-d", stateDir, 1000, baseNow + 5000),
-    acquireTargetLock("svc-d", stateDir, 1000, baseNow + 5000),
-    acquireTargetLock("svc-d", stateDir, 1000, baseNow + 5000),
-  ]);
-
-  const winners = [a, b, c].filter((item) => item !== null);
+  const results = await Promise.all(Array.from({ length: 8 }, () => acquireTargetLock("svc-d", stateDir)));
+  const winners = results.filter((item) => item !== null);
   assert.equal(winners.length, 1);
+  assert.equal(await acquireTargetLock("svc-d", stateDir), null);
   await winners[0]?.release();
+  assert.deepEqual(await readdir(join(stateDir, "state")), []);
 });
 
 test("targetKey handles all-punctuation names without collision, listTargetStates sorts and filters, and saveTargetState cleans up tmp on failure", async (t) => {
@@ -173,53 +192,39 @@ test("loadTargetState rejects non-object JSON, mismatched target, invalid fields
   await assert.rejects(loadTargetState("svc-v", stateDir), { code: "EISDIR" });
 });
 
-test("lock reaping falls back to mtime on corrupt lock payload and handles stale .reap guards", async (t) => {
-  const stateDir = await mkdtemp(join(tmpdir(), "ioa-lock-mtime-reap-"));
+test("corrupt ownership, permission errors and an existing reaper guard stay busy", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-lock-ambiguous-"));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
+  await leaveOrphanedTargetLock("svc-reap", stateDir);
+  const [name] = await readdir(join(stateDir, "state"));
+  assert.ok(typeof name === "string" && name.endsWith(".lock"));
+  const path = join(stateDir, "state", name);
+  const owner = await readFile(path, "utf8");
+  const { pid, ...record } = JSON.parse(owner);
+  const past = new Date(Date.now() - 86_400_000);
+  for (const corrupt of ["{broken", JSON.stringify(record), JSON.stringify({ ...record, pid: 0 })]) {
+    await writeFile(path, corrupt);
+    await utimes(path, past, past);
+    assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
+    assert.equal(await readFile(path, "utf8"), corrupt);
+  }
+  await writeFile(path, owner);
+  const realKill = process.kill;
+  const killMock = t.mock.method(process, "kill", (candidate: number, signal?: number | NodeJS.Signals) => {
+    if (candidate === pid && signal === 0) throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+    return realKill(candidate, signal);
+  });
+  try {
+    assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
+  } finally {
+    killMock.mock.restore();
+  }
 
-  const lockA = await acquireTargetLock("svc-mtime", stateDir);
-  assert.ok(lockA);
-  const lockFile = (await readdir(join(stateDir, "state"))).find((f) => f.endsWith(".lock"));
-  assert.ok(lockFile);
-  const lockPath = join(stateDir, "state", lockFile);
-
-  // Corrupt lock payload with fresh mtime -> must NOT be reaped.
-  await writeFile(lockPath, "{corrupt", "utf8");
-  assert.equal(await acquireTargetLock("svc-mtime", stateDir, 5000), null);
-
-  // Valid JSON missing acquiredAt with fresh mtime -> must NOT be reaped.
-  await writeFile(lockPath, JSON.stringify({ pid: 1, token: "x" }), "utf8");
-  assert.equal(await acquireTargetLock("svc-mtime", stateDir, 5000), null);
-
-  // Backdate mtime past staleMs -> reaped via mtime fallback.
-  const past = new Date(Date.now() - 20_000);
-  await utimes(lockPath, past, past);
-  const lockB = await acquireTargetLock("svc-mtime", stateDir, 5000);
-  assert.ok(lockB);
-
-  // Double release is idempotent.
-  await lockB.release();
-  await lockB.release();
-
-  // Active .reap guard prevents reaping; stale .reap guard (>10s) is cleared and lock acquired.
-  const nowMs = Date.now();
-  const staleLock = await acquireTargetLock("svc-reap", stateDir, 5000, nowMs - 20_000);
-  assert.ok(staleLock);
-  const reapName = (await readdir(join(stateDir, "state"))).find((f) => f.endsWith(".lock") && f !== lockFile);
-  assert.ok(reapName);
-  const reapPath = join(stateDir, "state", `${reapName}.reap`);
-
-  await writeFile(reapPath, JSON.stringify({ pid: 1, token: "fresh", acquiredAt: new Date(nowMs).toISOString() }), "utf8");
-  assert.equal(await acquireTargetLock("svc-reap", stateDir, 5000, nowMs), null);
-
-  await writeFile(
-    reapPath,
-    JSON.stringify({ pid: 1, token: "stale", acquiredAt: new Date(nowMs - 15_000).toISOString() }),
-    "utf8",
-  );
-  const reapedLock = await acquireTargetLock("svc-reap", stateDir, 5000, nowMs);
-  assert.ok(reapedLock);
-  await reapedLock.release();
+  const guard = path + ".reap";
+  await writeFile(guard, JSON.stringify({ pid, token: "existing-guard", acquiredAt: past.toISOString() }));
+  assert.equal(await acquireTargetLock("svc-reap", stateDir), null);
+  assert.equal(await readFile(path, "utf8"), owner);
+  assert.match(await readFile(guard, "utf8"), /existing-guard/);
 });
 
 test("setTargetPause validates ttlMs bounds directly", async (t) => {
