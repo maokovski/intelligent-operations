@@ -1,12 +1,15 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
-import { isAllowedCommandProbe } from "../config.ts";
+import { isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions } from "../config.ts";
 import type {
   CommandProbeRunResult,
   CommandProbeSettings,
   DnsProbeSettings,
-  HttpProbeSettings,
+  HttpBodyEvidence,
+  HttpEvidence,
+  HttpReadRequest,
+  HttpTestConditions,
   InterfaceProbeSettings,
   JsonFieldCheck,
   LaunchdProbeSettings,
@@ -78,11 +81,8 @@ export function describeProbe(probeConfig: ProbeSettings): string {
   }
 }
 
-async function checkHttpJson(
-  body: ReadableStream<Uint8Array> | null,
-  checks: JsonFieldCheck[],
-): Promise<{ ok: boolean; error?: string; indeterminate?: true }> {
-  if (body === null) return { ok: false, error: "expected a JSON response body" };
+async function readHttpBody(body: ReadableStream<Uint8Array> | null): Promise<HttpBodyEvidence> {
+  if (body === null) return { state: "missing" };
   const reader = body.getReader();
   const bytes = new Uint8Array(MAX_HTTP_JSON_BYTES);
   let length = 0;
@@ -95,7 +95,7 @@ async function checkHttpJson(
         break;
       }
       if (length + value.byteLength > bytes.byteLength) {
-        return { ok: false, indeterminate: true, error: "HTTP JSON response exceeded 64 KiB" };
+        return { state: "too-large" };
       }
       bytes.set(value, length);
       length += value.byteLength;
@@ -105,9 +105,13 @@ async function checkHttpJson(
     reader.releaseLock();
   }
 
+  return { state: "complete", bytes: bytes.subarray(0, length) };
+}
+
+function testHttpJson(bytes: Uint8Array, checks: JsonFieldCheck[]): { ok: boolean; error?: string } {
   let json: unknown;
   try {
-    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     return { ok: false, error: "HTTP response was not valid JSON" };
   }
@@ -126,45 +130,83 @@ async function checkHttpJson(
   return { ok: true };
 }
 
-async function probeHttp(
-  config: HttpProbeSettings,
-  timeoutMs: number,
-  activeSignal: AbortSignal | undefined,
-  options: ProbeOptions,
-): Promise<ProbeObservation> {
+/** Read only the HTTP facts requested by the caller. The body is bounded and stays in memory. */
+export async function readHttpEvidence(
+  request: HttpReadRequest,
+  options: Pick<ProbeOptions, "fetchImpl" | "signal"> = {},
+): Promise<HttpEvidence> {
+  const { url, method, timeoutMs, readBodyForStatus } = validateHttpReadRequest(request);
+  const started = Date.now();
+  const stamp = () => ({ kind: "http" as const, at: new Date().toISOString(), latencyMs: Math.max(0, Date.now() - started) });
   const fetchImpl = options.fetchImpl ?? fetch;
-  const expectedStatus = config.expectedStatus ?? 200;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const requestSignal =
-    activeSignal !== undefined ? AbortSignal.any([timeoutSignal, activeSignal]) : timeoutSignal;
+  const requestSignal = options.signal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, options.signal]);
   let status: number | undefined;
 
   try {
-    const response = await fetchImpl(config.url, {
-      method: config.method ?? "GET",
+    const response = await fetchImpl(url, {
+      method: method ?? "GET",
       redirect: "manual", // Check the configured endpoint's response, including redirects.
       signal: requestSignal,
     });
-    status = response.status;
-    if (status === expectedStatus && config.jsonEquals !== undefined) {
-      return { kind: "http", status, ...await checkHttpJson(response.body, config.jsonEquals) };
+    if (!isHttpStatus(response.status)) {
+      await response.body?.cancel().catch(() => undefined);
+      return { ...stamp(), received: false, unavailable: false, error: "HTTP response status was unavailable" };
     }
-    await response.body?.cancel().catch(() => undefined);
-    return {
-      ok: response.status === expectedStatus,
-      kind: "http",
-      status: response.status,
-    };
+    status = response.status;
+    let body: HttpBodyEvidence = { state: "not-requested" };
+    if (status === readBodyForStatus) {
+      body = await readHttpBody(response.body);
+    } else {
+      await response.body?.cancel().catch(() => undefined);
+    }
+    return { ...stamp(), received: true, status, body };
   } catch (error) {
     const detail = status === undefined ? describeError(error)
-      : activeSignal?.aborted ? "HTTP JSON response read cancelled"
+      : options.signal?.aborted ? "HTTP JSON response read cancelled"
       : timeoutSignal.aborted ? "HTTP JSON response timed out"
       : "HTTP JSON response could not be read";
-    const unavailable = !activeSignal?.aborted &&
+    const unavailable = !options.signal?.aborted &&
       (timeoutSignal.aborted || networkFailure(error, ENDPOINT_FAILURES));
-    const observation = unavailable ? { ok: false, kind: "http" as const, error: detail }
-      : indeterminate("http", detail);
-    return status === undefined ? observation : { ...observation, status };
+    return { ...stamp(), received: false, status, unavailable, error: detail };
+  }
+}
+
+function isHttpEvidence(value: unknown): value is HttpEvidence {
+  if (typeof value !== "object" || value === null) return false;
+  const { kind, at, latencyMs, received, status, unavailable, error, body } = value as Record<string, unknown>;
+  if (kind !== "http" || typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
+      typeof latencyMs !== "number" || !Number.isFinite(latencyMs) || latencyMs < 0) return false;
+  if (received === false) {
+    return (status === undefined || isHttpStatus(status)) && typeof unavailable === "boolean" && typeof error === "string";
+  }
+  if (received !== true || !isHttpStatus(status) || typeof body !== "object" || body === null) return false;
+  const { state, bytes } = body as Record<string, unknown>;
+  return state === "not-requested" || state === "missing" || state === "too-large" ||
+    (state === "complete" && bytes instanceof Uint8Array && bytes.byteLength <= MAX_HTTP_JSON_BYTES);
+}
+
+/** Evaluate a health contract without I/O and discard raw response evidence. */
+export function testHttpEvidence(evidence: HttpEvidence, conditions: HttpTestConditions): ProbeEvent {
+  if (!isHttpEvidence(evidence)) throw new Error("invalid HTTP evidence");
+  const { expectedStatus, jsonEquals } = validateHttpTestConditions(conditions);
+  const { kind, at, latencyMs, status } = evidence;
+  const event = { kind, at, latencyMs, ...(status === undefined ? {} : { status }) };
+  if (!evidence.received) {
+    return { ...event, ok: false, error: evidence.error, ...(evidence.unavailable ? {} : { indeterminate: true }) };
+  }
+  if (status !== (expectedStatus ?? 200)) return { ...event, ok: false };
+  if (jsonEquals === undefined) return { ...event, ok: true };
+
+  switch (evidence.body.state) {
+    case "missing":
+      return { ...event, ok: false, error: "expected a JSON response body" };
+    case "not-requested":
+      return { ...event, ok: false, indeterminate: true, error: "HTTP JSON response body was not requested" };
+    case "too-large":
+      return { ...event, ok: false, indeterminate: true, error: "HTTP JSON response exceeded 64 KiB" };
+    case "complete":
+      return { ...event, ...testHttpJson(evidence.body.bytes, jsonEquals) };
   }
 }
 
@@ -419,9 +461,14 @@ export async function probe(target: TargetConfig, options: ProbeOptions = {}): P
   let outcome: ProbeObservation;
   switch (target.probe.kind) {
     case undefined:
-    case "http":
-      outcome = await probeHttp(target.probe, timeoutMs, activeSignal, options);
-      break;
+    case "http": {
+      const { url, method, expectedStatus, jsonEquals } = target.probe;
+      const evidence = await readHttpEvidence({
+        url, method, timeoutMs,
+        ...(jsonEquals === undefined ? {} : { readBodyForStatus: expectedStatus ?? 200 }),
+      }, { fetchImpl: options.fetchImpl, signal: activeSignal });
+      return testHttpEvidence(evidence, { expectedStatus, jsonEquals });
+    }
     case "tcp":
       outcome = await probeTcp(target.probe, timeoutMs, activeSignal);
       break;

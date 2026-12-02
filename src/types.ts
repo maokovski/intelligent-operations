@@ -30,6 +30,23 @@ export type HttpProbeSettings = {
   intervalMs?: number;
 };
 
+export type HttpReadRequest = Pick<HttpProbeSettings, "url" | "method"> & {
+  timeoutMs: number;
+  readBodyForStatus?: number;
+};
+
+export type HttpTestConditions = Pick<HttpProbeSettings, "expectedStatus" | "jsonEquals">;
+
+export type HttpBodyEvidence =
+  | { state: "not-requested" | "missing" | "too-large" }
+  | { state: "complete"; bytes: Uint8Array };
+
+// Volatile input to a test. Only the reduced ProbeEvent reaches state and incident records.
+export type HttpEvidence = { kind: "http"; at: string; latencyMs: number } & (
+  | { received: true; status: number; body: HttpBodyEvidence }
+  | { received: false; status?: number; unavailable: boolean; error: string }
+);
+
 export type TcpProbeSettings = {
   kind: "tcp";
   host: string;
@@ -278,6 +295,8 @@ export type ProbeFn = (target: TargetConfig, options?: ProbeOptions) => Promise<
 export type ActionExecutionOptions = {
   signal?: AbortSignal;
 };
+
+export type RestartActionTarget = Pick<TargetConfig, "name" | "recovery">;
 
 export type ActionExecutor = {
   execute(target: TargetConfig, options?: ActionExecutionOptions): Promise<ActionEvent>;

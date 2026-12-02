@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { validateRestartCommand } from "../config.ts";
-import type { ActionEvent, ActionExecutionOptions, ActionExecutor, TargetConfig } from "../types.ts";
+import type { ActionEvent, ActionExecutionOptions, ActionExecutor, RestartActionTarget } from "../types.ts";
 
 const MAX_BUFFER_BYTES = 64 * 1024;
 const FORCE_KILL_GRACE_MS = 300;
@@ -79,12 +79,15 @@ function isProcessGroupAlive(pid: number | undefined): boolean {
   }
 }
 
-export function requireAuthorizedRestart(target: TargetConfig) {
+export function requireAuthorizedRestart(target: RestartActionTarget) {
+  if (typeof target?.name !== "string" || target.name.trim() === "") {
+    throw new ActionNotPermittedError("restart requires a valid target name");
+  }
   const recovery = target.recovery;
   if (recovery === undefined) {
     throw new ActionNotPermittedError(`target ${target.name} has no recovery policy`);
   }
-  if (recovery?.kind !== "restart") {
+  if (typeof recovery !== "object" || recovery?.kind !== "restart") {
     throw new ActionNotPermittedError(`target ${target.name} has an unsupported recovery kind`);
   }
   if (recovery.allowed !== true) {
@@ -102,7 +105,7 @@ export function requireAuthorizedRestart(target: TargetConfig) {
  * cleanup (SIGTERM then SIGKILL) on timeout or cancellation.
  */
 export async function executeRestartAction(
-  target: TargetConfig,
+  target: RestartActionTarget,
   options: ActionExecutionOptions = {},
 ): Promise<ActionEvent> {
   const { executable, args, timeoutMs } = requireAuthorizedRestart(target);
