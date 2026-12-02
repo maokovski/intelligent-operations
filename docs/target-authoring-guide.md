@@ -6,7 +6,7 @@
 
 | 类型 | 必填字段 | 健康证据和边界 |
 |---|---|---|
-| `http` | `url` | `GET` 或 `HEAD` 返回预期状态码，默认 200。使用服务的健康端点检查应用响应。省略 `kind` 时按 HTTP 处理 |
+| `http` | `url` | `GET` 或 `HEAD` 返回预期状态码，默认 200。`GET` 可加 `jsonEquals` 检查应用响应。省略 `kind` 时按 HTTP 处理 |
 | `tcp` | `host`、`port` | 从运行 IOA 的机器成功建立 TCP 连接。可用于 SSH 或代理监听端口，可用性结论限于 TCP 连接 |
 | `launchd` | `label` | macOS 上指定服务已加载，默认还要求运行。需要时填写 `domain`，可用 `gui/<uid>`、`user/<uid>` 或 `system`。系统服务的业务可用性需另测 |
 | `interface` | `interface` | macOS 网卡已启用且链路就绪。设 `requireIpv4: true` 可同时检查 IPv4，外部连通性需另测 |
@@ -14,6 +14,25 @@
 | `command` | `argv` | 当前仅允许 `["/usr/sbin/scutil", "--dns"]`。可以设 `expectedExitCode` 和 `matchStdout`，用于检查本机 DNS 配置。其他命令不能直接作为探针 |
 
 工具无法启动或输出证据不足时，探针会报告 `indeterminate`。依赖目标异常或无法判定时，IOA 会暂缓对子目标的处置。
+
+### 检查 HTTP 响应中的业务字段
+
+声明 `jsonEquals` 后，状态码和全部字段条件都要满足才算健康。以下探针要求响应包含 `{"service":{"ready":true},"error":null}` 中的两个字段，允许响应带其他字段。
+
+```json
+{
+  "kind": "http",
+  "url": "http://127.0.0.1:18080/health",
+  "jsonEquals": [
+    { "path": ["service", "ready"], "equals": true },
+    { "path": ["error"], "equals": null }
+  ]
+}
+```
+
+每个探针可声明 1–16 个条件。每条路径由 1–8 个对象键组成，点号是普通字符。期望值支持字符串、数字、布尔值和 `null`，按类型和值精确比较。省略 `jsonEquals` 时沿用状态码检查。
+
+响应不是有效 JSON、缺字段、值不匹配或正文超时均判为异常。正文超过 64 KiB 或观测被取消时判为无法判定。探针结果只记录状态码和简短原因，响应正文及字段值不会写入巡检证据。
 
 ## 可复制的只读配置
 

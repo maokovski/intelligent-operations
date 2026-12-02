@@ -51,6 +51,87 @@ test("probe treats an unexpected status as unhealthy", async () => {
   }
 });
 
+test("HTTP JSON checks combine status and field equality without retaining response data", async (t) => {
+  const secret = "fixture-private-value";
+  const healthy = JSON.stringify({ order: { dish: "fried-rice", done: true }, error: null, secret });
+  const server = http.createServer((request, response) => {
+    if (request.url === "/unavailable") {
+      response.writeHead(503);
+      response.end(healthy);
+      return;
+    }
+    const bodies: Record<string, string> = {
+      "/healthy": healthy,
+      "/wrong-page": `<html>${secret}</html>`,
+      "/wrong-field": JSON.stringify({ order: { dish: "drinks", done: true }, error: null, secret }),
+      "/wrong-type": JSON.stringify({ order: { dish: "fried-rice", done: "true" }, error: null, secret }),
+      "/missing": JSON.stringify({ order: { dish: "fried-rice", done: true }, secret }),
+      "/oversized": JSON.stringify({ order: { dish: "fried-rice", done: true }, error: null, padding: "a".repeat(65_536) }),
+    };
+    response.writeHead(200);
+    response.end(bodies[request.url ?? ""]);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const jsonEquals = [
+    { path: ["order", "dish"], equals: "fried-rice" },
+    { path: ["order", "done"], equals: true },
+    { path: ["error"], equals: null },
+  ];
+  const check = (path: string) => probe({ name: "kitchen", probe: { url: base + path, jsonEquals } });
+  assert.equal((await probe(targetFor(base + "/wrong-page"))).ok, true);
+  assert.equal((await check("/healthy")).ok, true);
+  for (const path of ["/wrong-page", "/wrong-field", "/wrong-type", "/missing"]) {
+    const result = await check(path);
+    assert.equal(result.ok, false, path);
+    assert.equal(result.status, 200, path);
+    assert.equal(result.indeterminate, undefined, path);
+    assert.ok(!JSON.stringify(result).includes(secret), path);
+  }
+  const unavailable = await check("/unavailable");
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.error, undefined);
+  const oversized = await check("/oversized");
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.indeterminate, true);
+});
+
+test("HTTP JSON checks bound a stalled body and distinguish cancellation from timeout", async (t) => {
+  let started: (() => void) | undefined;
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200);
+    response.write('{"ready":');
+    started?.();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const target: TargetConfig = {
+    name: "stalled-json",
+    probe: { url, timeoutMs: 350, jsonEquals: [{ path: ["ready"], equals: true }] },
+  };
+  assert.equal((await probe(targetFor(url))).ok, true);
+  const timedOut = await probe(target);
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.status, 200);
+  assert.equal(timedOut.indeterminate, undefined);
+  assert.match(timedOut.error ?? "", /JSON response timed out/);
+
+  const controller = new AbortController();
+  const receiving = new Promise<void>((resolve) => { started = resolve; });
+  const cancelled = probe(target, { signal: controller.signal });
+  await receiving;
+  controller.abort();
+  const result = await cancelled;
+  assert.equal(result.ok, false);
+  assert.equal(result.indeterminate, true);
+});
+
 test("probe reports an error when nothing listens", async () => {
   const port = await freePort();
   const result = await probe(targetFor(`http://127.0.0.1:${port}/health`));
