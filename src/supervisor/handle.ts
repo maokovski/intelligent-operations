@@ -199,9 +199,14 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
 
-    const finish = async (nextState: TargetState, recordIncident = true): Promise<IncidentRecord> => {
+    const finish = async (
+      nextState: TargetState,
+      recordIncident = true,
+      closureGuardAt = state.lastUnknownAt,
+    ): Promise<IncidentRecord> => {
       record.endedAt = new Date(options.now?.() ?? Date.now()).toISOString();
       const alertIncidentId = nextState.openIncidentId ?? state.openIncidentId ?? record.id;
+      const notifier = options.notifier ?? (persist ? createFileAlertNotifier(stateDir) : undefined);
       let stateToSave: TargetState =
         record.outcome === "healthy" || record.outcome === "recovered" || record.outcome === "resolved_externally"
           ? nextState
@@ -214,18 +219,30 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
                 ? { lastAlertedOutcome: state.lastAlertedOutcome }
                 : {}),
             };
+      if (persist) {
+        if (initialProbe.composite !== undefined) {
+          stateToSave = { ...stateToSave, lastCompositeProbe: initialProbe.composite };
+        } else if (stateToSave.lastCompositeProbe !== undefined) {
+          const { lastCompositeProbe: _previous, ...withoutComposite } = stateToSave;
+          stateToSave = withoutComposite;
+        }
+      }
       let alertError: unknown;
 
       if (
-        (persist || options.notifier !== undefined) &&
+        notifier !== undefined &&
         shouldEnqueueAlert(target, record.outcome, state, alertIncidentId)
       ) {
-        const notifier = options.notifier ?? createFileAlertNotifier(stateDir);
         const alert = createAlertRecord(record, {
           severity: record.evidence.route?.severity ?? target.policy?.severity ?? "medium",
           priority: record.evidence.route?.priority ?? target.policy?.priority ?? "P2",
           incidentId: alertIncidentId,
         });
+        if (persist && state.openIncidentId === undefined) {
+          // A crash during the first enqueue must leave an incident the next healthy probe can close.
+          stateToSave = { ...stateToSave, openIncidentId: alertIncidentId };
+          await saveTargetState(stateToSave, stateDir);
+        }
         try {
           // Mark the alert as queued only after the outbox accepts it, so enqueue failure can be retried.
           await notifier.enqueue(alert);
@@ -241,18 +258,19 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       }
 
       if (persist) {
-        if (initialProbe.composite !== undefined) {
-          stateToSave = { ...stateToSave, lastCompositeProbe: initialProbe.composite };
-        } else if (stateToSave.lastCompositeProbe !== undefined) {
-          const { lastCompositeProbe: _previous, ...withoutComposite } = stateToSave;
-          stateToSave = withoutComposite;
-        }
-        if (record.outcome === "resolved_externally") {
-          // Keep the incident open if writing its closure evidence fails.
+        const resolvedIncidentId = record.evidence.resolvedIncidentId;
+        if (resolvedIncidentId !== undefined) {
+          // Preserve recovery limits and permit a relapse alert even if reconciliation is interrupted.
+          await saveTargetState({
+            ...stateToSave,
+            openIncidentId: resolvedIncidentId,
+            ...(closureGuardAt !== undefined ? { lastUnknownAt: closureGuardAt } : {}),
+          }, stateDir);
           await appendIncident(record, stateDir);
+          await notifier?.resolve?.(target.name, resolvedIncidentId);
         }
         await saveTargetState(stateToSave, stateDir);
-        if (record.outcome === "resolved_externally") {
+        if (resolvedIncidentId !== undefined) {
           options.onIncident?.(record);
         } else if (recordIncident || record.evidence.alertId !== undefined || alertError !== undefined) {
           await writeIncident(record);
@@ -585,17 +603,22 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
         : classification.nextState.cooldownUntil;
 
     if (record.evidence.verification.ok) {
-      record.outcome = actionAttempted ? "recovered" : "healthy";
+      const lastOutcome = actionAttempted ? "recovered" : "healthy";
+      record.outcome = lastOutcome;
+      if (state.openIncidentId !== undefined) {
+        record.evidence.resolvedIncidentId = state.openIncidentId;
+        if (!actionAttempted) record.outcome = "resolved_externally";
+      }
       return await finish({
         target: target.name,
         lifecycle: cooldownUntil !== undefined ? "cooldown" : "idle",
         consecutiveFailures: 0,
         attemptTimestamps,
         lastProbeAt: record.evidence.verification.at,
-        lastOutcome: record.outcome,
+        lastOutcome,
         updatedAt: actionIso,
         ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-      });
+      }, true, actionAttempted ? preAttemptIso : state.lastUnknownAt);
     }
 
     // If every observation was inconclusive, block a blind retry of an action that may have run.

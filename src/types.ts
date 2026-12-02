@@ -255,11 +255,12 @@ export type AlertRecord = {
   outcome: IncidentOutcome;
   reason: string;
   createdAt: string;
-  status: "pending";
+  status: "pending" | "resolved" | "sent";
 };
 
 export type AlertNotifier = {
   enqueue(alert: AlertRecord): Promise<string>;
+  resolve?(target: string, incidentId: string): Promise<void>;
 };
 
 export type IncidentRecord = {
