@@ -239,6 +239,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
           incidentId: alertIncidentId,
         });
         try {
+          // Mark the alert as queued only after the outbox accepts it, so enqueue failure can be retried.
           await notifier.enqueue(alert);
           record.evidence.alertId = alert.id;
           stateToSave = {
@@ -286,6 +287,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     }
 
     if (!initialProbe.ok) {
+      // Probe dependencies afresh before handling the child. An earlier healthy result may be stale.
       for (const parentTarget of parentTargets) {
         const parentProbe = await probeOnce(parentTarget, { signal: options.signal });
         if (!abortedBeforeProbe && isAborted(options.signal)) {
@@ -377,6 +379,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       });
     }
 
+    // Keep the authorized settings separate from objects passed to pluggable handlers.
     const authorizedTarget = structuredClone(target);
     const router = options.router ?? routeIncident;
     const routingTarget = options.router === undefined ? authorizedTarget : structuredClone(authorizedTarget);
@@ -527,6 +530,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       throw error;
     }
 
+    // Prefer the executor's recorded result when the handler also reports an action.
     const resolvedAction = lastExecutedAction ?? result?.action;
     if (resolvedAction === undefined) {
       record.outcome = "escalated";
@@ -541,6 +545,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
 
     record.evidence.action = resolvedAction;
     if (lastExecutedAction?.notStarted === true && !lastExecutedAction.uncertain) {
+      // Use the executor's launch result to decide whether this rollback is safe.
       const reason = lastExecutedAction.error ?? "recovery process did not start";
       record.outcome = "escalated";
       record.evidence.reason = reason;
@@ -599,6 +604,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       });
     }
 
+    // If every observation was inconclusive, block a blind retry of an action that may have run.
     const verificationIndeterminate = record.evidence.verification.observed.length > 0 &&
       record.evidence.verification.observed.every((event) => event.indeterminate === true);
     if (resolvedAction.uncertain || (actionAttempted && verificationIndeterminate)) {

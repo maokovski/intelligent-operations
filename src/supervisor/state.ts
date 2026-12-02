@@ -43,6 +43,7 @@ type LockSnapshot = {
 };
 
 function targetKey(targetName: string): string {
+  // The readable slug can collide after normalization or truncation. Hash the full name.
   const slug = targetName.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "target";
   const hash = createHash("sha256").update(targetName).digest("hex").slice(0, 12);
   return `${slug.slice(0, 32)}-${hash}`;
@@ -130,6 +131,7 @@ export async function loadTargetState(
     throw error;
   }
 
+  // Reject unreadable guardrails rather than treating a damaged file as a fresh target.
   const parsed: unknown = JSON.parse(raw);
   if (!isValidTargetState(parsed) || parsed.target !== targetName) {
     throw new Error(`invalid state file for target ${targetName}: ${path}`);
@@ -147,7 +149,7 @@ export async function saveTargetState(
   const tmpPath = `${targetPath}.${randomUUID()}.tmp`;
   try {
     await writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    await rename(tmpPath, targetPath);
+    await rename(tmpPath, targetPath); // Readers see a complete snapshot.
     return targetPath;
   } catch (error) {
     await unlink(tmpPath).catch(() => undefined);
@@ -267,6 +269,7 @@ export async function acquireTargetLock(
     acquiredAt: new Date(nowMs).toISOString(),
   };
 
+  // The stale threshold is an age heuristic. The reaper guard coordinates competing reclaimers.
   let acquired = await tryCreateLock(lockPath, payload);
   if (!acquired) {
     const snapshot = await readLockSnapshot(lockPath, nowMs);

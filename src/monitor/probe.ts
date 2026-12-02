@@ -31,6 +31,7 @@ function indeterminate(kind: NonNullable<ProbeEvent["kind"]>, error: string): Pr
 function networkFailure(error: unknown, codes: readonly string[]): boolean {
   if (!(error instanceof Error)) return false;
   if (error instanceof AggregateError) {
+    // Mixed connection errors can include an observation failure for one address.
     return error.errors.length > 0 && error.errors.every((cause) => networkFailure(cause, codes));
   }
   const code = (error as NodeJS.ErrnoException).code ?? error.name;
@@ -90,7 +91,7 @@ async function probeHttp(
   try {
     const response = await fetchImpl(config.url, {
       method: config.method ?? "GET",
-      redirect: "manual",
+      redirect: "manual", // Check the configured endpoint's response, including redirects.
       signal: requestSignal,
     });
     const body = response.body;
@@ -321,6 +322,7 @@ async function probeCommand(
 
   const expectedExitCode = config.expectedExitCode ?? 0;
   const exitMatch = run.exitCode === expectedExitCode && run.signal === null;
+  // An exit status or match is reported without persisting the command's output.
   const stdoutMatch =
     config.matchStdout === undefined || run.stdout.includes(config.matchStdout);
   const ok = exitMatch && stdoutMatch;
@@ -352,6 +354,7 @@ async function probeCommand(
 export async function probe(target: TargetConfig, options: ProbeOptions = {}): Promise<ProbeEvent> {
   const started = Date.now();
   const configuredTimeoutMs = target.probe.timeoutMs ?? 3000;
+  // Verification may request one final observation with an already-aborted signal.
   const timeoutMs =
     options.signal?.aborted === true ? Math.min(configuredTimeoutMs, 1000) : configuredTimeoutMs;
   const activeSignal =

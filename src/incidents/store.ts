@@ -80,6 +80,7 @@ export async function readRecentIncidents(
       continue;
     }
 
+    // Within a day, recency follows append order even if a wall-clock value moves backward.
     const lines = raw.split("\n");
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const trimmed = lines[i]?.trim() ?? "";

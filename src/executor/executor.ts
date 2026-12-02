@@ -170,6 +170,7 @@ export async function executeRestartAction(
         spawnError === undefined &&
         exitCode === 0 &&
         signal === null;
+      // A spawn error with no child PID is evidence that the recovery did not run.
       const notStarted = spawnError !== undefined && child.pid === undefined;
       const uncertain = !notStarted && (aborted || timedOut || signal !== null || exitCode === null);
 
@@ -250,6 +251,7 @@ export async function executeRestartAction(
       beginTermination();
     }, timeoutMs);
 
+    // Drain both pipes after the capture limit so output cannot block normal exit.
     child.stdout?.on("data", (chunk: Buffer) => {
       appendChunk(stdoutAcc, chunk);
     });

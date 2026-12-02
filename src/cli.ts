@@ -222,6 +222,7 @@ async function main(argv: string[]): Promise<number> {
       listTargetStates(stateDir),
       readPendingAlerts(stateDir),
     ]);
+    // State is keyed by target name and may have been recorded under a different config.
     const stateMap = new Map(persistedStates.map((entry) => [entry.target, entry]));
     const nowMs = Date.now();
     const targets = selected.map((target) => {

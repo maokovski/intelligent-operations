@@ -4,8 +4,8 @@ import type { RouteDecision, TargetConfig } from "../types.ts";
  * Pure policy router: keeps severity, priority, handler selection, and action
  * authorization decoupled. High priority never overrides observe-only policy
  * or grants write authorization. "local-agent" may route even without restart
- * authorization so Phase 2 models can perform read-only diagnosis while
- * ActionExecutor enforces write boundaries.
+ * authorization. The supervisor still needs a registered handler and the
+ * executor separately enforces write boundaries.
  */
 export function routeIncident(target: TargetConfig): RouteDecision {
   const severity = target.policy?.severity ?? "medium";

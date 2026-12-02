@@ -119,6 +119,7 @@ export type Config = {
 
 export type ProbeEvent = {
   ok: boolean;
+  /** The observation could not establish whether the target met its health contract. */
   indeterminate?: true;
   kind?: ProbeKind;
   status?: number;
@@ -138,6 +139,7 @@ export type ActionEvent = {
   at: string;
   error?: string;
   uncertain: boolean;
+  /** The executor confirmed that the recovery child did not start. */
   notStarted?: true;
   outputTruncated?: boolean;
   skipped?: boolean;
@@ -180,6 +182,7 @@ export type TargetState = {
   cooldownUntil?: string;
   pausedUntil?: string;
   attemptTimestamps: string[];
+  /** Also written before execution so an interrupted handler leaves evidence of possible side effects. */
   lastUnknownAt?: string;
   lastStartFailure?: string;
   lastProbeAt?: string;
