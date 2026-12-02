@@ -63,6 +63,19 @@ node src/cli.ts watch --config "$ioa_config"
 
 `validate` 检查结构和依赖。`--probe` 再按配置试探一次每个目标，探测不健康或无法判定时退出码为 1，仍会输出各目标结果。仅想试跑一个目标时，可加 `--target <name>`。
 
-确认后可使用 [LaunchAgent 模板](../deploy/com.intelligent-operations.watch.plist.example)。填写 Node、CLI、配置文件和状态目录的绝对路径，提前创建日志目录。部署和查询使用相同的 `IOA_STATE_DIR`。更新配置后重启对应的 IOA 守护进程，运行中的实例在启动时读取配置。
+## 安装或更新 macOS 常驻巡检
 
-`status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。改过配置后，记录可能来自上次启动时的配置。查询线上部署时，先在 LaunchAgent 的启动参数里核对实际配置路径。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
+在目标 Mac 上准备 Node.js 24 或更新版本和一份 IOA 源码，再用普通登录用户运行下面的命令。首次安装和更新使用同一个入口。把端口、主机名、网卡名及服务标签改成目标机实际使用的值。
+
+```sh
+node src/cli.ts deploy --config "$ioa_config" --probe
+node src/cli.ts status --runtime
+```
+
+`deploy` 会检查配置、准备状态和日志目录，从随仓库提供的 [LaunchAgent 模板](../deploy/com.intelligent-operations.watch.plist.example) 安装用户级服务，并核对新进程加载的配置。它将代码和候选配置复制到状态目录的 `deployments/`，这样修改候选文件或切换 Git 分支也不会改变正在运行的版本。更新时先停止旧 IOA，再启动新版本。若未能启动或确认新配置，恢复旧 LaunchAgent 和原先的加载状态。成功的部署会保留本次快照和上一份 LaunchAgent。
+
+`--probe` 是可选的只读预检，任一目标试探失败都会阻止本次切换。配置本来就包含暂时离线的目标时，可先运行 `validate` 检查结构，再用不带 `--probe` 的 `deploy` 上线。上线确认表示守护进程加载了快照，各目标的最新健康结果请用 `status --config <path>` 查看。如果配置包含恢复授权，部署前应审阅配置及目标机上的动作路径。
+
+部署和查询使用相同的 `IOA_STATE_DIR`。常驻入口目前使用 macOS 的 `launchd`。首次接管手工部署时，原 LaunchAgent 需在标准路径，并使用绝对配置路径。先把原配置复制成单独的候选文件，再编辑候选文件和部署，回退时仍可读取原配置。部署被强制中断后，如果残留 `.deploy.lock`，先查清当前服务和清单状态，再移除锁重试。
+
+`status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。查询线上部署时，可以从 `status --runtime` 取得服务实际加载的配置路径，再用该路径查询健康状态。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
