@@ -47,6 +47,12 @@ test("diagnosis does not hand off on unknown, cancelled, stale, missing or confl
   await assertStopped({ ...report(), stopReason: "chooser-stopped" }, "diagnosis-incomplete");
   await assertStopped(report("unhealthy", Date.now() - 60_000), "no-applicable-rule");
   await assertStopped(report("unhealthy", Date.now() + 60_000), "no-applicable-rule");
+  const strictRule: DiagnosisRecoveryRule = {
+    ...rule,
+    when: { ...rule.when, "service-path": { ...rule.when["service-path"]!, maxAgeMs: 5_000 } },
+  };
+  assert.deepEqual(await evaluateDiagnosisRecovery(config, [strictRule], report("unhealthy", Date.now() - 6_000),
+    { requestId, stateDir }), { status: "stopped", reason: "no-applicable-rule" });
   const samples = report();
   await assertStopped({ ...samples, observations: samples.observations.slice(0, 1) }, "no-applicable-rule");
   await assertStopped({ ...samples, observations: [...samples.observations, samples.observations[0]!] }, "diagnosis-incomplete");

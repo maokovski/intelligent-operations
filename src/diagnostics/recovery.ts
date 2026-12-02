@@ -24,6 +24,7 @@ export type DiagnosisRecoveryRule = {
     readonly verdict: Exclude<ProbeVerdict, "indeterminate">;
     readonly observerId: string;
     readonly targetId: string;
+    readonly maxAgeMs?: number;
   }>>;
 };
 
@@ -44,7 +45,8 @@ const EVIDENCE_MAX_AGE_MS = 30_000;
  * Select at most one locally configured recovery from diagnosis findings. The
  * caller supplies trusted rules and scope-bound, verified observations. Models
  * can suggest read checks. They do not provide these rules or the target config.
- * The supervisor then rechecks the target under its usual write guardrails.
+ * A stricter source policy supplies its age limit in the rule. The supervisor
+ * then rechecks the target under its usual write guardrails.
  */
 export async function evaluateDiagnosisRecovery(
   config: Config,
@@ -65,7 +67,7 @@ export async function evaluateDiagnosisRecovery(
   const rule = rules.find(({ when }) => {
     const conditions = Object.entries(when);
     if (!conditions.some(([, { verdict }]) => verdict === "unhealthy")) return false;
-    return conditions.every(([id, { verdict, observerId, targetId }]) => {
+    return conditions.every(([id, { verdict, observerId, targetId, maxAgeMs = EVIDENCE_MAX_AGE_MS }]) => {
       const sample = observations.get(id);
       if (sample === undefined || (verdict !== "healthy" && verdict !== "unhealthy") || sample.verdict !== verdict) {
         return false;
@@ -73,12 +75,12 @@ export async function evaluateDiagnosisRecovery(
       const source = sample.source;
       if (source === undefined || source.requestId !== requestId || source.checkId !== id ||
           source.observerId !== observerId || source.targetId !== targetId ||
-          !Number.isSafeInteger(source.observedAt)) return false;
+          !Number.isSafeInteger(source.observedAt) || !Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1) return false;
 
       // The source timestamp is retained by Logic. Its local processing time
       // must never extend the life of a source observation.
       const age = now - source.observedAt;
-      return age >= 0 && age <= EVIDENCE_MAX_AGE_MS;
+      return age >= 0 && age <= Math.min(maxAgeMs, EVIDENCE_MAX_AGE_MS);
     });
   });
   if (rule === undefined) return { status: "stopped", reason: "no-applicable-rule" };
