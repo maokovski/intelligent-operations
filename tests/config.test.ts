@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { loadConfig, validateConfig } from "../src/config.ts";
 
 test("validates guardrails defaults and bounds", () => {
@@ -350,4 +351,115 @@ test("validates dependsOn deduplication, missing parents, self-deps, and cycles"
     }),
     /cycle/,
   );
+});
+
+test("loads shipped config/targets.example.json and rejects missing or malformed JSON files", async (t) => {
+  const example = await loadConfig(fileURLToPath(new URL("../config/targets.example.json", import.meta.url)));
+  assert.ok(example.targets.length >= 1);
+
+  await assert.rejects(loadConfig("/nonexistent/ioa-config-missing.json"), /cannot read config/);
+
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cfg-badjson-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const badFile = join(dir, "bad.json");
+  await writeFile(badFile, "{not-json", "utf8");
+  await assert.rejects(loadConfig(badFile), /not valid JSON/);
+});
+
+test("rejects top-level, target, probe, recovery, dependsOn, and verification validation errors", () => {
+  for (const badConfig of [null, "bad", [], { targets: "nope" }]) {
+    assert.throws(() => validateConfig(badConfig), /config\.targets must be an array/);
+  }
+
+  for (const badTarget of [
+    null,
+    "str",
+    { name: "  ", probe: { url: "http://127.0.0.1:8080" } },
+    { name: "svc", probe: null },
+  ]) {
+    assert.throws(() => validateConfig({ targets: [badTarget] }));
+  }
+
+  assert.throws(
+    () =>
+      validateConfig({
+        targets: [
+          { name: "dup", probe: { url: "http://127.0.0.1:8080" } },
+          { name: "dup", probe: { url: "http://127.0.0.1:8080" } },
+        ],
+      }),
+    /duplicate target name: dup/,
+  );
+
+  // Valid probe edge options
+  const validEdge = validateConfig({
+    targets: [
+      {
+        name: "http-204",
+        probe: { url: "http://127.0.0.1:8080", expectedStatus: 204, timeoutMs: 1000 },
+        dependsOn: [],
+        recovery: { kind: "restart", allowed: false },
+        verification: { attempts: 2, delayMs: 500 },
+      },
+      {
+        name: "launchd-sys",
+        probe: { kind: "launchd", label: "com.example.sys", domain: "system" },
+      },
+      {
+        name: "launchd-user",
+        probe: { kind: "launchd", label: "com.example.user", domain: "user/501" },
+      },
+      {
+        name: "dns-v6",
+        probe: { kind: "dns", hostname: "example.com", family: 6 },
+      },
+    ],
+  });
+  assert.equal(validEdge.targets[0]?.dependsOn, undefined);
+  assert.equal(validEdge.targets[0]?.recovery?.allowed, false);
+  assert.deepEqual(validEdge.targets[0]?.verification, { attempts: 2, delayMs: 500 });
+
+  const invalidProbes: unknown[] = [
+    { url: "ftp://127.0.0.1/health" },
+    { url: "http://127.0.0.1/health", method: "POST" },
+    { url: "http://127.0.0.1/health", expectedStatus: 99 },
+    { url: "http://127.0.0.1/health", expectedStatus: 600 },
+    { url: "http://127.0.0.1/health", expectedStatus: 200.5 },
+    { url: "http://127.0.0.1/health", timeoutMs: 0 },
+    { url: "http://127.0.0.1/health", timeoutMs: 60_001 },
+    { kind: "launchd", label: "a".repeat(129) },
+    { kind: "launchd", label: "com.ok", requireRunning: "yes" },
+    { kind: "interface", interface: "a".repeat(33) },
+    { kind: "interface", interface: "en1", requireIpv4: "yes" },
+    { kind: "dns", hostname: "bad.host." },
+    { kind: "dns", hostname: "a".repeat(254) },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], matchStdout: "x".repeat(257) },
+    { kind: "command", argv: ["/usr/sbin/scutil", "--dns"], expectedExitCode: -1 },
+  ];
+  for (const probe of invalidProbes) {
+    assert.throws(() => validateConfig({ targets: [{ name: "bad-probe", probe }] }));
+  }
+
+  for (const dependsOn of ["parent", ["  "]]) {
+    assert.throws(() =>
+      validateConfig({ targets: [{ name: "svc", probe: { url: "http://127.0.0.1:8080" }, dependsOn }] }),
+    );
+  }
+
+  for (const recovery of [
+    "bad",
+    { kind: "shell", allowed: false },
+    { kind: "restart", allowed: "yes" },
+    { kind: "restart", allowed: false, executable: "relative", args: [] },
+  ]) {
+    assert.throws(() =>
+      validateConfig({ targets: [{ name: "svc", probe: { url: "http://127.0.0.1:8080" }, recovery }] }),
+    );
+  }
+
+  for (const verification of ["bad", { attempts: 0 }, { attempts: 21 }, { delayMs: 0 }, { delayMs: 10_001 }]) {
+    assert.throws(() =>
+      validateConfig({ targets: [{ name: "svc", probe: { url: "http://127.0.0.1:8080" }, verification }] }),
+    );
+  }
 });
