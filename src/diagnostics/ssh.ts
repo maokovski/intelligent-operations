@@ -87,9 +87,24 @@ async function readEvidence(path: string): Promise<Evidence> {
   return parseEvidence(value);
 }
 
+function isLocalPeerHost(host: string): boolean {
+  // Canonicalize numeric aliases such as 127.1 and IPv4-mapped IPv6 before checking them.
+  const literal = host.replace(/^\[|\]$/g, "").split("%", 1)[0];
+  const authority = literal?.includes(":") ? `[${literal}]` : host;
+  const normalized = URL.parse(`http://${authority}/`)?.hostname.replace(/\.$/, "");
+  return normalized === "localhost" || normalized === "localhost.localdomain" ||
+    normalized?.endsWith(".localhost") === true ||
+    normalized === "0.0.0.0" || /^127(?:\.\d{1,3}){3}$/.test(normalized ?? "") ||
+    normalized === "[::]" || normalized === "[::1]" || normalized === "[::ffff:0:0]" ||
+    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(normalized ?? "");
+}
+
 export async function collectSshEvidence(id: SshCheckId, caseId: string, target: TargetConfig): Promise<Evidence> {
   const { observer, kind } = CHECKS[id];
   if (target.probe.kind !== kind) throw new Error("target probe kind does not match the SSH check");
+  if (id === "peer-ssh-tcp" && target.probe.kind === "tcp" && isLocalPeerHost(target.probe.host)) {
+    throw new Error("peer SSH check requires a non-loopback, specified TCP host");
+  }
   if (id === "local-ssh-tcp" && target.probe.kind === "tcp" &&
       target.probe.host !== "127.0.0.1" && target.probe.host !== "::1") {
     throw new Error("local SSH check requires a loopback TCP target");
