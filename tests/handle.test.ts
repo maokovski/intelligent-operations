@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { access, chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1666,4 +1666,291 @@ test("dependsOn: a competing handler cannot reap the lock during parent re-probe
     releaseParent();
     await active;
   }
+});
+
+test("verification exception records unknown state, alerts, releases lock, and original error wins over notifier failure", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-verify-throw-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "verify-throw-svc",
+    probe: { url: "http://127.0.0.1:9/health", timeoutMs: 200 },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+
+  let probeCount = 0;
+  await assert.rejects(
+    handleTarget(target, {
+      stateDir,
+      now: () => now,
+      probeImpl: async () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return { ok: false, latencyMs: 1, at: new Date(now).toISOString() };
+        }
+        throw new Error("verify probe exploded");
+      },
+      executor: {
+        execute: async () => ({
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          stdout: "",
+          stderr: "",
+          durationMs: 1,
+          at: new Date(now).toISOString(),
+          uncertain: false,
+        }),
+      },
+    }),
+    /verify probe exploded/,
+  );
+
+  const saved = await loadTargetState(target.name, stateDir);
+  assert.equal(saved.lastOutcome, "unknown");
+  assert.ok(saved.lastUnknownAt);
+  assert.equal(saved.attemptTimestamps.length, 1);
+  assert.equal((await readPendingAlerts(stateDir)).length, 1);
+  assert.equal((await readRecentIncidents(stateDir)).length, 1);
+
+  // Lock must have been released, and if notifier also throws during verify catch, original verify error still wins.
+  now += 1000;
+  const followUp = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+  });
+  assert.equal(followUp.outcome, "unknown");
+  assert.equal(followUp.evidence.classification?.decision, "unknown_guard");
+
+  const stateDir2 = await mkdtemp(join(tmpdir(), "ioa-verify-throw-notifier-"));
+  t.after(() => rm(stateDir2, { recursive: true, force: true }));
+  let calls2 = 0;
+  await assert.rejects(
+    handleTarget(target, {
+      stateDir: stateDir2,
+      now: () => now,
+      probeImpl: async () => {
+        calls2 += 1;
+        if (calls2 === 1) return { ok: false, latencyMs: 1, at: new Date(now).toISOString() };
+        throw new Error("verify primary failure");
+      },
+      executor: {
+        execute: async () => ({
+          ok: true,
+          exitCode: 0,
+          signal: null,
+          stdout: "",
+          stderr: "",
+          durationMs: 1,
+          at: new Date(now).toISOString(),
+          uncertain: false,
+        }),
+      },
+      notifier: {
+        enqueue: async () => {
+          throw new Error("notifier secondary failure");
+        },
+      },
+    }),
+    /verify primary failure/,
+  );
+});
+
+test("alert deduplication re-alerts when same openIncidentId transitions from escalated to unknown", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-alert-transition-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let now = 1_700_000_000_000;
+  const target: TargetConfig = {
+    name: "transition-alert-svc",
+    probe: { url: "http://127.0.0.1:9/health" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+  const probeImpl = async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() });
+
+  const esc1 = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl,
+    executor: {
+      execute: async () => ({
+        ok: false, exitCode: 1, signal: null, stdout: "", stderr: "",
+        durationMs: 1, at: new Date(now).toISOString(), uncertain: false,
+      }),
+    },
+  });
+  assert.equal(esc1.outcome, "escalated");
+  assert.ok(esc1.evidence.alertId);
+
+  now += 1000;
+  const esc2 = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl,
+    executor: {
+      execute: async () => ({
+        ok: false, exitCode: 1, signal: null, stdout: "", stderr: "",
+        durationMs: 1, at: new Date(now).toISOString(), uncertain: false,
+      }),
+    },
+  });
+  assert.equal(esc2.outcome, "escalated");
+  assert.equal(esc2.evidence.alertId, undefined);
+
+  now += 1000;
+  const unk = await handleTarget(target, {
+    stateDir,
+    now: () => now,
+    probeImpl,
+    executor: {
+      execute: async () => ({
+        ok: false, exitCode: null, signal: "SIGTERM", stdout: "", stderr: "",
+        durationMs: 1, at: new Date(now).toISOString(), uncertain: true,
+      }),
+    },
+  });
+  assert.equal(unk.outcome, "unknown");
+  assert.ok(unk.evidence.alertId);
+  assert.equal((await readPendingAlerts(stateDir)).length, 2);
+});
+
+test("handleTarget supports handlers.deterministic precedence, unregistered custom route, cooldown on unknown, skipped fallback, missing parent, and heartbeat suppression", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-handle-edges-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  let now = 1_700_000_000_000;
+
+  // 1. handlers.deterministic overrides recoveryHandler; unknown outcome preserves cooldownUntil when cooldownMs > 0
+  const detTarget: TargetConfig = {
+    name: "det-override",
+    probe: { url: "http://127.0.0.1:9/health" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    verification: { attempts: 1, delayMs: 1 },
+    guardrails: { cooldownMs: 30_000 },
+  };
+  let usedDetMap = false;
+  const unkWithCooldown = await handleTarget(detTarget, {
+    stateDir,
+    now: () => now,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+    recoveryHandler: {
+      name: "ignored-fallback",
+      recover: async () => assert.fail("recoveryHandler should not run when handlers.deterministic is provided"),
+    },
+    handlers: {
+      deterministic: {
+        name: "preferred-det",
+        recover: async () => {
+          usedDetMap = true;
+          return {
+            action: {
+              ok: false, exitCode: null, signal: "SIGTERM", stdout: "", stderr: "",
+              durationMs: 1, at: new Date(now).toISOString(), uncertain: true,
+            },
+          };
+        },
+      },
+    },
+  });
+  assert.equal(usedDetMap, true);
+  assert.equal(unkWithCooldown.outcome, "unknown");
+  const unkState = await loadTargetState(detTarget.name, stateDir);
+  assert.ok(unkState.cooldownUntil);
+
+  // 2. Custom router returning an unregistered route escalates cleanly
+  const unregRoute = await handleTarget(
+    { name: "unreg-route", probe: { url: "http://127.0.0.1:9/health" } },
+    {
+      persist: false,
+      probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+      router: () => ({
+        route: "observe-unknown" as unknown as "observe",
+        severity: "low",
+        priority: "P3",
+        reason: "custom",
+      }),
+    },
+  );
+  assert.equal(unregRoute.outcome, "escalated");
+  assert.match(unregRoute.evidence.reason ?? "", /no recovery handler registered/);
+
+  // 3. Skipped pre-aborted action preserves lastAlerted* and falls back when error is omitted
+  const skipTarget: TargetConfig = {
+    name: "skip-preserve",
+    probe: { url: "http://127.0.0.1:9/health" },
+    recovery: { kind: "restart", allowed: true, executable: "/usr/bin/true", args: [] },
+    verification: { attempts: 1, delayMs: 1 },
+  };
+  await saveTargetState(
+    {
+      ...initialTargetState(skipTarget.name, new Date(now).toISOString()),
+      lastAlertedIncidentId: "inc-prev",
+      lastAlertedOutcome: "escalated",
+    },
+    stateDir,
+  );
+  const skipped = await handleTarget(skipTarget, {
+    stateDir,
+    now: () => now + 2000,
+    probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+    handlers: {
+      deterministic: {
+        name: "skip-no-err",
+        recover: async () => ({
+          action: {
+            ok: false, exitCode: null, signal: null, stdout: "", stderr: "",
+            durationMs: 0, at: new Date(now).toISOString(), uncertain: false, skipped: true,
+          },
+        }),
+      },
+    },
+  });
+  assert.equal(skipped.outcome, "stopped");
+  assert.equal(skipped.evidence.reason, "action cancelled before start");
+  const skipSaved = await loadTargetState(skipTarget.name, stateDir);
+  assert.equal(skipSaved.lastAlertedIncidentId, "inc-prev");
+  assert.equal(skipSaved.lastAlertedOutcome, "escalated");
+
+  // 4. dependsOn referencing a parent absent from allTargets is ignored gracefully
+  const missingParent = await handleTarget(
+    { name: "orphan-child", probe: { url: "http://127.0.0.1:9/health" }, dependsOn: ["ghost-parent"] },
+    {
+      persist: false,
+      allTargets: [],
+      probeImpl: async () => ({ ok: false, latencyMs: 1, at: new Date(now).toISOString() }),
+    },
+  );
+  assert.equal(missingParent.outcome, "escalated");
+  assert.equal(missingParent.evidence.dependencyCheck, undefined);
+
+  // 5. recordHealthyHeartbeat: false records initial healthy, suppresses steady healthy, and records recovery from suspected failure
+  const hbDir = await mkdtemp(join(tmpdir(), "ioa-hb-suppress-"));
+  t.after(() => rm(hbDir, { recursive: true, force: true }));
+  const hbTarget: TargetConfig = {
+    name: "hb-svc",
+    probe: { url: "http://127.0.0.1:9/health" },
+    guardrails: { confirmFailures: 2 },
+  };
+  let hbOk = true;
+  const runHb = () =>
+    handleTarget(hbTarget, {
+      stateDir: hbDir,
+      recordHealthyHeartbeat: false,
+      now: () => (now += 1000),
+      probeImpl: async () => ({ ok: hbOk, latencyMs: 1, at: new Date(now).toISOString() }),
+    });
+
+  await runHb();
+  await runHb();
+  assert.equal((await readRecentIncidents(hbDir)).length, 1);
+
+  hbOk = false;
+  await runHb();
+  hbOk = true;
+  await runHb();
+  assert.deepEqual(
+    (await readRecentIncidents(hbDir)).map((record) => record.outcome),
+    ["healthy", "stopped", "healthy"],
+  );
 });

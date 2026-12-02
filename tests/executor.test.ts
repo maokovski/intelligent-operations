@@ -295,3 +295,61 @@ test("preserves multi-byte UTF-8 characters split across stdout chunks", async (
   assert.equal(action.ok, true);
   assert.equal(action.stdout, "健康");
 });
+
+test("refuses unsupported recovery.kind with ActionNotPermittedError", async () => {
+  await assert.rejects(
+    executeRestartAction(
+      target({
+        recovery: { kind: "shell", allowed: true } as unknown as TargetConfig["recovery"],
+      }),
+    ),
+    ActionNotPermittedError,
+  );
+});
+
+test("marks missing executable ENOENT as notStarted without uncertain", async () => {
+  const action = await executeRestartAction(
+    target({
+      recovery: {
+        kind: "restart",
+        allowed: true,
+        executable: "/nonexistent/ioa-missing-restart-bin",
+        args: [],
+      },
+    }),
+  );
+  assert.equal(action.ok, false);
+  assert.equal(action.notStarted, true);
+  assert.equal(action.uncertain, false);
+  assert.equal(action.exitCode, null);
+  assert.match(action.error ?? "", /ENOENT/);
+});
+
+test("truncates partial chunk cleanly at 64 KiB boundary and marks external SIGKILL as uncertain", async () => {
+  const partialCode =
+    'process.stdout.write("a".repeat(50 * 1024)); setTimeout(() => process.stdout.write("b".repeat(30 * 1024)), 20);';
+  const truncated = await executeRestartAction(
+    target({
+      recovery: { kind: "restart", allowed: true, executable: process.execPath, args: ["-e", partialCode] },
+    }),
+  );
+  assert.equal(truncated.ok, true);
+  assert.equal(truncated.outputTruncated, true);
+  assert.equal(truncated.stdout.length, 64 * 1024);
+  assert.equal(truncated.stdout, "a".repeat(50 * 1024) + "b".repeat(14 * 1024));
+
+  const killed = await executeRestartAction(
+    target({
+      recovery: {
+        kind: "restart",
+        allowed: true,
+        executable: process.execPath,
+        args: ["-e", "process.kill(process.pid, 'SIGKILL')"],
+      },
+    }),
+  );
+  assert.equal(killed.ok, false);
+  assert.equal(killed.uncertain, true);
+  assert.equal(killed.signal, "SIGKILL");
+  assert.equal(killed.error, "action terminated by signal SIGKILL");
+});

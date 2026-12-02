@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyEvent } from "../src/supervisor/classifier.ts";
+import { activeDeadline, classifyEvent } from "../src/supervisor/classifier.ts";
 import { initialTargetState } from "../src/supervisor/state.ts";
 import type { ProbeEvent, TargetConfig } from "../src/types.ts";
 
@@ -220,4 +220,57 @@ test("at pause expiry the usual classifier acts on the current health probe", ()
   assert.equal(healthy.decision, "healthy");
   assert.equal(healthy.nextState.pausedUntil, undefined);
   assert.equal(healthy.nextState.openIncidentId, undefined);
+});
+
+test("indeterminate probe freezes guardrails, pause precedes indeterminate, and invalid attempt timestamps are pruned", () => {
+  const target = buildTarget({ confirmFailures: 2, maxAttempts: 2, windowMs: 10_000 });
+  const nowMs = 1_700_000_000_000;
+  const nowIso = new Date(nowMs).toISOString();
+  const state = {
+    ...initialTargetState(target.name, nowIso),
+    consecutiveFailures: 1,
+    openIncidentId: "inc-open",
+    lastUnknownAt: nowIso,
+    cooldownUntil: new Date(nowMs + 30_000).toISOString(),
+    attemptTimestamps: ["not-a-timestamp", nowIso],
+  };
+
+  const withErr = classifyEvent({
+    target,
+    state,
+    probe: { ok: false, indeterminate: true, latencyMs: 1, at: nowIso, error: "dns timeout" },
+    nowMs,
+  });
+  assert.equal(withErr.decision, "indeterminate");
+  assert.equal(withErr.reason, "dns timeout");
+  assert.equal(withErr.consecutiveFailures, 1);
+  assert.equal(withErr.attemptsInWindow, 1);
+  assert.equal(withErr.openIncidentId, "inc-open");
+  assert.equal(withErr.nextState.lastUnknownAt, nowIso);
+  assert.equal(withErr.nextState.cooldownUntil, state.cooldownUntil);
+
+  const withoutErr = classifyEvent({
+    target,
+    state,
+    probe: { ok: false, indeterminate: true, latencyMs: 1, at: nowIso },
+    nowMs,
+  });
+  assert.equal(withoutErr.reason, "probe could not determine health");
+
+  const pausedFirst = classifyEvent({
+    target,
+    state: { ...state, pausedUntil: new Date(nowMs + 5000).toISOString() },
+    probe: { ok: false, indeterminate: true, latencyMs: 1, at: nowIso },
+    nowMs,
+  });
+  assert.equal(pausedFirst.decision, "paused");
+
+  // Default clock path when nowMs is omitted
+  const defaultClock = classifyEvent({ target, state: initialTargetState(target.name), probe: probeResult(true, Date.now()) });
+  assert.equal(defaultClock.decision, "healthy");
+
+  assert.equal(activeDeadline(undefined, nowMs), undefined);
+  assert.equal(activeDeadline("not-a-date", nowMs), undefined);
+  assert.equal(activeDeadline(nowIso, nowMs), undefined);
+  assert.equal(activeDeadline(new Date(nowMs + 1).toISOString(), nowMs), new Date(nowMs + 1).toISOString());
 });

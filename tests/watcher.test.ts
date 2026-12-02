@@ -904,3 +904,39 @@ test("real watch hands off after an in-flight action and keeps probing across re
   assert.equal(afterExpiry.evidence.classification?.decision, "healthy");
   assert.equal((await loadTargetState(target, stateDir)).pausedUntil, undefined);
 });
+
+test("watchTargets forwards recordHealthyHeartbeat: false, onIncident, and handles omitted or zero intervalMs", async () => {
+  let seenRecordHealthyHeartbeat: boolean | undefined;
+  let seenOnIncident: unknown;
+  const sentinelOnIncident = () => undefined;
+  const ctrl = new AbortController();
+
+  await watchTargets(
+    { targets: [{ name: "default-interval", probe: { url: "http://127.0.0.1:9/health" } }] },
+    {
+      signal: ctrl.signal,
+      onIncident: sentinelOnIncident,
+      handleImpl: async (target, options) => {
+        seenRecordHealthyHeartbeat = options.recordHealthyHeartbeat;
+        seenOnIncident = options.onIncident;
+        ctrl.abort();
+        return makeRecord(target.name);
+      },
+    },
+  );
+  assert.equal(seenRecordHealthyHeartbeat, false);
+  assert.equal(seenOnIncident, sentinelOnIncident);
+
+  let zeroCycles = 0;
+  await watchTargets(
+    { targets: [{ name: "zero-interval", probe: { url: "http://127.0.0.1:9/health", intervalMs: 0 } }] },
+    {
+      maxCycles: 2,
+      handleImpl: async (target) => {
+        zeroCycles += 1;
+        return makeRecord(target.name);
+      },
+    },
+  );
+  assert.equal(zeroCycles, 2);
+});
