@@ -48,6 +48,29 @@ test("enforces mutual exclusion with per-target lock", async () => {
   await lock3.release();
 });
 
+test("a lock handle cannot release a replacement owned by a different token", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-lock-replaced-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const target = "replaced";
+  const original = await acquireTargetLock(target, stateDir);
+  assert.ok(original);
+  const dir = join(stateDir, "state");
+  const [name] = await readdir(dir);
+  assert.ok(typeof name === "string" && name.endsWith(".lock"));
+  const path = join(dir, name);
+  const before = JSON.parse(await readFile(path, "utf8"));
+  await rm(path);
+  const replacement = await acquireTargetLock(target, stateDir);
+  assert.ok(replacement);
+  const after = await readFile(path, "utf8");
+  assert.notEqual(JSON.parse(after).token, before.token);
+
+  await original.release();
+  assert.equal(await readFile(path, "utf8"), after);
+  assert.equal(await acquireTargetLock(target, stateDir), null);
+  await replacement.release();
+});
+
 test("preserves live locks across forward and backward timestamp changes", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "ioa-live-lock-"));
   t.after(() => rm(stateDir, { recursive: true, force: true }));

@@ -720,7 +720,7 @@ test("CLI pause validates target and TTL before creating state", async (t) => {
   }
 });
 
-test("CLI maintenance reports busy even if the active lock is older than the stale threshold", async (t) => {
+test("CLI maintenance reports busy while the lock owner is alive regardless of lock age", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-maintenance-lock-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const stateDir = join(dir, "state-root");
@@ -757,14 +757,23 @@ test("CLI maintenance reports busy even if the active lock is older than the sta
   }
 });
 
-test("CLI pause and resume recover orphaned target locks without clearing uncertain action state", async (t) => {
+test("CLI pause, resume, and handle recover orphaned locks without retrying uncertain actions", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-maintenance-orphan-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const stateDir = join(dir, "state-root");
   const configPath = join(dir, "targets.json");
   const target = "maintenance-orphan";
+  const actionMarker = join(dir, "unexpected-action");
+  const port = await freePort();
   await writeFile(configPath, JSON.stringify({
-    targets: [{ name: target, probe: { url: "http://127.0.0.1:9/health" } }],
+    targets: [{
+      name: target,
+      probe: { url: `http://127.0.0.1:${port}/health` },
+      recovery: {
+        kind: "restart", allowed: true, executable: process.execPath,
+        args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'unexpected')", actionMarker],
+      },
+    }],
   }));
   const before = {
     ...initialTargetState(target),
@@ -785,6 +794,23 @@ test("CLI pause and resume recover orphaned target locks without clearing uncert
   assert.equal((await run("resume")).status, "resumed");
   const resumed = await loadTargetState(target, stateDir);
   assert.deepEqual(resumed, { ...before, updatedAt: resumed.updatedAt });
+
+  await leaveOrphanedTargetLock(target, stateDir);
+  await assert.rejects(run("handle"), (error: unknown) => {
+    const failure = error as { code: number; stdout: string };
+    assert.equal(failure.code, 1);
+    const record: IncidentRecord = JSON.parse(failure.stdout);
+    assert.equal(record.outcome, "unknown");
+    assert.equal(record.evidence.classification?.decision, "unknown_guard");
+    assert.equal(record.evidence.initialProbe?.ok, false);
+    assert.equal(record.evidence.action, undefined);
+    return true;
+  });
+  await assert.rejects(access(actionMarker), { code: "ENOENT" });
+  const guarded = await loadTargetState(target, stateDir);
+  assert.equal(guarded.lastUnknownAt, before.lastUnknownAt);
+  assert.equal(guarded.openIncidentId, before.openIncidentId);
+  assert.ok(!(await readdir(join(stateDir, "state"))).some((entry) => entry.endsWith(".lock")));
 });
 
 test("real watch hands off after an in-flight action and keeps probing across restart", async (t) => {
