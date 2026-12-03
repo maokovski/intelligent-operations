@@ -34,7 +34,7 @@ Commands:
   validate   Validate config schema, capability catalog, and optional read-only probes.
   list       Show configured targets and whether recovery is authorized.
   probe      Run one read-only health probe; exit 0 when healthy.
-  diagnose   Diagnose one configured loopback HTTP target with bounded read-only checks.
+  diagnose   Diagnose one configured loopback HTTP or launchd target with bounded read-only checks.
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
              exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
