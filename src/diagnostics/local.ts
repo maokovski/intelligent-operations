@@ -5,11 +5,27 @@ import {
 import type {
   HttpEvidence, HttpTestConditions, LaunchdEvidence, LaunchdProbeSettings, ProbeOptions, TargetConfig, TcpEvidence,
 } from "../types.ts";
-import { runDiagnosis } from "./runtime.ts";
+import { diagnosisLimits, runDiagnosis } from "./runtime.ts";
 import type { BoundCapability, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
 
 type Fact = HttpEvidence | TcpEvidence | LaunchdEvidence;
 type LaunchdOptions = Pick<ProbeOptions, "platform" | "commandRunner">;
+type LocalReport = Omit<DiagnosisReport, "stopReason"> & {
+  stopReason: DiagnosisReport["stopReason"] | "proxy-enabled" | "http-response-observed" | "tcp-assessed" | "launchd-assessed";
+};
+
+function localReport(result: DiagnosisReport): LocalReport {
+  if (result.stopReason !== "policy-stopped") return result;
+  const { policyReason, ...report } = result;
+  // Preserve the existing CLI reasons for the built-in local policies.
+  switch (policyReason) {
+    case "http-response-observed":
+    case "tcp-assessed":
+    case "launchd-assessed": return { ...report, stopReason: policyReason };
+    case "tcp-capability-unavailable": return { ...report, stopReason: "no-capability" };
+    default: return result;
+  }
+}
 
 function isLoopback(host: string): boolean {
   return host === "::1" || (isIPv4(host) && host.startsWith("127."));
@@ -87,15 +103,15 @@ const decideHttp: Decide = ({ evidence, capabilities }) => {
   switch (last?.id) {
     case undefined: return { id: "http-read", reason: "diagnosis-requested" };
     case "http-read": return { id: "http-health", reason: "http-evidence-available" };
-    case "http-health": return last.verdict === "healthy" ? { stop: "goal-satisfied" }
+    case "http-health": return last.verdict === "healthy" ? { stop: true }
       : { id: "http-response", reason: "http-health-not-established" };
-    case "http-response": return last.verdict === "healthy" ? { stop: "http-response-observed" }
+    case "http-response": return last.verdict === "healthy" ? { stop: true, reason: "http-response-observed" }
       : capabilities.some(({ id }) => id === "tcp-read")
         ? { id: "tcp-read", reason: "no-http-response-observed" }
-        : { stop: "no-capability" };
+        : { stop: true, reason: "tcp-capability-unavailable" };
     case "tcp-read": return { id: "tcp-connect", reason: "tcp-evidence-available" };
-    case "tcp-connect": return { stop: "tcp-assessed" };
-    default: return { stop: "no-progress" };
+    case "tcp-connect": return { stop: true, reason: "tcp-assessed" };
+    default: return { stop: true };
   }
 };
 
@@ -122,24 +138,26 @@ const decideLaunchd: Decide = ({ goal, evidence }) => {
   const last = evidence.at(-1);
   if (last === undefined) return { id: "launchd-read", reason: "diagnosis-requested" };
   if (last.id === "launchd-read") return { id: goal.testId, reason: "launchd-evidence-available" };
-  if (last.id === goal.testId && last.verdict === "healthy") return { stop: "goal-satisfied" };
+  if (last.id === goal.testId && last.verdict === "healthy") return { stop: true };
   if (last.id === "launchd-running") return { id: "launchd-loaded", reason: "running-not-established" };
-  return { stop: "launchd-assessed" };
+  return { stop: true, reason: "launchd-assessed" };
 };
 
 /** Uses validated target configuration and facts collected by this invocation. */
 export async function diagnoseLocalTarget(
   target: TargetConfig, targets: readonly TargetConfig[], options: DiagnosisOptions & { launchd?: LaunchdOptions } = {},
-): Promise<DiagnosisReport> {
-  const stopped = (stopReason: string): DiagnosisReport =>
+): Promise<LocalReport> {
+  diagnosisLimits(options);
+  const stopped = (stopReason: LocalReport["stopReason"]): LocalReport =>
     ({ target: target.name, verdict: "indeterminate", stopReason, steps: [] });
   if (options.signal?.aborted) return stopped("cancelled");
   if (target.probe.kind === "launchd") {
     const testId = target.probe.requireRunning === false ? "launchd-loaded" : "launchd-running";
-    return runDiagnosis({ target: target.name, testId }, bindLaunchd(target.name, target.probe, options.launchd), decideLaunchd, options);
+    const catalog = bindLaunchd(target.name, target.probe, options.launchd);
+    return localReport(await runDiagnosis({ target: target.name, testId }, catalog, decideLaunchd, options));
   }
   const catalog = bindHttp(target, targets);
   if (catalog === undefined) return stopped("no-capability");
   if (envProxyEnabled()) return stopped("proxy-enabled");
-  return runDiagnosis({ target: target.name, testId: "http-health" }, catalog, decideHttp, options);
+  return localReport(await runDiagnosis({ target: target.name, testId: "http-health" }, catalog, decideHttp, options));
 }

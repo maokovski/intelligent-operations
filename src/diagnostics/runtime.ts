@@ -27,9 +27,13 @@ type Step = {
   status?: number;
 };
 
-export type DiagnosisReport = { target: string; verdict: ProbeVerdict; stopReason: string; steps: Step[] };
+type StopReason = "goal-satisfied" | "policy-stopped" | "no-capability" | "no-progress"
+  | "step-limit" | "timeout" | "cancelled";
+export type DiagnosisReport = {
+  target: string; verdict: ProbeVerdict; stopReason: StopReason; steps: Step[]; policyReason?: string;
+};
 export type DiagnosisOptions = { signal?: AbortSignal; maxSteps?: number; timeoutMs?: number };
-export type Decision = { id: string; reason: string } | { stop: string };
+export type Decision = { id: string; reason: string } | { stop: true; reason?: string };
 type DecisionInput = {
   goal: Readonly<Goal>;
   evidence: readonly Readonly<Step>[];
@@ -52,12 +56,17 @@ async function awaitDecision(decide: Decide, input: DecisionInput, signal: Abort
   }
 }
 
+export function diagnosisLimits({ maxSteps = 5, timeoutMs = 15_000 }: DiagnosisOptions) {
+  if (!Number.isInteger(maxSteps) || maxSteps < 0 || maxSteps > 5) throw new RangeError("invalid step budget");
+  validateProbeTimeout(timeoutMs, "diagnosis timeout");
+  return { maxSteps, timeoutMs };
+}
+
 export async function runDiagnosis<F extends Fact>(
   goal: Goal, capabilities: readonly BoundCapability<F>[], decide: Decide, options: DiagnosisOptions = {},
 ): Promise<DiagnosisReport> {
-  const { maxSteps = 5, timeoutMs = 15_000, signal: parentSignal } = options;
-  if (!Number.isInteger(maxSteps) || maxSteps < 0 || maxSteps > 5) throw new RangeError("invalid step budget");
-  validateProbeTimeout(timeoutMs, "diagnosis timeout");
+  const { maxSteps, timeoutMs } = diagnosisLimits(options);
+  const { signal: parentSignal } = options;
   const catalog = new Map(capabilities.map((capability) => [capability.id, capability]));
   const goalTest = catalog.get(goal.testId);
   if (catalog.size !== capabilities.length || goalTest?.kind !== "test" || goalTest.target !== goal.target) {
@@ -73,14 +82,14 @@ export async function runDiagnosis<F extends Fact>(
   const steps: Step[] = [];
   const facts = new Map<string, F>();
   let verdict: ProbeVerdict = "indeterminate";
-  const report = (stopReason: string): DiagnosisReport => ({ target: goal.target, verdict, stopReason, steps });
+  const report = (stopReason: StopReason): DiagnosisReport => ({ target: goal.target, verdict, stopReason, steps });
 
   const deadline = new AbortController();
   const expiresAt = performance.now() + timeoutMs;
   const timeout = new Error("diagnosis timed out");
   const timer = setTimeout(() => deadline.abort(timeout), timeoutMs);
   const signal = parentSignal ? AbortSignal.any([parentSignal, deadline.signal]) : deadline.signal;
-  function interruption() {
+  function interruption(): "timeout" | "cancelled" | undefined {
     if (performance.now() >= expiresAt) deadline.abort(timeout);
     if (signal.aborted) return signal.reason === timeout ? "timeout" : "cancelled";
   }
@@ -103,7 +112,14 @@ export async function runDiagnosis<F extends Fact>(
       const afterDecision = interruption();
       if (afterDecision !== undefined) return report(afterDecision);
       if (typeof decision !== "object" || decision === null) return report("no-progress");
-      if ("stop" in decision) return report(typeof decision.stop === "string" && decision.stop ? decision.stop : "no-progress");
+      if ("stop" in decision) {
+        if (decision.stop !== true || (decision.reason !== undefined && typeof decision.reason !== "string")) {
+          return report("no-progress");
+        }
+        const result = report(verdict === "healthy" ? "goal-satisfied" : "policy-stopped");
+        if (decision.reason) result.policyReason = decision.reason;
+        return result;
+      }
       if (typeof decision.id !== "string" || typeof decision.reason !== "string") return report("no-progress");
 
       const capability = catalog.get(decision.id);

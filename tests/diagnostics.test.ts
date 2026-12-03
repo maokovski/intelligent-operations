@@ -74,19 +74,60 @@ function fixture() {
 test("the same diagnostic bindings can run different Logic strategies", async () => {
   const { calls, read, assess, goal } = fixture();
   const run = (decide: Decide) => runDiagnosis(goal, [read, assess], decide);
-  const stopped = await run(() => ({ stop: "evidence-not-needed" }));
-  assert.equal(stopped.stopReason, "evidence-not-needed");
+  const stopped = await run(() => ({ stop: true, reason: "evidence-not-needed" }));
+  assert.equal(stopped.stopReason, "policy-stopped");
+  assert.equal(stopped.policyReason, "evidence-not-needed");
   assert.deepEqual(calls, []);
   const completed = await run(({ goal: currentGoal, capabilities, evidence }) => {
     assert.deepEqual(currentGoal, goal);
     assert.ok(capabilities.every((capability) => !("run" in capability)));
     assert.doesNotMatch(JSON.stringify(evidence), /private-endpoint/);
     if (evidence.length === 0) return { id: read.id, reason: "collect" };
-    if (evidence.length === 1) return { id: assess.id, reason: "assess" };
-    return { stop: "done" };
+    if (evidence.length === 1) {
+      const [sample] = evidence;
+      assert.ok(sample);
+      Object.assign(sample, { id: "changed-by-strategy", evidenceId: "changed-by-strategy" });
+      return { id: assess.id, reason: "assess" };
+    }
+    return { stop: true };
   });
   assert.deepEqual(calls, ["read", "test"]);
   assert.equal(completed.verdict, "healthy");
+  assert.equal(completed.stopReason, "goal-satisfied");
+  assert.deepEqual(completed.steps.map(({ id, evidenceId }) => [id, evidenceId]), [
+    [read.id, "fact-id"], [assess.id, "fact-id"],
+  ]);
+});
+
+test("Logic cannot report runtime stops or a satisfied goal without evidence", async () => {
+  const { calls, read, assess, goal } = fixture();
+  for (const reason of ["timeout", "cancelled", "step-limit", "goal-satisfied"]) {
+    const invalid = await runDiagnosis(goal, [read, assess], () => ({ stop: reason } as unknown as Decision));
+    assert.equal(invalid.stopReason, "no-progress");
+    const stopped = await runDiagnosis(goal, [read, assess], () => ({ stop: true, reason }));
+    assert.equal(stopped.stopReason, "policy-stopped");
+    assert.equal(stopped.policyReason, reason);
+    assert.equal(stopped.verdict, "indeterminate");
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("an asynchronous decision rejection stops cleanly without dispatching a capability", async () => {
+  const { calls, read, assess, goal } = fixture();
+  const report = await runDiagnosis(goal, [read, assess], async () => {
+    throw new Error("decision-fixture-detail");
+  });
+  assert.equal(report.stopReason, "no-progress");
+  assert.equal(report.verdict, "indeterminate");
+  assert.deepEqual(calls, []);
+  assert.doesNotMatch(JSON.stringify(report), /decision-fixture-detail/);
+});
+
+test("local diagnosis validates limits before returning early", async () => {
+  const target: TargetConfig = { name: "fixture", probe: { url: "http://127.0.0.1" } };
+  await assert.rejects(diagnoseLocalTarget(target, [target], { signal: AbortSignal.abort(), maxSteps: -1 }), /step budget/);
+  const unsupported: TargetConfig = { name: "fixture", probe: { kind: "tcp", host: "127.0.0.1", port: 1 } };
+  await assert.rejects(diagnoseLocalTarget(unsupported, [unsupported], { timeoutMs: 0 }), /diagnosis timeout/);
 });
 
 test("the executor rejects unknown, repeated, and mismatched capability requests", async () => {
