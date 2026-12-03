@@ -15,6 +15,7 @@ import type {
   ProbeSettings,
   Severity,
   TargetConfig,
+  TcpProbeSettings,
 } from "./types.ts";
 
 const MAX_TIMEOUT_MS = 60_000;
@@ -182,6 +183,20 @@ export function validateHttpTestConditions(value: unknown, field = "HTTP test co
   };
 }
 
+export function validateTcpEndpoint(
+  host: unknown, port: unknown, field = "TCP endpoint",
+): Pick<TcpProbeSettings, "host" | "port"> {
+  if (
+    typeof host !== "string" ||
+    host.trim() === "" ||
+    host.length > 255 ||
+    /[\s\u0000-\u001f\u007f]/.test(host)
+  ) {
+    throw new Error(`${field}.host must be a non-empty host string without whitespace`);
+  }
+  return { host, port: boundedInt(port, `${field}.port`, 1, 65_535) };
+}
+
 export function validateLaunchdService(
   label: unknown, domain: unknown, field = "launchd service",
 ): Pick<LaunchdProbeSettings, "label" | "domain"> {
@@ -235,20 +250,9 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
     }
 
     case "tcp": {
-      const host = probe.host;
-      if (
-        typeof host !== "string" ||
-        host.trim() === "" ||
-        host.length > 255 ||
-        /[\s\u0000-\u001f\u007f]/.test(host)
-      ) {
-        throw new Error(`${where}.probe.host must be a non-empty host string without whitespace`);
-      }
-      const port = boundedInt(probe.port, `${where}.probe.port`, 1, 65_535);
       return {
         kind: "tcp",
-        host: host.trim(),
-        port,
+        ...validateTcpEndpoint(probe.host, probe.port, `${where}.probe`),
         timeoutMs,
         intervalMs,
       };

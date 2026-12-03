@@ -4,7 +4,7 @@ import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
 import {
   isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions, validateLaunchdService,
-  validateProbeTimeout,
+  validateProbeTimeout, validateTcpEndpoint,
 } from "../config.ts";
 import type {
   CommandProbeRunResult,
@@ -252,13 +252,19 @@ export async function readHttpEvidence(
   }
 }
 
+function isLocalEvidence<Kind extends LocalEvidenceKind>(
+  value: unknown, expectedKind: Kind,
+): value is LocalEvidence<Kind> & Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { id, kind, target, observer, at, latencyMs } = value as Record<string, unknown>;
+  return kind === expectedKind && observer === "local" && typeof id === "string" && id.trim() !== "" &&
+    typeof target === "string" && target.trim() !== "" && typeof at === "string" && Number.isFinite(Date.parse(at)) &&
+    typeof latencyMs === "number" && Number.isFinite(latencyMs) && latencyMs >= 0;
+}
+
 function isHttpEvidence(value: unknown): value is HttpEvidence {
-  if (typeof value !== "object" || value === null) return false;
-  const { id, kind, target, observer, at, latencyMs, received, status, unavailable, error, body } =
-    value as Record<string, unknown>;
-  if (kind !== "http" || observer !== "local" || typeof id !== "string" || id.length === 0 ||
-      typeof target !== "string" || target.length === 0 || typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
-      typeof latencyMs !== "number" || !Number.isFinite(latencyMs) || latencyMs < 0) return false;
+  if (!isLocalEvidence(value, "http")) return false;
+  const { received, status, unavailable, error, body } = value;
   if (received === false) {
     return status === undefined && typeof unavailable === "boolean" && typeof error === "string" && body === undefined;
   }
@@ -307,11 +313,12 @@ export function testHttpEvidence(
 }
 
 export async function readTcpEvidence(
-  { host, port }: Pick<TcpProbeSettings, "host" | "port">,
+  endpoint: Pick<TcpProbeSettings, "host" | "port">,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<TcpEvidence> {
   validateProbeTimeout(timeoutMs);
+  const { host, port } = validateTcpEndpoint(endpoint.host, endpoint.port);
   const started = Date.now();
   const target = `${host.includes(":") ? `[${host}]` : host}:${port}`;
   if (signal?.aborted) {
@@ -367,6 +374,13 @@ export async function readTcpEvidence(
 }
 
 export function testTcpEvidence(evidence: TcpEvidence): ProbeAssessment {
+  if (!isLocalEvidence(evidence, "tcp") ||
+      (evidence.outcome !== "connected" && (
+        typeof evidence.error !== "string" ||
+        !["refused", "timed-out", "connection-failed", "unobserved"].includes(evidence.outcome)
+      ))) {
+    throw new Error("invalid TCP evidence");
+  }
   if (evidence.outcome === "connected") return assess(evidence, { ok: true, summary: "connected" });
   return assess(evidence, {
     ok: false, error: evidence.error, ...(evidence.outcome === "unobserved" ? { indeterminate: true } : {}),
@@ -459,14 +473,23 @@ export async function readLaunchdEvidence(
 }
 
 export function testLaunchdEvidence(evidence: LaunchdEvidence, requireRunning = true): ProbeAssessment {
+  if (!isLocalEvidence(evidence, "launchd")) throw new Error("invalid launchd evidence");
+  if (typeof requireRunning !== "boolean") throw new Error("requireRunning must be a boolean");
   if (evidence.outcome === "unobserved") {
+    if (typeof evidence.error !== "string") throw new Error("invalid launchd evidence");
     return assess(evidence, { ok: false, indeterminate: true, error: evidence.error });
   }
   if (evidence.outcome === "missing") {
+    if (evidence.exitCode !== 113) throw new Error("invalid launchd evidence");
     return assess(evidence, { ok: false, status: evidence.exitCode, error: "launchd service not found" });
   }
 
+  if (evidence.outcome !== "loaded") throw new Error("invalid launchd evidence");
   const { state, pid } = evidence;
+  if ((state !== undefined && (typeof state !== "string" || state.trim() === "")) ||
+      (pid !== undefined && (!Number.isSafeInteger(pid) || pid < 0))) {
+    throw new Error("invalid launchd evidence");
+  }
   if (state === undefined && pid === undefined) {
     return assess(evidence, {
       ok: false, status: 0, indeterminate: true,
@@ -613,7 +636,14 @@ export async function probe(target: TargetConfig, options: ProbeOptions = {}): P
       return probeEvent(testHttpEvidence(evidence, { expectedStatus, jsonEquals }));
     }
     case "tcp": {
-      const evidence = await readTcpEvidence(target.probe, timeoutMs, activeSignal);
+      let evidence: TcpEvidence;
+      try {
+        evidence = await readTcpEvidence(target.probe, timeoutMs, activeSignal);
+      } catch (error) {
+        // Keep the existing indeterminate result for a bad endpoint supplied directly to probe().
+        outcome = indeterminate("tcp", describeError(error));
+        break;
+      }
       return probeEvent(testTcpEvidence(evidence));
     }
     case "dns":

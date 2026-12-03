@@ -230,12 +230,12 @@ export async function runBoundedCommand(
 }
 
 export function parseLaunchctlPrint(stdout: string): { state?: string; pid?: number } {
-  const stateMatch = stdout.match(/^\s*state\s*=\s*([^\r\n]+)/m);
-  const pidMatch = stdout.match(/^\s*pid\s*=\s*(\d+)/m);
-  const state = stateMatch?.[1]?.trim();
+  const stateMatch = stdout.match(/^[ \t]*state[ \t]*=[ \t]*([^\r\n]*)/m);
+  const pidMatch = stdout.match(/^[ \t]*pid[ \t]*=[ \t]*(\d+)[ \t]*\r?$/m);
+  const state = stateMatch?.[1]?.trim() || undefined;
   const pid = pidMatch?.[1] !== undefined ? Number(pidMatch[1]) : undefined;
 
-  return { state, pid };
+  return { state, pid: Number.isSafeInteger(pid) ? pid : undefined };
 }
 
 export function parseIfconfigOutput(

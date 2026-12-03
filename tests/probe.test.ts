@@ -13,7 +13,7 @@ import {
   describeProbe, probe, readHttpEvidence, readLaunchdEvidence, readTcpEvidence,
   testHttpEvidence, testLaunchdEvidence, testTcpEvidence,
 } from "../src/monitor/probe.ts";
-import type { HttpEvidence, TargetConfig } from "../src/types.ts";
+import type { HttpEvidence, LaunchdEvidence, TargetConfig, TcpEvidence } from "../src/types.ts";
 import { freePort } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
@@ -313,10 +313,13 @@ test("composite probes keep HTTP evidence with its own check when checks finish 
 
 test("probe reports an error when nothing listens", async () => {
   const port = await freePort();
-  const result = await probe(targetFor(`http://127.0.0.1:${port}/health`));
+  const url = `http://127.0.0.1:${port}/health`;
+  const result = await probe(targetFor(url));
   assert.equal(result.ok, false);
   assert.equal(typeof result.error, "string");
   assert.ok((result.error ?? "").length > 0);
+  const evidence = await readHttpEvidence({ url, timeoutMs: 800 });
+  assert.equal(testHttpEvidence(evidence, "response-received").verdict, "unhealthy");
 });
 
 test("tcp probe detects open port, closed port, and already-aborted final observation", async () => {
@@ -389,6 +392,28 @@ test("TCP reads expose connection facts independently of the three-state test", 
   const refused = await readTcpEvidence(endpoint, 500);
   assert.equal(refused.outcome, "refused");
   assert.equal(testTcpEvidence(refused).verdict, "unhealthy");
+});
+
+test("standalone TCP reads reject invalid endpoints while the probe reports indeterminate", async () => {
+  const endpoint = { host: "127.0.0.1", port: 80 };
+  for (const host of ["", " ", "local host", "local\x00host", "local\x7fhost", "a".repeat(256)]) {
+    await assert.rejects(readTcpEvidence({ ...endpoint, host }, 500), /endpoint\.host/);
+  }
+  for (const port of [0, 65_536, 12.5, NaN]) {
+    await assert.rejects(readTcpEvidence({ ...endpoint, port }, 500), /endpoint\.port/);
+  }
+  const result = await probe({ name: "invalid-host", probe: { ...endpoint, kind: "tcp", host: "" } });
+  assert.equal(result.ok, false);
+  assert.equal(result.indeterminate, true);
+});
+
+test("TCP Test rejects malformed evidence instead of producing a verdict", async () => {
+  const sample = await readTcpEvidence({ host: "127.0.0.1", port: 80 }, 500, AbortSignal.abort());
+  for (const bad of [{}, { ...sample, kind: "launchd" }, { ...sample, id: undefined },
+    { ...sample, outcome: "unknown" }, { ...sample, error: undefined }]) {
+    assert.throws(() => testTcpEvidence(bad as TcpEvidence), /invalid TCP evidence/);
+  }
+  assert.equal(testTcpEvidence(sample).verdict, "indeterminate");
 });
 
 test("dns probe resolves via injected lookup, handles failure and timeout, and checks localhost", async () => {
@@ -1044,6 +1069,22 @@ test("launchd reads once for loaded and running criteria and keeps read failures
   });
   assert.equal(unavailable.outcome, "unobserved");
   assert.equal(testLaunchdEvidence(unavailable).verdict, "indeterminate");
+});
+
+test("launchd Test distinguishes malformed input from incomplete observations", async () => {
+  const sample = await readLaunchdEvidence({ label: "com.test.fixture", domain: "system" }, 500, {
+    commandRunner: async () => ({
+      exitCode: 0, signal: null, stdout: "state = \npid = 42x\n", stderr: "", timedOut: false, aborted: false,
+    }),
+  });
+  assert.equal(sample.outcome, "loaded");
+  assert.equal(testLaunchdEvidence(sample).verdict, "indeterminate");
+  for (const bad of [{}, { ...sample, kind: "tcp" }, { ...sample, id: undefined },
+    { ...sample, outcome: "unknown" }, { ...sample, outcome: "missing" },
+    { ...sample, state: 0 }, { ...sample, pid: -1 }, { ...sample, outcome: "unobserved" }]) {
+    assert.throws(() => testLaunchdEvidence(bad as LaunchdEvidence), /invalid launchd evidence/);
+  }
+  assert.throws(() => testLaunchdEvidence(sample, "false" as unknown as boolean), /requireRunning/);
 });
 
 test("interface probe handles darwin ifconfig edge cases and non-darwin networkInterfaces fallback", async () => {
