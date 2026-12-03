@@ -220,3 +220,38 @@ node src/cli.ts diagnose --config config/targets.example.json --target demo-http
 两种诊断共用执行循环。策略根据当前目标、可用能力与证据摘要提出下一步；执行循环校验已登记的能力和所需事实，再执行并留下证据关联。一次运行最多 5 步，总限时 15 秒，每次读取仍受各自配置的超时限制。`SIGINT` 和 `SIGTERM` 会取消本次运行。JSON 报告记录每步选择依据、判定、证据 ID 和停止原因。原始响应、请求地址和底层错误留在进程内。命令只向 stdout 输出报告，不创建巡检状态或执行恢复动作。
 
 诊断退出码 `0` 表示目标通过配置的判据，`1` 表示目标未通过，`2` 表示无法判定、取消、达到总限时或缺少有效目标。取消或总超时前已取得的判定仍保留在报告中。
+
+### 声明式业务诊断
+
+在现有目标文件中增加可选的 `businesses`。每项检查引用 `targets` 中已登记的目标，引用范围即本次诊断允许使用的能力范围。下面两个业务共用同一执行机制，分别要求服务已运行且通过 HTTP 健康检查，或服务已运行且 TCP 可连接。示例假设已登记 `app-job`、`app-http` 和 `app-port` 三个目标。
+
+```json
+{
+  "businesses": [
+    {
+      "name": "application-health",
+      "mode": "all",
+      "checks": [
+        { "id": "job", "target": "app-job", "test": "launchd-running" },
+        { "id": "ready", "target": "app-http", "test": "http-health" }
+      ]
+    },
+    {
+      "name": "application-listener",
+      "mode": "all",
+      "checks": [
+        { "id": "job", "target": "app-job", "test": "launchd-running" },
+        { "id": "listener", "target": "app-port", "test": "tcp-connect" }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+node src/cli.ts diagnose --config config/targets.json --business application-health
+```
+
+- 每个业务声明包含 1–8 项具名判据，使用 `all` 或 `any`。允许的判据是 `http-health`、`http-response`、`tcp-connect`、`launchd-loaded` 和 `launchd-running`。判据必须与目标的探针类型匹配。HTTP 和 TCP 仅接受字面回环地址，HTTP 沿用环境代理限制。
+- 程序优先使用已采集的事实。需要新事实时按检查 ID 确定顺序。同一登记目标每轮最多读取一次，多个 Test 可关联同一个证据 ID。`all` 遇到明确失败时结束，`any` 遇到明确通过时结束。
+- JSON 报告用 `not-evaluated` 表示尚未执行的判据，已执行但无法判定时使用 `indeterminate`。每轮总限时为 15 秒，最多执行检查数两倍的 Read 和 Test。配置在任何探测前校验，现有巡检、恢复和 `diagnose --target` 继续使用各自入口。
