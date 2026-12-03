@@ -1,4 +1,4 @@
-import { isIPv4 } from "node:net";
+import { isIPv4, isIPv6 } from "node:net";
 import { validateProbeTimeout } from "../config.ts";
 import { readHttpEvidence, readTcpEvidence, testHttpEvidence, testTcpEvidence } from "../monitor/probe.ts";
 import type { HttpEvidence, HttpTestConditions, ProbeAssessment, ProbeVerdict, TargetConfig, TcpEvidence } from "../types.ts";
@@ -37,6 +37,11 @@ function isLoopback(host: string): boolean {
   return host === "::1" || (isIPv4(host) && host.startsWith("127."));
 }
 
+function canonicalIp(host: string): string | undefined {
+  if (isIPv4(host)) return host;
+  if (isIPv6(host)) return URL.parse(`http://[${host}]/`)?.hostname.slice(1, -1);
+}
+
 function envProxyEnabled(): boolean {
   // Node's opt-in proxy can route even a literal loopback URL off the machine.
   return process.env.NODE_USE_ENV_PROXY === "1"
@@ -51,7 +56,9 @@ function bindCapabilities(target: TargetConfig, targets: readonly TargetConfig[]
   const host = url.hostname === "[::1]" ? "::1" : url.hostname;
   if (!isLoopback(host)) return undefined;
   const port = url.port === "" ? (url.protocol === "https:" ? 443 : 80) : Number(url.port);
-  const matching = targets.filter(({ probe }) => probe.kind === "tcp" && probe.host === host && probe.port === port);
+  const matching = targets.filter(({ probe }) =>
+    probe.kind === "tcp" && probe.port === port && canonicalIp(probe.host) === host,
+  );
   const tcpTarget = matching.length === 1 ? matching[0] : undefined;
   const tcp = tcpTarget?.probe;
   const { method, expectedStatus, jsonEquals } = http;

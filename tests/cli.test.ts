@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -166,6 +167,40 @@ test("diagnose uses current evidence to select checks on one loopback service", 
   await waitFor(async () => sockets.size === 0);
   await assert.rejects(access(stateDir), { code: "ENOENT" });
   await assert.rejects(access(marker), { code: "ENOENT" });
+});
+
+test("diagnose matches equivalent IPv6 TCP candidates", { timeout: 5000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-diagnose-ipv6-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = join(dir, "targets.json");
+  const server = http.createServer((_req, res) => res.destroy());
+  await once(server.listen(0, "::1"), "listening");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const port = (server.address() as AddressInfo).port;
+  const app = { name: "app", probe: { url: `http://[::1]:${port}/health` } };
+  const expanded = { name: "expanded", probe: { kind: "tcp", host: "0:0:0:0:0:0:0:1", port } };
+  const compressed = { name: "compressed", probe: { ...expanded.probe, host: "::1" } };
+
+  async function diagnose(targets: typeof expanded[]) {
+    await writeFile(configPath, JSON.stringify({ targets: [app, ...targets] }));
+    const result = await runCli(["diagnose", "-c", configPath, "-t", "app"]);
+    assert.equal(result.code, 2, result.stderr);
+    return JSON.parse(result.stdout) as Awaited<ReturnType<typeof diagnoseLocalTarget>>;
+  }
+
+  await t.test("expanded address alone supplies a TCP check", async () => {
+    const report = await diagnose([expanded]);
+    assert.equal(report.stopReason, "tcp-assessed");
+    assert.deepEqual(report.steps.slice(-2).map(({ id, target, verdict }) => [id, target, verdict]), [
+      ["tcp-read", "expanded", undefined], ["tcp-connect", "expanded", "healthy"],
+    ]);
+  });
+
+  await t.test("expanded and compressed addresses together are ambiguous", async () => {
+    const report = await diagnose([expanded, compressed]);
+    assert.equal(report.stopReason, "no-capability");
+    assert.deepEqual(report.steps.map(({ id }) => id), ["http-read", "http-health", "http-response"]);
+  });
 });
 
 test("diagnose enforces pre-cancellation, step budget and global timeout", { timeout: 5000 }, async (t) => {
