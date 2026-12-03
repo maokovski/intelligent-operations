@@ -197,7 +197,7 @@
 
 ## 10. R8：能力目录与运行时业务组合
 
-本节描述设计目标，四层职责以[架构基线 §2.4](../Intelligent_Operations_Architecture_V0.1.md#24-能力与业务逻辑)为准。当前可用的配置字段和命令见[配置监控目标](target-authoring-guide.md)。已实现的首版只读组合见 §10.5。
+本节描述设计目标，四层职责以[架构基线 §2.4](../Intelligent_Operations_Architecture_V0.1.md#24-能力与业务逻辑)为准。§10.5 记录已实现的固定组合巡检。[单次只读诊断](target-authoring-guide.md#单次只读诊断)说明如何在单机 HTTP 场景中按证据选择下一步。跨观察端垂直验收见 §10.6。
 
 ### 10.1 能力目录与组合
 

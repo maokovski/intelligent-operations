@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { diagnoseLocalTarget } from "../src/diagnostics/local.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
 import { initialTargetState, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { IncidentRecord } from "../src/types.ts";
@@ -34,6 +35,173 @@ async function runCli(
     };
   }
 }
+
+test("diagnose uses current evidence to select checks on one loopback service", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-diagnose-"));
+  const configPath = join(dir, "targets.json");
+  const stateDir = join(dir, "state");
+  const marker = join(dir, "restart-ran");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const sockets = new Set<Socket>();
+  let mode: "healthy" | "unhealthy" | "oversized" | "no-response" | "hang" = "healthy";
+  let requests = 0;
+  let connections = 0;
+  const server = http.createServer((_req, res) => {
+    requests++;
+    if (mode === "hang") return;
+    if (mode === "no-response") {
+      res.destroy();
+      return;
+    }
+    res.writeHead(mode === "unhealthy" ? 503 : 200);
+    res.end(mode === "oversized" ? "x".repeat(66_000) : '{"ready":true}');
+  });
+  server.on("connection", (socket) => {
+    connections++;
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const port = (server.address() as AddressInfo).port;
+  const app = {
+    name: "app",
+    probe: {
+      url: `http://127.0.0.1:${port}/ready?token=synthetic-secret`, timeoutMs: 10_000,
+      jsonEquals: [{ path: ["ready"], equals: true }],
+    },
+    recovery: {
+      kind: "restart", allowed: true, executable: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+    },
+  } as const;
+  const tcp = { name: "listener", probe: { kind: "tcp", host: "127.0.0.1", port } } as const;
+  const other = { name: "other", probe: { ...tcp.probe, port: port === 65535 ? port - 1 : port + 1 } };
+  await writeFile(configPath, JSON.stringify({ targets: [app, tcp, other] }));
+  const args = ["diagnose", "-c", configPath, "-t", "app"];
+  type Report = Awaited<ReturnType<typeof diagnoseLocalTarget>>;
+  async function run(expectedCode: number) {
+    const result = await runCli(args, env);
+    assert.equal(result.code, expectedCode, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.doesNotMatch(result.stdout, /127\.0\.0\.1|synthetic-secret|ready/);
+    return JSON.parse(result.stdout) as Report;
+  }
+
+  const healthy = await run(0);
+  assert.equal(healthy.stopReason, "goal-satisfied");
+  assert.deepEqual(healthy.steps.map(({ id }) => id), ["http-read", "http-health"]);
+  assert.equal(connections, 1);
+  assert.equal(requests, 1);
+
+  mode = "unhealthy";
+  const unhealthy = await run(1);
+  assert.equal(unhealthy.stopReason, "http-response-observed");
+  assert.deepEqual(unhealthy.steps.map(({ id, verdict, status }) => [id, verdict, status]), [
+    ["http-read", undefined, undefined], ["http-health", "unhealthy", 503], ["http-response", "healthy", 503],
+  ]);
+  assert.ok(unhealthy.steps[0]?.evidenceId);
+  assert.equal(new Set(unhealthy.steps.map(({ evidenceId }) => evidenceId)).size, 1);
+  assert.equal(connections, 2);
+  assert.equal(requests, 2);
+
+  mode = "oversized";
+  const unknown = await run(2);
+  assert.equal(unknown.verdict, "indeterminate");
+  assert.equal(unknown.stopReason, "http-response-observed");
+  assert.equal(connections, 3);
+
+  mode = "no-response";
+  const fallback = await run(2);
+  assert.equal(fallback.verdict, "indeterminate");
+  assert.equal(fallback.stopReason, "tcp-assessed");
+  assert.deepEqual(fallback.steps.map(({ id }) => id), ["http-read", "http-health", "http-response", "tcp-read", "tcp-connect"]);
+  assert.deepEqual(fallback.steps.slice(-2).map(({ target }) => target), ["listener", "listener"]);
+  assert.ok(fallback.steps[3]?.evidenceId);
+  assert.equal(fallback.steps[3]?.evidenceId, fallback.steps[4]?.evidenceId);
+  assert.equal(fallback.steps[4]?.verdict, "healthy");
+  assert.equal(connections, 5);
+  assert.equal(requests, 4);
+
+  for (const targets of [[app, other], [app, tcp, { ...tcp, name: "duplicate-endpoint" }]]) {
+    await writeFile(configPath, JSON.stringify({ targets }));
+    const noTcp = await run(2);
+    assert.equal(noTcp.stopReason, "no-capability");
+    assert.deepEqual(noTcp.steps.map(({ id }) => id), ["http-read", "http-health", "http-response"]);
+  }
+  assert.equal(connections, 7);
+  await writeFile(configPath, JSON.stringify({ targets: [app, tcp, other, {
+    name: "off-loopback", probe: { url: "http://example.invalid/health" },
+  }] }));
+  const remote = await runCli([...args.slice(0, -1), "off-loopback"], env);
+  assert.equal(remote.code, 2);
+  assert.deepEqual(JSON.parse(remote.stdout).steps, []);
+  const proxy = await runCli(args, { ...env, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: `http://127.0.0.1:${port}` });
+  assert.equal(proxy.code, 2);
+  assert.equal(JSON.parse(proxy.stdout).stopReason, "proxy-enabled");
+  assert.equal(connections, 7);
+
+  mode = "hang";
+  const child = spawn(process.execPath, [cliPath, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+  try {
+    await waitFor(async () => requests === 7);
+  } finally {
+    child.kill("SIGTERM");
+    await closed;
+  }
+  assert.equal(await closed, 2);
+  const cancelled = JSON.parse(stdout) as Report;
+  assert.equal(cancelled.stopReason, "cancelled");
+  assert.deepEqual(cancelled.steps.map(({ id, outcome }) => [id, outcome]), [["http-read", "interrupted"]]);
+  // Native fetch may replace its aborted socket during cleanup without sending a request.
+  assert.equal(requests, 7);
+  await waitFor(async () => sockets.size === 0);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+  await assert.rejects(access(marker), { code: "ENOENT" });
+});
+
+test("diagnose enforces pre-cancellation, step budget and global timeout", { timeout: 5000 }, async (t) => {
+  const sockets = new Set<Socket>();
+  let hang = false;
+  let requests = 0;
+  const server = http.createServer((_req, res) => {
+    requests++;
+    if (!hang) res.end("ok");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const port = (server.address() as AddressInfo).port;
+  const app = { name: "app", probe: { url: `http://127.0.0.1:${port}`, timeoutMs: 3000 } };
+  const cancelled = await diagnoseLocalTarget(app, [app], { signal: AbortSignal.abort() });
+  assert.equal(cancelled.stopReason, "cancelled");
+  assert.deepEqual(cancelled.steps, []);
+
+  const spent = await diagnoseLocalTarget(app, [app], { maxSteps: 1 });
+  assert.equal(spent.stopReason, "step-limit");
+  assert.equal(spent.verdict, "indeterminate");
+  assert.deepEqual(spent.steps.map(({ id, outcome }) => [id, outcome]), [["http-read", "completed"]]);
+  assert.equal(requests, 1);
+
+  hang = true;
+  const timedOut = await diagnoseLocalTarget(app, [app], { timeoutMs: 100 });
+  assert.equal(timedOut.stopReason, "timeout");
+  assert.deepEqual(timedOut.steps.map(({ id, outcome }) => [id, outcome]), [["http-read", "interrupted"]]);
+});
 
 test("CLI validate and watch reject the same unknown field before creating state", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-cli-config-fields-"));
