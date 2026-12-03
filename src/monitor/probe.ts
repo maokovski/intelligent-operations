@@ -1,7 +1,11 @@
+import { createHash, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
-import { isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions } from "../config.ts";
+import {
+  isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions, validateLaunchdService,
+  validateProbeTimeout,
+} from "../config.ts";
 import type {
   CommandProbeRunResult,
   CommandProbeSettings,
@@ -14,12 +18,18 @@ import type {
   HttpTestConditions,
   InterfaceProbeSettings,
   JsonFieldCheck,
+  LaunchdEvidence,
   LaunchdProbeSettings,
+  LocalEvidence,
+  LocalEvidenceKind,
+  ProbeAssessment,
   ProbeEvent,
   ProbeOptions,
   ProbeSettings,
   ProbeVerdict,
   TargetConfig,
+  TcpEvidence,
+  TcpObservation,
   TcpProbeSettings,
 } from "../types.ts";
 import {
@@ -30,6 +40,27 @@ import {
 } from "./probe-adapters.ts";
 
 type ProbeObservation = Omit<ProbeEvent, "latencyMs" | "at">;
+
+function localEvidence<Kind extends LocalEvidenceKind>(
+  kind: Kind, target: string, started: number,
+): LocalEvidence<Kind> {
+  return {
+    id: randomUUID(), kind, target, observer: "local", at: new Date().toISOString(),
+    latencyMs: Math.max(0, Date.now() - started),
+  };
+}
+
+function assess(
+  { id, kind, at, latencyMs }: LocalEvidence<LocalEvidenceKind>,
+  observation: ProbeObservation,
+): ProbeAssessment {
+  const verdict = observation.indeterminate ? "indeterminate" : observation.ok ? "healthy" : "unhealthy";
+  return { ...observation, kind, at, latencyMs, evidenceId: id, verdict };
+}
+
+function probeEvent({ evidenceId: _id, verdict: _verdict, ...event }: ProbeAssessment): ProbeEvent {
+  return event;
+}
 
 function indeterminate(kind: NonNullable<ProbeEvent["kind"]>, error: string): ProbeObservation {
   return { ok: false, indeterminate: true, kind, error };
@@ -178,13 +209,18 @@ export async function readHttpEvidence(
 ): Promise<HttpEvidence> {
   const { url, method, timeoutMs, readBodyForStatus } = validateHttpReadRequest(request);
   const started = Date.now();
-  const stamp = () => ({ kind: "http" as const, at: new Date().toISOString(), latencyMs: Math.max(0, Date.now() - started) });
+  // Identify the request without embedding an address, credentials or query in its metadata.
+  const endpoint = new URL(url);
+  const target = createHash("sha256")
+    .update(`${method ?? "GET"} ${endpoint.origin}${endpoint.pathname}${endpoint.search}`).digest("hex");
+  const stamp = () => localEvidence("http", target, started);
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const requestSignal = options.signal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, options.signal]);
   let status: number | undefined;
 
   try {
+    requestSignal.throwIfAborted();
     const response = await fetchImpl(url, {
       method: method ?? "GET",
       redirect: "manual", // Check the configured endpoint's response, including redirects.
@@ -218,8 +254,10 @@ export async function readHttpEvidence(
 
 function isHttpEvidence(value: unknown): value is HttpEvidence {
   if (typeof value !== "object" || value === null) return false;
-  const { kind, at, latencyMs, received, status, unavailable, error, body } = value as Record<string, unknown>;
-  if (kind !== "http" || typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
+  const { id, kind, target, observer, at, latencyMs, received, status, unavailable, error, body } =
+    value as Record<string, unknown>;
+  if (kind !== "http" || observer !== "local" || typeof id !== "string" || id.length === 0 ||
+      typeof target !== "string" || target.length === 0 || typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
       typeof latencyMs !== "number" || !Number.isFinite(latencyMs) || latencyMs < 0) return false;
   if (received === false) {
     return status === undefined && typeof unavailable === "boolean" && typeof error === "string" && body === undefined;
@@ -235,45 +273,56 @@ function isHttpEvidence(value: unknown): value is HttpEvidence {
 }
 
 /** Evaluate a health contract without I/O and discard raw response evidence. */
-export function testHttpEvidence(evidence: HttpEvidence, conditions: HttpTestConditions): ProbeEvent {
+export function testHttpEvidence(
+  evidence: HttpEvidence, conditions: HttpTestConditions | "response-received",
+): ProbeAssessment {
   if (!isHttpEvidence(evidence)) throw new Error("invalid HTTP evidence");
-  const { expectedStatus, jsonEquals } = validateHttpTestConditions(conditions);
-  const { kind, at, latencyMs, status } = evidence;
-  const event = { kind, at, latencyMs, ...(status === undefined ? {} : { status }) };
+  const { expectedStatus, jsonEquals } = conditions === "response-received"
+    ? {} : validateHttpTestConditions(conditions);
   if (!evidence.received) {
-    return { ...event, ok: false, error: evidence.error, ...(evidence.unavailable ? {} : { indeterminate: true }) };
+    return assess(evidence, {
+      ok: false, error: evidence.error, ...(evidence.unavailable ? {} : { indeterminate: true }),
+    });
   }
-  if (status !== (expectedStatus ?? 200)) return { ...event, ok: false };
-  if (jsonEquals === undefined) return { ...event, ok: true };
+  const { status } = evidence;
+  if (conditions === "response-received") return assess(evidence, { status, ok: true });
+  if (status !== (expectedStatus ?? 200)) return assess(evidence, { status, ok: false });
+  if (jsonEquals === undefined) return assess(evidence, { status, ok: true });
 
   switch (evidence.body.state) {
     case "missing":
-      return { ...event, ok: false, error: "expected a JSON response body" };
+      return assess(evidence, { status, ok: false, error: "expected a JSON response body" });
     case "not-requested":
-      return { ...event, ok: false, indeterminate: true, error: "HTTP JSON response body was not requested" };
+      return assess(evidence, { status, ok: false, indeterminate: true, error: "HTTP JSON response body was not requested" });
     case "too-large":
-      return { ...event, ok: false, indeterminate: true, error: "HTTP JSON response exceeded 64 KiB" };
+      return assess(evidence, { status, ok: false, indeterminate: true, error: "HTTP JSON response exceeded 64 KiB" });
     case "failed":
-      return {
-        ...event, ok: false, error: evidence.body.error,
+      return assess(evidence, {
+        status, ok: false, error: evidence.body.error,
         ...(evidence.body.unavailable ? {} : { indeterminate: true }),
-      };
+      });
     case "complete":
-      return { ...event, ...testHttpJson(evidence.body.bytes, jsonEquals) };
+      return assess(evidence, { status, ...testHttpJson(evidence.body.bytes, jsonEquals) });
   }
 }
 
-async function probeTcp(
-  config: TcpProbeSettings,
+export async function readTcpEvidence(
+  { host, port }: Pick<TcpProbeSettings, "host" | "port">,
   timeoutMs: number,
-  activeSignal: AbortSignal | undefined,
-): Promise<ProbeObservation> {
+  signal?: AbortSignal,
+): Promise<TcpEvidence> {
+  validateProbeTimeout(timeoutMs);
+  const started = Date.now();
+  const target = `${host.includes(":") ? `[${host}]` : host}:${port}`;
+  if (signal?.aborted) {
+    return { ...localEvidence("tcp", target, started), outcome: "unobserved", error: "tcp probe cancelled" };
+  }
   return new Promise((resolve) => {
     let socket: ReturnType<typeof createConnection> | undefined;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
 
-    const finish = (result: ProbeObservation) => {
+    const finish = (result: TcpObservation) => {
       if (settled) {
         return;
       }
@@ -281,38 +330,46 @@ async function probeTcp(
       if (timer !== undefined) {
         clearTimeout(timer);
       }
-      activeSignal?.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onAbort);
       socket?.destroy();
-      resolve(result);
+      resolve({ ...localEvidence("tcp", target, started), ...result });
     };
 
     const onAbort = () => {
-      finish(indeterminate("tcp", "tcp probe cancelled"));
+      finish({ outcome: "unobserved", error: "tcp probe cancelled" });
     };
 
-    activeSignal?.addEventListener("abort", onAbort, { once: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     timer = setTimeout(() => {
-      finish({ ok: false, kind: "tcp", error: `tcp probe timed out after ${timeoutMs}ms` });
+      finish({ outcome: "timed-out", error: `tcp probe timed out after ${timeoutMs}ms` });
     }, timeoutMs);
 
     try {
-      socket = createConnection({ host: config.host, port: config.port });
+      socket = createConnection({ host, port });
     } catch (error) {
-      finish(indeterminate("tcp", describeError(error)));
+      finish({ outcome: "unobserved", error: describeError(error) });
       return;
     }
 
     socket.once("connect", () => {
-      finish({ ok: true, kind: "tcp", summary: "connected" });
+      finish({ outcome: "connected" });
     });
 
     socket.once("error", (error) => {
-      const detail = describeError(error);
-      finish(networkFailure(error, ENDPOINT_FAILURES)
-        ? { ok: false, kind: "tcp", error: detail }
-        : indeterminate("tcp", detail));
+      const outcome = networkFailure(error, ["ECONNREFUSED"]) ? "refused"
+        : networkFailure(error, ["ETIMEDOUT"]) ? "timed-out"
+        : networkFailure(error, ENDPOINT_FAILURES) ? "connection-failed"
+        : "unobserved";
+      finish({ outcome, error: describeError(error) });
     });
+  });
+}
+
+export function testTcpEvidence(evidence: TcpEvidence): ProbeAssessment {
+  if (evidence.outcome === "connected") return assess(evidence, { ok: true, summary: "connected" });
+  return assess(evidence, {
+    ok: false, error: evidence.error, ...(evidence.outcome === "unobserved" ? { indeterminate: true } : {}),
   });
 }
 
@@ -368,32 +425,62 @@ async function probeDns(
   }
 }
 
-async function probeLaunchd(
-  config: LaunchdProbeSettings,
+export async function readLaunchdEvidence(
+  service: Pick<LaunchdProbeSettings, "label" | "domain">,
   timeoutMs: number,
-  activeSignal: AbortSignal | undefined,
-  options: ProbeOptions,
-): Promise<ProbeObservation> {
+  options: Pick<ProbeOptions, "signal" | "platform" | "commandRunner"> = {},
+): Promise<LaunchdEvidence> {
+  validateProbeTimeout(timeoutMs);
+  const started = Date.now();
+  const { label, domain } = validateLaunchdService(service.label, service.domain);
+  const scope = domain ?? (typeof process.getuid === "function" ? `gui/${process.getuid()}` : "system");
+  const target = `${scope}/${label}`;
+  const stamp = () => localEvidence("launchd", target, started);
   const platform = options.platform ?? process.platform;
+  if (options.signal?.aborted) {
+    return { ...stamp(), outcome: "unobserved", error: "launchd probe cancelled" };
+  }
   if (platform !== "darwin" && options.commandRunner === undefined) {
-    return indeterminate("launchd", `launchd probe is only supported on darwin (current: ${platform})`);
+    return { ...stamp(), outcome: "unobserved", error: `launchd probe is only supported on darwin (current: ${platform})` };
   }
 
-  const domain =
-    config.domain ??
-    (typeof process.getuid === "function" ? `gui/${process.getuid()}` : "system");
-  const targetRef = `${domain}/${config.label}`;
   const runner = options.commandRunner ?? runBoundedCommand;
-  const run = await runner(["launchctl", "print", targetRef], { timeoutMs, signal: activeSignal });
+  const run = await runner(["launchctl", "print", target], { timeoutMs, signal: options.signal });
 
-  const failure = commandObservationFailure(run, "launchd", timeoutMs);
-  if (failure !== undefined) return failure;
+  const error = commandObservationError(run, "launchd", timeoutMs);
+  if (error !== undefined) return { ...stamp(), outcome: "unobserved", error };
   if (run.exitCode !== 0) {
-    const missing = run.exitCode === 113 && /could not find service/i.test(run.stderr);
-    if (!missing) return indeterminate("launchd", `launchctl print failed (exit ${run.exitCode})`);
-    return { ok: false, kind: "launchd", status: run.exitCode ?? undefined, error: "launchd service not found" };
+    if (run.exitCode === 113 && /could not find service/i.test(run.stderr)) {
+      return { ...stamp(), outcome: "missing", exitCode: run.exitCode };
+    }
+    return { ...stamp(), outcome: "unobserved", error: `launchctl print failed (exit ${run.exitCode})` };
   }
-  return { ...parseLaunchctlPrint(run.stdout, config.requireRunning ?? true), kind: "launchd", status: 0 };
+  return { ...stamp(), outcome: "loaded", ...parseLaunchctlPrint(run.stdout) };
+}
+
+export function testLaunchdEvidence(evidence: LaunchdEvidence, requireRunning = true): ProbeAssessment {
+  if (evidence.outcome === "unobserved") {
+    return assess(evidence, { ok: false, indeterminate: true, error: evidence.error });
+  }
+  if (evidence.outcome === "missing") {
+    return assess(evidence, { ok: false, status: evidence.exitCode, error: "launchd service not found" });
+  }
+
+  const { state, pid } = evidence;
+  if (state === undefined && pid === undefined) {
+    return assess(evidence, {
+      ok: false, status: 0, indeterminate: true,
+      summary: "launchd state unavailable", error: "launchctl output did not contain service state",
+    });
+  }
+
+  // Some launchctl output only supplies a PID. An explicit state takes precedence.
+  const running = state === undefined ? pid !== undefined && pid > 0 : state.toLowerCase() === "running";
+  const summary = sanitizeSummary(`state=${state ?? "unknown"}${pid === undefined ? "" : ` pid=${pid}`}`);
+  const ok = !requireRunning || running;
+  return assess(evidence, {
+    ok, status: 0, summary, ...(ok ? {} : { error: `launchd service state is ${state ?? "not running"}` }),
+  });
 }
 
 async function probeInterface(
@@ -408,8 +495,8 @@ async function probeInterface(
   if (platform === "darwin" || options.commandRunner !== undefined) {
     const runner = options.commandRunner ?? runBoundedCommand;
     const run = await runner(["ifconfig", config.interface], { timeoutMs, signal: activeSignal });
-    const failure = commandObservationFailure(run, "interface", timeoutMs);
-    if (failure !== undefined) return failure;
+    const error = commandObservationError(run, "interface", timeoutMs);
+    if (error !== undefined) return indeterminate("interface", error);
     if (run.exitCode !== 0) {
       if (!/does not exist|no such device/i.test(run.stderr)) {
         return indeterminate("interface", `ifconfig failed (exit ${run.exitCode})`);
@@ -441,17 +528,17 @@ async function probeInterface(
   return { ok: true, kind: "interface", summary };
 }
 
-function commandObservationFailure(
+function commandObservationError(
   run: CommandProbeRunResult,
   kind: "launchd" | "interface" | "command",
   timeoutMs: number,
-): ProbeObservation | undefined {
-  if (run.aborted) return indeterminate(kind, `${kind} probe cancelled`);
-  if (run.timedOut) return indeterminate(kind, `${kind} probe timed out after ${timeoutMs}ms`);
-  if (run.outputOverflow) return indeterminate(kind, `${kind} probe command exceeded 64 KiB output limit`);
-  if (run.spawnError !== undefined) return indeterminate(kind, `${kind} probe command could not start`);
+): string | undefined {
+  if (run.aborted) return `${kind} probe cancelled`;
+  if (run.timedOut) return `${kind} probe timed out after ${timeoutMs}ms`;
+  if (run.outputOverflow) return `${kind} probe command exceeded 64 KiB output limit`;
+  if (run.spawnError !== undefined) return `${kind} probe command could not start`;
   if (run.signal !== null || run.exitCode === null) {
-    return indeterminate(kind, `${kind} probe command did not exit normally`);
+    return `${kind} probe command did not exit normally`;
   }
   return undefined;
 }
@@ -468,8 +555,8 @@ async function probeCommand(
 
   const runner = options.commandRunner ?? runBoundedCommand;
   const run = await runner(config.argv, { timeoutMs, signal: activeSignal });
-  const failure = commandObservationFailure(run, "command", timeoutMs);
-  if (failure !== undefined) return failure;
+  const issue = commandObservationError(run, "command", timeoutMs);
+  if (issue !== undefined) return indeterminate("command", issue);
 
   const expectedExitCode = config.expectedExitCode ?? 0;
   const exitMatch = run.exitCode === expectedExitCode && run.signal === null;
@@ -523,17 +610,19 @@ export async function probe(target: TargetConfig, options: ProbeOptions = {}): P
         url, method, timeoutMs,
         ...(jsonEquals === undefined ? {} : { readBodyForStatus: expectedStatus ?? 200 }),
       }, { fetchImpl: options.fetchImpl, signal: activeSignal });
-      return testHttpEvidence(evidence, { expectedStatus, jsonEquals });
+      return probeEvent(testHttpEvidence(evidence, { expectedStatus, jsonEquals }));
     }
-    case "tcp":
-      outcome = await probeTcp(target.probe, timeoutMs, activeSignal);
-      break;
+    case "tcp": {
+      const evidence = await readTcpEvidence(target.probe, timeoutMs, activeSignal);
+      return probeEvent(testTcpEvidence(evidence));
+    }
     case "dns":
       outcome = await probeDns(target.probe, timeoutMs, activeSignal, options);
       break;
-    case "launchd":
-      outcome = await probeLaunchd(target.probe, timeoutMs, activeSignal, options);
-      break;
+    case "launchd": {
+      const evidence = await readLaunchdEvidence(target.probe, timeoutMs, { ...options, signal: activeSignal });
+      return probeEvent(testLaunchdEvidence(evidence, target.probe.requireRunning));
+    }
     case "interface":
       outcome = await probeInterface(target.probe, timeoutMs, activeSignal, options);
       break;

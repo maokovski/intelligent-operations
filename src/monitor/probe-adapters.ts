@@ -229,42 +229,13 @@ export async function runBoundedCommand(
   });
 }
 
-export function parseLaunchctlPrint(
-  stdout: string,
-  requireRunning: boolean,
-): { ok: boolean; indeterminate?: true; summary: string; error?: string } {
+export function parseLaunchctlPrint(stdout: string): { state?: string; pid?: number } {
   const stateMatch = stdout.match(/^\s*state\s*=\s*([^\r\n]+)/m);
   const pidMatch = stdout.match(/^\s*pid\s*=\s*(\d+)/m);
   const state = stateMatch?.[1]?.trim();
   const pid = pidMatch?.[1] !== undefined ? Number(pidMatch[1]) : undefined;
 
-  if (state === undefined && pid === undefined) {
-    return {
-      ok: false,
-      indeterminate: true,
-      summary: "launchd state unavailable",
-      error: "launchctl output did not contain service state",
-    };
-  }
-
-  // Some launchctl output only supplies a PID. An explicit state takes precedence.
-  const running =
-    (state !== undefined && state.toLowerCase() === "running") ||
-    (state === undefined && pid !== undefined && pid > 0);
-
-  const summary = sanitizeSummary(
-    `state=${state ?? "unknown"}${pid !== undefined ? ` pid=${pid}` : ""}`,
-  );
-
-  if (requireRunning && !running) {
-    return {
-      ok: false,
-      summary,
-      error: `launchd service state is ${state ?? "not running"}`,
-    };
-  }
-
-  return { ok: true, summary };
+  return { state, pid };
 }
 
 export function parseIfconfigOutput(

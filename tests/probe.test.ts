@@ -9,7 +9,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { runBoundedCommand, sanitizeSummary } from "../src/monitor/probe-adapters.ts";
-import { describeProbe, probe, readHttpEvidence, testHttpEvidence } from "../src/monitor/probe.ts";
+import {
+  describeProbe, probe, readHttpEvidence, readLaunchdEvidence, readTcpEvidence,
+  testHttpEvidence, testLaunchdEvidence, testTcpEvidence,
+} from "../src/monitor/probe.ts";
 import type { HttpEvidence, TargetConfig } from "../src/types.ts";
 import { freePort } from "./helpers.ts";
 
@@ -136,6 +139,44 @@ test("HTTP JSON checks combine status and field equality without retaining respo
   const oversized = await check("/oversized");
   assert.equal(oversized.ok, false);
   assert.equal(oversized.indeterminate, true);
+});
+
+test("one HTTP 503 sample answers both response and health questions", async (t) => {
+  let requests = 0;
+  const server = http.createServer((_request, response) => {
+    requests += 1;
+    response.writeHead(503);
+    response.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const { port } = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}/health?token=fixture-only`;
+  const evidence = await readHttpEvidence({ url, timeoutMs: 1000 });
+
+  assert.equal(evidence.observer, "local");
+  assert.ok(Number.isFinite(Date.parse(evidence.at)));
+  assert.match(evidence.target, /^[a-f0-9]{64}$/);
+  const health = testHttpEvidence(evidence, { expectedStatus: 200 });
+  const response = testHttpEvidence(evidence, "response-received");
+  assert.equal(health.verdict, "unhealthy");
+  assert.equal(response.verdict, "healthy");
+  assert.equal(health.evidenceId, evidence.id);
+  assert.equal(response.evidenceId, evidence.id);
+  assert.equal(response.status, 503);
+  assert.equal(requests, 1);
+
+  const cancelled = await readHttpEvidence({ url, timeoutMs: 1000 }, {
+    signal: AbortSignal.abort(),
+    fetchImpl: async () => { requests += 1; throw new Error("unexpected request"); },
+  });
+  assert.equal(testHttpEvidence(cancelled, "response-received").verdict, "indeterminate");
+  assert.equal(requests, 1);
+
+  const verdict = await probe(targetFor(url));
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.status, 503);
+  assert.doesNotMatch(JSON.stringify(verdict), /evidenceId|observer|fixture-only/);
 });
 
 test("HTTP body timeout preserves status evidence and differs from cancellation", async (t) => {
@@ -320,6 +361,34 @@ test("tcp probe detects open port, closed port, and already-aborted final observ
   assert.equal(invalidPort.ok, false);
   assert.equal(invalidPort.kind, "tcp");
   assert.ok((invalidPort.error ?? "").length > 0);
+});
+
+test("TCP reads expose connection facts independently of the three-state test", async () => {
+  const server = net.createServer((socket) => socket.end());
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const endpoint = { host: "127.0.0.1", port };
+  try {
+    await assert.rejects(readTcpEvidence(endpoint, 0), /timeoutMs/);
+    const connected = await readTcpEvidence(endpoint, 500);
+    assert.equal(connected.outcome, "connected");
+    assert.equal(connected.target, `127.0.0.1:${port}`);
+    assert.equal(connected.observer, "local");
+    const pass = testTcpEvidence(connected);
+    assert.equal(pass.verdict, "healthy");
+    assert.equal(pass.evidenceId, connected.id);
+    assert.equal(pass.at, connected.at);
+
+    const cancelled = await readTcpEvidence(endpoint, 500, AbortSignal.abort());
+    assert.equal(cancelled.outcome, "unobserved");
+    assert.equal(testTcpEvidence(cancelled).verdict, "indeterminate");
+    assert.notEqual(cancelled.id, connected.id);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  const refused = await readTcpEvidence(endpoint, 500);
+  assert.equal(refused.outcome, "refused");
+  assert.equal(testTcpEvidence(refused).verdict, "unhealthy");
 });
 
 test("dns probe resolves via injected lookup, handles failure and timeout, and checks localhost", async () => {
@@ -935,6 +1004,46 @@ test("launchd probe handles platform guard, default domain, parser variants, and
     assert.equal(res.ok, false);
     assert.equal(res.indeterminate, true);
   }
+});
+
+test("launchd reads once for loaded and running criteria and keeps read failures unknown", async () => {
+  const service = { label: "com.test.fixture", domain: "system" };
+  let reads = 0;
+  const options = {
+    platform: "darwin" as const,
+    commandRunner: async (argv: readonly string[]) => {
+      reads += 1;
+      assert.deepEqual(argv, ["launchctl", "print", "system/com.test.fixture"]);
+      return {
+        exitCode: 0, signal: null, stdout: "state = waiting\nprivate fixture output",
+        stderr: "", timedOut: false, aborted: false,
+      };
+    },
+  };
+  const waiting = await readLaunchdEvidence(service, 500, options);
+  assert.equal(waiting.outcome, "loaded");
+  assert.equal(waiting.target, "system/com.test.fixture");
+  const running = testLaunchdEvidence(waiting);
+  const loaded = testLaunchdEvidence(waiting, false);
+  assert.equal(running.verdict, "unhealthy");
+  assert.equal(loaded.verdict, "healthy");
+  assert.equal(loaded.evidenceId, waiting.id);
+  assert.doesNotMatch(JSON.stringify(waiting), /private fixture output/);
+
+  const cancelled = await readLaunchdEvidence(service, 500, { ...options, signal: AbortSignal.abort() });
+  assert.equal(cancelled.outcome, "unobserved");
+  assert.equal(testLaunchdEvidence(cancelled, false).verdict, "indeterminate");
+  await assert.rejects(readLaunchdEvidence({ ...service, label: "" }, 500, options), /label/);
+  await assert.rejects(readLaunchdEvidence(service, 0, options), /timeoutMs/);
+  assert.equal(reads, 1);
+
+  const unavailable = await readLaunchdEvidence(service, 500, {
+    commandRunner: async () => ({
+      exitCode: 1, signal: null, stdout: "", stderr: "permission denied", timedOut: false, aborted: false,
+    }),
+  });
+  assert.equal(unavailable.outcome, "unobserved");
+  assert.equal(testLaunchdEvidence(unavailable).verdict, "indeterminate");
 });
 
 test("interface probe handles darwin ifconfig edge cases and non-darwin networkInterfaces fallback", async () => {

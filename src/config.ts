@@ -8,6 +8,7 @@ import type {
   HttpReadRequest,
   HttpTestConditions,
   JsonFieldCheck,
+  LaunchdProbeSettings,
   Priority,
   LeafProbeKind,
   LeafProbeSettings,
@@ -145,6 +146,10 @@ export function isHttpStatus(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
 }
 
+export function validateProbeTimeout(value: unknown, field = "timeoutMs"): number {
+  return positiveInt(value, field, MAX_TIMEOUT_MS);
+}
+
 export function validateHttpReadRequest(value: unknown, field = "HTTP read request"): HttpReadRequest {
   if (!isRecord(value)) throw new Error(`${field} must be an object`);
   rejectUnknownFields(value, field, ["url", "method", "timeoutMs", "readBodyForStatus"]);
@@ -159,7 +164,7 @@ export function validateHttpReadRequest(value: unknown, field = "HTTP read reque
     throw new Error(`${field}.readBodyForStatus requires an HTTP status code and GET`);
   }
   return {
-    url, method, timeoutMs: positiveInt(value.timeoutMs, `${field}.timeoutMs`, MAX_TIMEOUT_MS),
+    url, method, timeoutMs: validateProbeTimeout(value.timeoutMs, `${field}.timeoutMs`),
     ...(readBodyForStatus !== undefined ? { readBodyForStatus } : {}),
   };
 }
@@ -175,6 +180,18 @@ export function validateHttpTestConditions(value: unknown, field = "HTTP test co
     expectedStatus,
     ...(jsonEquals === undefined ? {} : { jsonEquals: validateJsonEquals(jsonEquals, `${field}.jsonEquals`) }),
   };
+}
+
+export function validateLaunchdService(
+  label: unknown, domain: unknown, field = "launchd service",
+): Pick<LaunchdProbeSettings, "label" | "domain"> {
+  if (typeof label !== "string" || label.length > 128 || !LAUNCHD_LABEL_RE.test(label)) {
+    throw new Error(`${field}.label must match ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ (1-128 chars)`);
+  }
+  if (domain !== undefined && (typeof domain !== "string" || !LAUNCHD_DOMAIN_RE.test(domain))) {
+    throw new Error(`${field}.domain must match gui/<uid>, user/<uid>, or system`);
+  }
+  return { label, ...(domain === undefined ? {} : { domain }) };
 }
 
 function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
@@ -198,7 +215,7 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
     throw new Error(`${where}.probe.jsonEquals requires an HTTP GET probe`);
   }
   rejectUnknownFields(probe, `${where}.probe`, ["kind", "timeoutMs", "intervalMs", ...LEAF_PROBE_FIELDS[kind]]);
-  const timeoutMs = optionalInt(probe.timeoutMs, `${where}.probe.timeoutMs`, MAX_TIMEOUT_MS, 3000);
+  const timeoutMs = probe.timeoutMs === undefined ? 3000 : validateProbeTimeout(probe.timeoutMs, `${where}.probe.timeoutMs`);
   const intervalMs =
     probe.intervalMs === undefined
       ? 30_000
@@ -238,23 +255,13 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
     }
 
     case "launchd": {
-      const label = probe.label;
-      if (typeof label !== "string" || label.length === 0 || label.length > 128 || !LAUNCHD_LABEL_RE.test(label)) {
-        throw new Error(`${where}.probe.label must match ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ (1-128 chars)`);
-      }
-      if (
-        probe.domain !== undefined &&
-        (typeof probe.domain !== "string" || !LAUNCHD_DOMAIN_RE.test(probe.domain))
-      ) {
-        throw new Error(`${where}.probe.domain must match gui/<uid>, user/<uid>, or system`);
-      }
+      const service = validateLaunchdService(probe.label, probe.domain, `${where}.probe`);
       if (probe.requireRunning !== undefined && typeof probe.requireRunning !== "boolean") {
         throw new Error(`${where}.probe.requireRunning must be a boolean`);
       }
       return {
         kind: "launchd",
-        label,
-        ...(probe.domain !== undefined ? { domain: probe.domain } : {}),
+        ...service,
         requireRunning: probe.requireRunning ?? true,
         timeoutMs,
         intervalMs,
