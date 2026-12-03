@@ -46,7 +46,18 @@ export type HttpBodyEvidence =
   | ({ state: "failed" } & HttpReadFailure);
 
 // Volatile input to a test. Only the reduced ProbeEvent reaches state and incident records.
-export type HttpEvidence = { kind: "http"; at: string; latencyMs: number } & (
+export type LocalEvidenceKind = "http" | "tcp" | "launchd";
+
+export type LocalEvidence<Kind extends LocalEvidenceKind> = {
+  id: string;
+  kind: Kind;
+  target: string;
+  observer: "local";
+  at: string;
+  latencyMs: number;
+};
+
+export type HttpEvidence = LocalEvidence<"http"> & (
   | { received: true; status: number; body: HttpBodyEvidence }
   | ({ received: false; status?: never } & HttpReadFailure)
 );
@@ -59,6 +70,12 @@ export type TcpProbeSettings = {
   intervalMs?: number;
 };
 
+export type TcpObservation =
+  | { outcome: "connected" }
+  | { outcome: "refused" | "timed-out" | "connection-failed" | "unobserved"; error: string };
+
+export type TcpEvidence = LocalEvidence<"tcp"> & TcpObservation;
+
 export type LaunchdProbeSettings = {
   kind: "launchd";
   label: string;
@@ -67,6 +84,12 @@ export type LaunchdProbeSettings = {
   timeoutMs?: number;
   intervalMs?: number;
 };
+
+export type LaunchdEvidence = LocalEvidence<"launchd"> & (
+  | { outcome: "loaded"; state?: string; pid?: number }
+  | { outcome: "missing"; exitCode: number }
+  | { outcome: "unobserved"; error: string }
+);
 
 export type InterfaceProbeSettings = {
   kind: "interface";
@@ -174,6 +197,11 @@ export type ProbeEvent = {
   latencyMs: number;
   at: string;
   composite?: CompositeProbeEvidence;
+};
+
+export type ProbeAssessment = ProbeEvent & {
+  evidenceId: string;
+  verdict: ProbeVerdict;
 };
 
 export type ActionEvent = {
