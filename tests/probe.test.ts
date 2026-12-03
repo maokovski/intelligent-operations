@@ -1079,6 +1079,7 @@ test("launchd Test distinguishes malformed input from incomplete observations", 
   });
   assert.equal(sample.outcome, "loaded");
   assert.equal(testLaunchdEvidence(sample).verdict, "indeterminate");
+  assert.equal(testLaunchdEvidence(sample, false).verdict, "healthy");
   for (const bad of [{}, { ...sample, kind: "tcp" }, { ...sample, id: undefined },
     { ...sample, outcome: "unknown" }, { ...sample, outcome: "missing" },
     { ...sample, state: 0 }, { ...sample, pid: -1 }, { ...sample, outcome: "unobserved" }]) {

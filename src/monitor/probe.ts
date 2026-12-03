@@ -490,7 +490,7 @@ export function testLaunchdEvidence(evidence: LaunchdEvidence, requireRunning = 
       (pid !== undefined && (!Number.isSafeInteger(pid) || pid < 0))) {
     throw new Error("invalid launchd evidence");
   }
-  if (state === undefined && pid === undefined) {
+  if (requireRunning && state === undefined && pid === undefined) {
     return assess(evidence, {
       ok: false, status: 0, indeterminate: true,
       summary: "launchd state unavailable", error: "launchctl output did not contain service state",
