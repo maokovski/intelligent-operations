@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/hero.jpg" alt="Intelligent Operations — Offline-first operations for personal computing" width="100%">
+  <img src="./docs/assets/hero.jpg" alt="Intelligent Operations — Offline-first operations for personal computing" width="100%">
 </p>
 
 # Intelligent Operations
