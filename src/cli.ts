@@ -4,7 +4,8 @@ import { loadConfig } from "./config.ts";
 import { createLaunchAgentService } from "./deploy/launch-agent.ts";
 import { deployWatch } from "./deploy/watch.ts";
 import { diagnoseLocalTarget } from "./diagnostics/local.ts";
-import { diagnoseBusiness } from "./diagnostics/business.ts";
+import { diagnoseBusiness, handleBusiness } from "./diagnostics/business.ts";
+import { bindSupervisedWrite } from "./diagnostics/supervised-write.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
 import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts";
@@ -22,7 +23,7 @@ Usage:
   node src/cli.ts list      --config <path>
   node src/cli.ts probe     --config <path> --target <name>
   node src/cli.ts diagnose  --config <path> (--target <name> | --business <name>)
-  node src/cli.ts handle    --config <path> --target <name>
+  node src/cli.ts handle    --config <path> (--target <name> | --business <name>)
   node src/cli.ts watch     --config <path> [--target <name>] [--all-records]
   node src/cli.ts deploy    --config <path> [--probe]
   node src/cli.ts status    --config <path> [--target <name>]
@@ -36,8 +37,9 @@ Commands:
   list       Show configured targets and whether recovery is authorized.
   probe      Run one read-only health probe; exit 0 when healthy.
   diagnose   Run bounded read-only checks for a configured target or business.
-  handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
-             exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
+  handle     Run one target incident loop or one supervised business composition.
+             With --target, exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
+             With --business, exit 0 on healthy, 1 on unhealthy, 2 on indeterminate or interrupted.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
   deploy     Install or update the macOS watch service from a candidate config.
   status     Inspect persisted state, or use --runtime for live watch configuration.
@@ -48,7 +50,7 @@ Commands:
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
   -t, --target <name>   Target name filter
-      --business <name> Select a configured business for diagnose
+      --business <name> Select a configured business for diagnose or handle
       --probe           Run read-only preflight probes for validate or deploy
       --all-records     Emit every watch cycle to stdout, including healthy heartbeats
       --runtime         Read watch startup configuration from IOA_STATE_DIR
@@ -126,8 +128,9 @@ async function main(argv: string[]): Promise<number> {
     return 2;
   }
 
-  if (values.business !== undefined && command !== "diagnose") {
-    process.stderr.write("--business requires diagnose\n");
+  const handlingBusiness = command === "handle" && values.business !== undefined;
+  if (values.business !== undefined && command !== "diagnose" && !handlingBusiness) {
+    process.stderr.write("--business requires diagnose or handle\n");
     return 2;
   }
 
@@ -157,11 +160,11 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if (command === "diagnose" && (
+  if ((command === "diagnose" || handlingBusiness) && (
     positionals.length !== 1 || (values.target === undefined) === (values.business === undefined)
     || (values.target ?? values.business) === "" || values.probe || values.limit !== undefined
   )) {
-    process.stderr.write("diagnose requires exactly one of --target or --business\n");
+    process.stderr.write(`${command} requires exactly one of --target or --business\n`);
     return 2;
   }
 
@@ -192,13 +195,20 @@ async function main(argv: string[]): Promise<number> {
   const configPath = values.config ?? "config/targets.json";
   const config = await loadConfig(configPath);
 
-  if (command === "diagnose") {
+  if (command === "diagnose" || handlingBusiness) {
     const target = config.targets.find(({ name }) => name === values.target);
     const business = config.businesses?.find(({ name }) => name === values.business);
+    if (handlingBusiness && business !== undefined && business.write === undefined) {
+      process.stderr.write("business has no Write binding\n");
+      return 2;
+    }
     const run = target !== undefined ? (signal: AbortSignal) => diagnoseLocalTarget(target, config.targets, { signal })
-      : business !== undefined ? (signal: AbortSignal) => diagnoseBusiness(business, config.targets, { signal }) : undefined;
+      : business !== undefined ? (signal: AbortSignal) => handlingBusiness
+        ? handleBusiness(business, config.targets, bindSupervisedWrite, { signal })
+        : diagnoseBusiness(business, config.targets, { signal }) : undefined;
     if (run === undefined) {
-      process.stderr.write(values.business === undefined ? "unknown diagnosis target\n" : "unknown diagnosis business\n");
+      process.stderr.write(values.business === undefined ? "unknown diagnosis target\n"
+        : handlingBusiness ? "unknown recovery business\n" : "unknown diagnosis business\n");
       return 2;
     }
     const controller = new AbortController();
@@ -209,7 +219,8 @@ async function main(argv: string[]): Promise<number> {
       const report = await run(controller.signal);
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       if (report.stopReason === "cancelled" || report.stopReason === "timeout") return 2;
-      return report.verdict === "healthy" ? 0 : report.verdict === "unhealthy" ? 1 : 2;
+      const verdict = report.recovery ?? report.verdict;
+      return verdict === "healthy" ? 0 : verdict === "unhealthy" ? 1 : 2;
     } finally {
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);

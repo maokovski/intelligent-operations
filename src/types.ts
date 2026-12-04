@@ -188,9 +188,21 @@ export type BusinessConfig = {
   name: string;
   mode: CompositeProbeSettings["mode"];
   checks: { id: string; target: string; test: BusinessTest }[];
+  write?: { target: string; when: string };
 };
 
 export type ProbeVerdict = "healthy" | "unhealthy" | "indeterminate";
+
+export type WriteConfirmation = "required" | "not-needed" | "indeterminate";
+
+export type WriteResult = {
+  action: "not-started" | "completed" | "failed" | "unknown";
+  reason?: "out-of-scope" | "guard-blocked" | "no-longer-needed" | "prerequisites-indeterminate";
+  actionAt?: string;
+  verification?: { verdict: ProbeVerdict; source: string; at: string; reference?: string };
+  incidentId?: string;
+  incidentOutcome?: IncidentOutcome;
+};
 
 export type CompositeProbeEvidence = {
   mode: CompositeProbeSettings["mode"];
@@ -318,6 +330,7 @@ export type IncidentRecord = {
       probe: ProbeEvent;
     };
     classification?: ClassificationEvidence;
+    recoveryConfirmation?: WriteConfirmation;
     route?: RouteDecision;
     handler?: string;
     action?: ActionEvent;

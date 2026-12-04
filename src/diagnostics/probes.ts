@@ -3,7 +3,7 @@ import {
 } from "../monitor/probe.ts";
 import { BUSINESS_TEST_KIND } from "../types.ts";
 import type { BusinessTest, HttpEvidence, LaunchdEvidence, ProbeOptions, TargetConfig, TcpEvidence } from "../types.ts";
-import type { BoundCapability } from "./runtime.ts";
+import type { BoundRead, BoundTest } from "./runtime.ts";
 
 export type DiagnosticFact = HttpEvidence | TcpEvidence | LaunchdEvidence;
 export type LaunchdOptions = Pick<ProbeOptions, "platform" | "commandRunner">;
@@ -26,7 +26,7 @@ export function envProxyEnabled(): boolean {
 export function bindRead(
   { name: target, probe }: TargetConfig, id: string,
   { readHttpBody = true, launchd }: { readHttpBody?: boolean; launchd?: LaunchdOptions } = {},
-): BoundCapability<DiagnosticFact> {
+): BoundRead<DiagnosticFact> {
   switch (probe.kind) {
     case undefined:
     case "http": {
@@ -59,7 +59,7 @@ export function bindRead(
 
 export function bindTest(
   { name: target, probe }: TargetConfig, id: string, test: BusinessTest, requires: string,
-): BoundCapability<DiagnosticFact> {
+): BoundTest<DiagnosticFact> {
   const evidenceKind = BUSINESS_TEST_KIND[test];
   if (evidenceKind !== (probe.kind ?? "http")) throw new Error("diagnostic Test does not match the target");
   return {

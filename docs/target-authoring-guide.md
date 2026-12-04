@@ -86,6 +86,19 @@
 
 `validate` 的 `verificationPlan` 展示探针类型、超时、尝试次数和间隔。`validate --probe` 的实际预检仍使用日常探针。需要实测复查判据时，可以在临时只读目标中把它配置为日常探针并运行 `probe`。
 
+## 单次业务恢复
+
+在 `businesses` 的某一项中加入 `"write": { "target": "local-app", "when": "app-health" }`。`when` 是该业务中针对 `local-app` 的检查 ID。业务总体和这项检查都明确失败时，才会向 Supervisor 请求一次恢复。目标仍须单独配置 `recovery.allowed` 和具体动作，并通过既有护栏。Supervisor 取得目标锁并确认目标故障后，在启动动作前重新采样，复核上述两项业务条件。写目标、显式复查和直接依赖仅使用回环 HTTP/TCP 或本机 launchd 探针。
+
+```sh
+node src/cli.ts diagnose --config "$ioa_config" --business app
+node src/cli.ts handle --config "$ioa_config" --business app
+```
+
+`diagnose` 只执行 Read/Test。`handle --business` 启用该业务声明的单次 Write；`steps` 分开记录动作前后的事实、判定和动作回执，回执含目标事故 ID（可用时）。动作已执行或结果未知时，`verdict` 仅反映动作后的业务证据，`recovery` 汇总目标的独立复查和业务判定。两者均健康才确认恢复，任一明确失败则整体判定为不健康，其余情况为无法判定。Supervisor 的事故结案继续只依据锁内的目标复查。此入口的退出码为 `0`（健康）、`1`（不健康）或 `2`（无法判定、取消或超时）。
+
+零动作回执区分护栏阻止 `guard-blocked`、无需恢复 `no-longer-needed` 和前置条件无法确认 `prerequisites-indeterminate`。后两种情况下，业务从 `recheck` 阶段的 Read/Test 得出当前结论。已执行的动作回执提供动作结果时间 `actionAt`。独立复查回执提供探针来源、采样时间和事故引用，Runtime 拒绝早于动作结果的复查证据。
+
 ## 可复制的只读配置
 
 以下一份配置同时观察本地 HTTP 服务、网卡、DNS 和有依赖的 TCP 目标。将端点、域名和网卡名换成实际要观察的目标。示例中的 TCP 目标和 HTTP 目标指向同一个测试服务，便于在本机试跑。可在仓库根目录运行 `node tests/fixtures/service.mjs 18080` 启动该服务。
