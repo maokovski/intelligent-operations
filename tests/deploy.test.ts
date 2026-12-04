@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { launchAgentService, renderLaunchAgent, validateReplacementConfig } from "../src/deploy/launch-agent.ts";
-import { deployWatch } from "../src/deploy/watch.ts";
+import { deploymentLockPath, deployWatch } from "../src/deploy/watch.ts";
 import type { WatchService } from "../src/deploy/watch.ts";
 import { readWatchRuntime } from "../src/monitor/watch-runtime.ts";
 import { waitFor } from "./helpers.ts";
@@ -43,6 +45,7 @@ test("deploy installs and updates frozen snapshots, then rolls back a failed upd
   let closed: Promise<void> | undefined;
   let failNextStart = false;
   let abortAfterStart: AbortController | undefined;
+  let checkSwitch = false;
   const service: WatchService = {
     manifestPath,
     render: async (settings) => JSON.stringify(settings),
@@ -51,6 +54,13 @@ test("deploy installs and updates frozen snapshots, then rolls back a failed upd
     },
     async start() {
       assert.ok((await stat(join(stateDir, "logs"))).isDirectory());
+      if (checkSwitch) {
+        const args = [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "pause", "-t", "sample"];
+        await assert.rejects(
+          promisify(execFile)(process.execPath, args, { cwd: dir, env: { ...process.env, IOA_STATE_DIR: stateDir } }),
+          { code: 2, stderr: /watch deployment is in progress/ },
+        );
+      }
       if (failNextStart) {
         failNextStart = false;
         throw new Error("injected bootstrap failure");
@@ -82,7 +92,10 @@ test("deploy installs and updates frozen snapshots, then rolls back a failed upd
 
   await writeFile(configPath, JSON.stringify(config(15_000)));
   assert.deepEqual(JSON.parse(await readFile(first.configuration, "utf8")), config(30_000));
+  checkSwitch = true;
   const second = await deploy();
+  checkSwitch = false;
+  await assert.rejects(access(deploymentLockPath(stateDir)), { code: "ENOENT" });
   assert.notEqual(second.configuration, first.configuration);
   assert.notEqual(second.watcher.pid, first.watcher.pid);
   assert.equal(second.watcher.targets[0]?.intervalMs, 15_000);
@@ -91,6 +104,7 @@ test("deploy installs and updates frozen snapshots, then rolls back a failed upd
   failNextStart = true;
   await writeFile(configPath, JSON.stringify(config(45_000)));
   await assert.rejects(deploy, /injected bootstrap failure.*Previous manifest and service state restored/);
+  await assert.rejects(access(deploymentLockPath(stateDir)), { code: "ENOENT" });
   assert.equal(await readFile(manifestPath, "utf8"), previousManifest);
   await waitFor(async () => (await readWatchRuntime(stateDir)).watchers.some(
     (watcher) => watcher.status === "running" && watcher.configPath === second.configuration,
@@ -220,6 +234,7 @@ test("replacement validates the current CLI and requires a separate existing rol
   await assert.rejects(validateReplacementConfig([...args, "-c", old], alias), /candidate separate/);
   await assert.rejects(validateReplacementConfig(["/opt/node", "/other/script.ts", "watch", "-c", old], candidate), /expected IOA watch arguments/);
   await validateReplacementConfig([...args, "--config=" + old, "--target", "original"], candidate);
+  await validateReplacementConfig(["/opt/node", "/opt/ioa/src/cli.js", "watch", "--config", old], candidate);
 });
 
 test("launchd unload retries a replaced watcher and drains by process identity before bootstrap", async () => {

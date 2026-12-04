@@ -70,7 +70,7 @@ export async function renderLaunchAgent({ label, nodePath, cliPath, configPath, 
 export async function validateReplacementConfig(args: unknown, candidate: string): Promise<void> {
   if (!Array.isArray(args) || !args.every((value) => typeof value === "string") ||
       args[2] !== "watch" || !isAbsolute(args[0] ?? "") ||
-      !isAbsolute(args[1] ?? "") || basename(args[1] ?? "") !== "cli.ts") {
+      !isAbsolute(args[1] ?? "") || !["cli.ts", "cli.js"].includes(basename(args[1] ?? ""))) {
     throw new Error("the loaded LaunchAgent does not have the expected IOA watch arguments");
   }
   const { values } = parseArgs({

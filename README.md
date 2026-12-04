@@ -41,7 +41,17 @@ flowchart TB
 
 ## 快速开始
 
-需要 Node.js 24 或更新版本。CLI 直接运行 TypeScript，无需构建或安装运行时依赖。当前可监控 HTTP 健康端点，并通过预授权的重启动作恢复服务。示例配置默认关闭自动恢复。
+需要 Node.js 24 或更新版本。源码可直接用 `node src/cli.ts` 运行。当前可监控 HTTP 健康端点，并通过预授权的重启动作恢复服务。示例配置默认关闭自动恢复。
+
+### 安装命令行入口
+
+在仓库根目录运行 `npm install` 安装开发依赖。开发时可用 `npm run build` 和 `npm link` 将当前 checkout 链接到 npm 全局前缀。源码有变动时重新构建。
+
+对其他机器分发时，运行 `npm pack` 构建 JavaScript 并生成 tarball，再用 `npm install -g ./intelligent-operations-0.1.0.tgz` 安装。使用较新版本的 tarball 执行同一安装命令即可升级。包中的 `ioa` 无第三方运行时依赖。请确保 npm 全局命令目录在 PATH 中，并运行 `ioa --version` 和 `ioa status --help` 验证。
+
+`npm uninstall -g intelligent-operations` 移除全局命令。常驻巡检由独立部署快照运行。服务管理和配置选择见[停止或移除常驻巡检](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md#停止或移除常驻巡检)和 [CLI 交互设计](https://github.com/maokovski/intelligent-operations/blob/main/docs/cli-design.md)。
+
+### 隔离试运行
 
 在仓库根目录启动测试 HTTP 服务：
 
@@ -63,7 +73,7 @@ node src/cli.ts watch --config config/targets.example.json
 
 `watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态，可通过 `status` 查看最后探测时间。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
 
-查询实际正在巡检的目标时，使用与守护进程相同的 `IOA_STATE_DIR` 运行 `node src/cli.ts status --runtime`。输出包含启动时加载的绝对配置路径、启动及最近心跳时间、实际巡检的目标与恢复授权。状态为 `running`、`stopped` 或 `unknown`。它反映巡检进程状态，单个目标的健康证据见 `status --config <path>`。后者显示本次读取的磁盘配置并按目标名关联状态，适合检查待部署配置。
+使用与守护进程相同的 `IOA_STATE_DIR` 运行 `ioa status --runtime` 可查看实际巡检的目标和启动配置。运行 `ioa status` 可查询唯一活跃配置下目标的持久化状态，也可用 `ioa status --config <path>` 按目标名查询指定的磁盘配置。终端中的 `status` 默认显示摘要，自动化脚本可用 `--json` 固定输出格式。使用绝对路径设置 `IOA_STATE_DIR` 可以在不同工作目录中查询同一运行态。
 
 `status --config <path>` 的 `stateStatus` 区分状态可读（`available`）、文件缺失（`missing`）、内容损坏（`corrupt`）和读取失败（`unreadable`）。损坏或读取失败的目标显示未知的生命周期、失败计数和维护状态，其余目标照常展示。
 
@@ -71,8 +81,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 ## 文档
 
-- [配置监控目标](./docs/target-authoring-guide.md)
-- [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md)
-- [持续监控与分级处置的需求规格](./docs/requirements-daemon-monitoring-and-tiered-remediation.md)
+- [配置监控目标](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md)
+- [架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)
+- [持续监控与分级处置的需求规格](https://github.com/maokovski/intelligent-operations/blob/main/docs/requirements-daemon-monitoring-and-tiered-remediation.md)
 
 [MIT 许可证](./LICENSE) · © 2026 Yiping Mao

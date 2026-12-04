@@ -23,9 +23,10 @@ const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 async function runCli(
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
+  cwd?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync(process.execPath, [cliPath, ...args], { env });
+    const { stdout, stderr } = await execFileAsync(process.execPath, [cliPath, ...args], { env, cwd });
     return { code: 0, stdout, stderr };
   } catch (error) {
     const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
@@ -599,7 +600,15 @@ test("status --runtime shows the watch startup config across disk edits and proc
     probe: { url: "http://sensitive-user:sensitive-pass@127.0.0.1:9/health?secret=x", intervalMs: 30_000 },
     policy: { handler: "observe" },
   };
-  const excluded = { name: "excluded", probe: { url: "http://127.0.0.1:9" } };
+  const effect = join(dir, "excluded-restart");
+  const excluded = {
+    name: "excluded",
+    probe: { url: "http://127.0.0.1:9" },
+    recovery: {
+      kind: "restart", allowed: true, executable: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", effect],
+    },
+  };
   const targets = [observed, excluded];
   await writeFile(configPath, JSON.stringify({ targets }));
   const inspect = () => runCli(["status", "--runtime"], env);
@@ -621,6 +630,33 @@ test("status --runtime shows the watch startup config across disk edits and proc
   });
 
   await waitFor(async () => JSON.parse((await inspect()).stdout).status === "running");
+  const discover = (args: string[]) => runCli(args, env, dir);
+  const inferred = await discover(["status", "--json"]);
+  assert.equal(inferred.code, 0, inferred.stderr);
+  assert.equal(JSON.parse(inferred.stdout).configPath, configPath);
+  assert.deepEqual(JSON.parse(inferred.stdout).targets.map(({ target }: { target: string }) => target), ["observed"]);
+  assert.match(inferred.stderr, /using active watch config/);
+  const human = await discover(["status", "--human"]);
+  assert.match(human.stdout, /active watch/);
+  assert.match(human.stdout, /observed .*last outcome/);
+  assert.doesNotMatch(human.stdout, /excluded|sensitive-pass/);
+
+  const pause = await discover(["pause", "-t", "observed"]);
+  assert.equal(pause.code, 0, pause.stderr);
+  assert.equal((await loadTargetState("observed", stateDir))?.pausedUntil !== undefined, true);
+  const resume = await discover(["resume", "-t", "observed"]);
+  assert.equal(resume.code, 0, resume.stderr);
+  assert.equal((await loadTargetState("observed", stateDir))?.pausedUntil, undefined);
+
+  const excludedPause = await discover(["pause", "-t", "excluded"]);
+  assert.equal(excludedPause.code, 2);
+  assert.match(excludedPause.stderr, /outside the active watch selection/);
+  assert.equal((await loadTargetState("excluded", stateDir))?.pausedUntil, undefined);
+  const excludedHandle = await discover(["handle", "-t", "excluded"]);
+  assert.equal(excludedHandle.code, 2);
+  assert.match(excludedHandle.stderr, /outside the active watch selection/);
+  await assert.rejects(access(effect), { code: "ENOENT" });
+
   const expectedTargets = [{
     target: "observed", probeKind: "http", intervalMs: 30_000, handler: "observe", authorized: false,
   }];
@@ -644,11 +680,56 @@ test("status --runtime shows the watch startup config across disk edits and proc
   assert.equal(runtime.watchers[0].configPath, configPath);
   assert.equal(runtime.watchers[0].pid, child.pid);
   assert.deepEqual(runtime.watchers[0].targets, expectedTargets);
+  assert.equal("configDigest" in runtime.watchers[0], false);
 
   const snapshotPath = join(stateDir, "watch", `${child.pid}.json`);
   const raw = JSON.parse(await readFile(snapshotPath, "utf8"));
+  const changed = await discover(["handle", "-t", "observed"]);
+  assert.equal(changed.code, 2);
+  assert.match(changed.stderr, /changed on disk/);
+  assert.equal(changed.stdout, "");
+
+  await writeFile(configPath, JSON.stringify({ targets }));
+  const { configDigest: _digest, ...legacy } = raw;
+  await writeFile(snapshotPath, JSON.stringify(legacy));
+  const legacyRead = await discover(["status"]);
+  assert.equal(legacyRead.code, 0, legacyRead.stderr);
+  const legacyWrite = await discover(["pause", "-t", "observed"]);
+  assert.equal(legacyWrite.code, 2);
+  assert.match(legacyWrite.stderr, /cannot be verified/);
+
   await writeFile(snapshotPath, JSON.stringify({ ...raw, lastHeartbeatAt: "2000-01-01T00:00:00Z" }));
   assert.equal(JSON.parse((await inspect()).stdout).status, "unknown");
+  const stale = await discover(["handle", "-t", "observed"]);
+  assert.equal(stale.code, 2);
+  assert.match(stale.stderr, /cannot confirm active watch configuration/);
+  assert.equal(stale.stdout, "");
+
+  await writeFile(snapshotPath, JSON.stringify({ ...raw, processStartedAt: null }));
+  assert.equal((await discover(["handle", "-t", "observed"])).code, 2);
+  const damaged = join(stateDir, "watch", "999999.json");
+  await writeFile(snapshotPath, JSON.stringify(raw));
+  await writeFile(damaged, "{");
+  const corrupt = await discover(["pause", "-t", "observed"]);
+  assert.equal(corrupt.code, 2);
+  assert.match(corrupt.stderr, /cannot confirm active watch configuration/);
+  assert.equal((await loadTargetState("observed", stateDir))?.pausedUntil, undefined);
+  await rm(damaged);
+
+  const other = spawn(process.execPath, [cliPath, "watch", "-c", otherPath, "-t", "observed"], { env, stdio: "ignore" });
+  const otherClosed = new Promise<number | null>((resolve) => other.once("close", resolve));
+  try {
+    await waitFor(async () => JSON.parse((await inspect()).stdout).watchers.length === 2);
+    const ambiguous = await discover(["pause", "-t", "observed"]);
+    assert.equal(ambiguous.code, 2);
+    assert.match(ambiguous.stderr, /multiple active watch configurations/);
+    assert.equal((await loadTargetState("observed", stateDir))?.pausedUntil, undefined);
+    assert.equal((await discover(["pause", "-c", otherPath, "-t", "observed"])).code, 0);
+    assert.equal((await discover(["resume", "-c", otherPath, "-t", "observed"])).code, 0);
+  } finally {
+    other.kill("SIGTERM");
+    await otherClosed;
+  }
 
   child.kill("SIGTERM");
   assert.equal(await closed, 0);
@@ -657,6 +738,100 @@ test("status --runtime shows the watch startup config across disk edits and proc
   assert.equal(typeof stopped.watchers[0].stoppedAt, "string");
   assert.deepEqual(stopped.watchers[0].targets, expectedTargets);
   await assert.rejects(access(snapshotPath), { code: "ENOENT" });
+
+  await mkdir(join(dir, "config"));
+  await writeFile(join(dir, "config", "targets.json"), JSON.stringify({ targets }));
+  assert.equal((await discover(["status"])).code, 0);
+  const stoppedWrite = await discover(["pause", "-t", "observed"]);
+  assert.equal(stoppedWrite.code, 2);
+  assert.match(stoppedWrite.stderr, /last watch deployment is stopped/);
+  assert.equal((await loadTargetState("observed", stateDir))?.pausedUntil, undefined);
+});
+
+test("CLI uses a clean workspace fallback and rejects invalid calls before creating state", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-foundation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = join(dir, "state");
+  const run = (args: string[]) => runCli(args, { ...process.env, IOA_STATE_DIR: stateDir }, dir);
+  assert.match((await run(["--version"])).stdout, /^ioa \d+\.\d+\.\d+/);
+  const help = await run(["deploy", "--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /Usage: ioa deploy --config/);
+  assert.doesNotMatch(help.stdout, /--all-records/);
+
+  for (const args of [
+    ["watch", "unexpected"],
+    ["validate", "--limit", "0"],
+    ["handle", "--probe", "-t", "known"],
+    ["incidents", "--config", "/file-that-must-not-be-read"],
+    ["pause", "-t", "known", "--ttl", "25h"],
+    ["status", "--human", "--json"],
+    ["deploy"],
+  ]) {
+    const result = await run(args);
+    assert.equal(result.code, 2, args.join(" "));
+    assert.match(result.stderr, /--help for usage/);
+    assert.doesNotMatch(result.stderr, /cannot read config/);
+    assert.equal(result.stdout, "");
+  }
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+
+  await mkdir(join(dir, "config"));
+  const effect = join(dir, "unexpected-action");
+  const config = { targets: [{
+    name: "known", probe: { url: "http://127.0.0.1:9" },
+    recovery: {
+      kind: "restart", allowed: true, executable: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", effect],
+    },
+  }] };
+  const configPath = join(dir, "config", "targets.json");
+  await writeFile(configPath, JSON.stringify(config));
+  for (const args of [["validate"], ["list"], ["status", "--json"]]) {
+    const result = await run(args);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.match(result.stdout, /known/);
+  }
+  const rejectImplicitWrites = async (reason: RegExp) => {
+    for (const command of ["handle", "pause", "resume"]) {
+      const result = await run([command, "-t", "known"]);
+      assert.equal(result.code, 2);
+      assert.match(result.stderr, reason);
+      assert.equal(result.stdout, "");
+    }
+    await assert.rejects(access(effect), { code: "ENOENT" });
+    assert.equal((await loadTargetState("known", stateDir))?.pausedUntil, undefined);
+  };
+  await rejectImplicitWrites(/no active watch configuration can be confirmed/);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+
+  // A read-only watcher can stay alive even when its initial snapshot fails.
+  const readOnlyConfig = join(dir, "live-config.json");
+  await writeFile(readOnlyConfig, JSON.stringify({ targets: [{ ...config.targets[0], recovery: undefined }] }));
+  await mkdir(stateDir);
+  const blockedPath = join(stateDir, "watch");
+  await writeFile(blockedPath, "prevent snapshot directory creation");
+  const watcher = spawn(process.execPath, [cliPath, "watch", "-c", readOnlyConfig, "--all-records"], {
+    cwd: dir, env: { ...process.env, IOA_STATE_DIR: stateDir }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = once(watcher, "close");
+  let watchError = "";
+  let watchOutput = "";
+  watcher.stderr.on("data", (data) => { watchError += data; });
+  watcher.stdout.on("data", (data) => { watchOutput += data; });
+  try {
+    await waitFor(async () => watchError.includes("[watch:runtime]") && watchOutput.includes("\n"));
+    await rejectImplicitWrites(/cannot confirm watch deployment state/);
+    await rm(blockedPath);
+    await rejectImplicitWrites(/no active watch configuration can be confirmed/);
+    assert.equal(watcher.exitCode, null);
+  } finally {
+    watcher.kill("SIGTERM");
+    await closed;
+  }
+  assert.equal((await run(["pause", "-c", configPath, "-t", "known"])).code, 0);
+  assert.equal((await loadTargetState("known", stateDir))?.pausedUntil !== undefined, true);
 });
 
 test("CLI help, missing/unknown command, and option scope validation", async (t) => {
@@ -685,15 +860,15 @@ test("CLI help, missing/unknown command, and option scope validation", async (t)
     assert.match(badAll.stderr, /--all-records requires watch/);
   }
 
-  for (const args of [
-    ["pause", "extra", "-c", configPath, "-t", "svc"],
-    ["resume", "extra", "-c", configPath, "-t", "svc"],
-    ["pause", "-c", configPath, "-t", "svc", "--probe"],
-    ["resume", "-c", configPath, "-t", "svc", "--limit", "5"],
-  ]) {
-    const res = await runCli(args);
+  for (const [args, message] of [
+    [["pause", "extra", "-c", configPath, "-t", "svc"], /unexpected argument: extra/],
+    [["resume", "extra", "-c", configPath, "-t", "svc"], /unexpected argument: extra/],
+    [["pause", "-c", configPath, "-t", "svc", "--probe"], /--probe requires validate or deploy/],
+    [["resume", "-c", configPath, "-t", "svc", "--limit", "5"], /--limit requires incidents/],
+  ] as const) {
+    const res = await runCli([...args]);
     assert.equal(res.code, 2);
-    assert.match(res.stderr, /unexpected maintenance arguments/);
+    assert.match(res.stderr, message);
   }
 });
 
