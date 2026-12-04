@@ -370,6 +370,7 @@ Commit message format:
 - [README.md](./README.md) 说明项目定位与使用入口。
 - [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md) 定义系统职责、设计不变量、安全边界和验证底线。
 - [需求规格](./docs/requirements-daemon-monitoring-and-tiered-remediation.md) 定义业务需求和场景验收。草案的实现状态以验收证据为准。
+- [目标配置指南](./docs/target-authoring-guide.md) 说明巡检、业务诊断、恢复与部署；[CLI 交互设计](./docs/cli-design.md) 说明配置发现、输出和状态语义。
 - [C0 实验记录](./docs/phase2-pilot.md) 保存模型实验参数、结果与适用边界。
 - 本文件定义开发行为、项目工程规则和交付流程。
 
@@ -392,9 +393,9 @@ Commit message format:
 
 ## 4. 通用方法在本项目的落点
 
-- **实现契约**：`src/types.ts`（核心契约）与 `src/config.ts`（配置校验）是单一事实来源。模块职责及扩展点见[架构基线 §2.3](./Intelligent_Operations_Architecture_V0.1.md#23-职责划分)。
+- **实现契约**：`src/types.ts`（核心契约）与 `src/config.ts`（配置校验）定义目标、状态与配置边界。业务工具接口见 `src/tools/contracts.ts`，可绑定的能力以 `src/tools/registry.ts` 登记为准。模块职责及扩展点见[架构基线 §2.3](./Intelligent_Operations_Architecture_V0.1.md#23-职责划分)。
 - **兼容性**：持久化状态、事故 JSONL 与配置格式属于用户数据，改动需说明兼容或迁移方式。
-- **命令**：`npm run check`（= `tsc --noEmit` + `node --test tests/*.test.ts`）；CLI 行为按 README「开发与运行」复现。Node.js ≥ 24，直接运行 `.ts`，无构建步骤。
+- **命令**：`npm run check`（= `tsc --noEmit` + `node --test tests/*.test.ts`）；Node.js ≥ 24。源码通过 `node src/cli.ts` 运行。`npm run build` 编译分发用的 JavaScript，`npm pack` 通过 `prepack` 构建，安装后的 `ioa` 指向 `dist/cli.js`。使用示例见 README「快速开始」。
 - **测试**：涉及进程与 HTTP 的行为优先用 `tests/fixtures` 下的真实子进程验证；等待就绪或退出优先轮询可观察状态，验证强杀后无迟到副作用等负向断言允许有界静默窗口。部分集成测试需绑定 `127.0.0.1` 回环端口，受限沙箱报 `listen EPERM` 时须在非沙箱环境复跑，并在 PR 中区分记录沙箱内/外结果。
 
 ## 5. Git 参数
@@ -403,7 +404,7 @@ Commit message format:
 
 - 提交前检查脚本：`npm run check`（类型检查 + 测试）。当前没有 lint 或格式化脚本。
 - 合并与发布权限：同 Part 2，默认停在已自查的 PR；squash merge 进 `main` 与打 tag 须获得用户明确授权，不因后续接入 CI 而自动放开。
-- 当前保护状态（2026-11-30 经 GitHub API 核对）：`main` 已开启分支保护——要求 PR、无需审批、管理员同样受限、禁止 force push 与删除；仓库仅允许 squash merge，合并后自动删除分支（若存在堆叠子 PR，合并父 PR 前须先把子 PR 改指向 `main`）。**尚无 CI，也未配置必需状态检查**，检查以本地 `npm run check` 结果为准并在 PR 中记录。
+- 当前保护状态（2026-12-04 经 GitHub API 核对）：`main` 已开启分支保护——要求 PR、无需审批、管理员同样受限、禁止 force push 与删除；仓库仅允许 squash merge，合并后自动删除分支（若存在堆叠子 PR，合并父 PR 前须先把子 PR 改指向 `main`）。**主线未包含 CI 工作流，也未配置必需状态检查**（试验记录见 [#27](https://github.com/maokovski/intelligent-operations/issues/27)），检查以本地 `npm run check` 结果为准并在 PR 中记录。
 
 ## 6. 代码与文档风格
 
