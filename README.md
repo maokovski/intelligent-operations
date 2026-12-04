@@ -26,10 +26,10 @@
 ## 总体架构
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="Intelligent Operations — High-level architecture: Business Goals & Criteria, Dynamic Path (Logic & Runtime Read/Test/Write), Continuous Watch, Supervisor Safety & Write Boundary, and Incident Ledger" width="100%">
+  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="Intelligent Operations — Architecture concept: Capability Library (Read, Test, Supervised Write), Dynamic Composition assembled live from base capabilities, and on-demand local LLM escalation" width="100%">
 </p>
 
-> `diagnose` 全程停留在只读 `Read / Test` 证据闭环，不触发写入；`handle --business` 的写入申请与 `watch` / `handle --target` 的周期观测统一收口至 Supervisor 执行护栏与独立复查（业务处置完成后还需重评业务总体判据）。详细的恢复控制流与生命周期状态机见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)。
+> 底层工具库提供静态登记的 `Read / Test / Write` 基础能力（其中写入始终受 `Supervisor` 安全边界约束），上层围绕业务判据按证据现场动态组合步骤，疑难故障可按需路由升级至本地小模型（后续研究）并在同一边界内返回候选步骤。运行入口上，`diagnose` 全程停留在只读闭环，`handle --business` 的写申请与 `watch` / `handle --target` 的周期观测统一收口至 Supervisor 执行护栏与独立复查（业务处置完成后还需重评业务总体判据）。详细的恢复控制流与生命周期状态机见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)。
 
 ## 核心能力与边界
 
