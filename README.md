@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/hero.jpg" alt="Intelligent Operations — Offline-first operations for personal computing" width="100%">
+  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/hero.jpg" alt="Intelligent Operations — Offline-first operations for personal computing" width="100%">
 </p>
 
 # Intelligent Operations
@@ -7,6 +7,8 @@
 **面向个人计算环境的事件驱动、离线优先运维基础设施。**
 
 *Event-driven, offline-first operations for personal computing.*
+
+**实验预览版**。面向个人使用与评估，关键生产场景超出本版支持范围。
 
 个人工作站上的服务可能仍在运行，却已经无法正常响应；而真实运维既包含可固化的周期巡检与受控重启，也包含需要结合多个判据按证据取证的业务诊断。Intelligent Operations（IOA）以轻量、零运行时依赖的本地程序把这两类工作纳入同一套可信边界：一方面持续探测服务健康并在护栏内执行预授权的确定性恢复，另一方面通过声明式业务判据与静态登记的 `Read / Test / Write` 能力目录动态组合诊断与单次受监督处置，并为未来按需接入本地小模型保留统一的校验与写保护机制。无法自动处理的故障会在本地保留事故台账与离线告警出箱，供后续排查或人工介入。
 
@@ -23,7 +25,7 @@
 
 > **当前边界**：主线已实现确定性 Logic、平坦 `all` / `any` 业务组合、静态工具目录及单机单目标受监督 Write；本地小模型推理仍处于隔离实验与后续研究阶段，本仓库不宣称已实现通用智能运维。
 
-## 总体架构
+## 能力与组合
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="可组合运维工具的概念插画，Read、Test 与受监督的 Write 模块通过导轨连接" width="100%">
@@ -52,9 +54,10 @@ npm run build
 npm link
 ```
 
-**跨机器打包安装**（通过 tarball 离线安装或升级）：
+**跨机器打包安装**。在构建机器的仓库根目录安装开发依赖，再打包。目标机器可用该 tarball 离线安装或升级。
 
 ```sh
+npm ci --include=dev
 npm pack
 npm install -g ./intelligent-operations-0.1.0.tgz
 ```
@@ -137,9 +140,12 @@ ioa diagnose --human --config "$business_config" --business application-health
 
 ### 4. macOS 常驻部署
 
-在目标 Mac 上准备好仓库外的监控配置文件后，可使用 `deploy` 生成隔离快照并安装用户级 LaunchAgent（基于 [LaunchAgent 模板](./deploy/com.intelligent-operations.watch.plist.example)）：
+在目标 Mac 上准备好仓库外的监控配置文件。部署前先将 `IOA_STATE_DIR` 设为长期使用的绝对路径，覆盖隔离试运行的临时目录。更新已有部署时，沿用该部署的状态目录。
+
+`deploy` 根据随包提供的模板生成快照并安装用户级 LaunchAgent。[LaunchAgent 模板](./deploy/com.intelligent-operations.watch.plist.example)
 
 ```sh
+export IOA_STATE_DIR="$HOME/.intelligent-operations"
 ioa_config="$HOME/.intelligent-operations/targets.json"  # 替换为仓库外的实际配置文件路径
 ioa deploy --config "$ioa_config" --probe
 ioa status --runtime
