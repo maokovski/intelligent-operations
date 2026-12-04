@@ -193,8 +193,8 @@ export async function handleRoutedRecovery(
   const baseExecutor = options.executor ?? defaultActionExecutor;
   record.evidence.handler = recoveryHandler.name;
 
-  // Persist an in-flight unknown marker before invoking recovery so a crash or
-  // forced kill cannot trigger a blind retry on the next cycle.
+  // Record possible execution before invoking recovery. A healthy probe may
+  // later close the incident while the action still requires review.
   const preAttemptIso = new Date(options.now?.() ?? Date.now()).toISOString();
   const preAttemptTimestamps = [...classification.nextState.attemptTimestamps, preAttemptIso];
   if (persist) {
@@ -219,12 +219,15 @@ export async function handleRoutedRecovery(
     }
     record.outcome = "unknown";
     record.evidence.reason = error instanceof Error ? error.message : String(error);
+    const actionRequiresReview = lastExecutedAction === undefined || lastExecutedAction.uncertain;
+    if (actionRequiresReview) record.evidence.actionReviewRequiredAt = preAttemptIso;
     try {
       await finish({
         ...classification.nextState,
         lifecycle: "escalated",
         openIncidentId,
         lastUnknownAt: preAttemptIso,
+        ...(actionRequiresReview ? { actionReviewRequiredAt: preAttemptIso } : {}),
         attemptTimestamps: preAttemptTimestamps,
         lastOutcome: "unknown",
         updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
@@ -250,6 +253,8 @@ export async function handleRoutedRecovery(
   }
 
   record.evidence.action = resolvedAction;
+  const actionReview = resolvedAction.uncertain ? { actionReviewRequiredAt: preAttemptIso } : {};
+  if (resolvedAction.uncertain) record.evidence.actionReviewRequiredAt = preAttemptIso;
   if (lastExecutedAction?.notStarted === true && !lastExecutedAction.uncertain) {
     // Use the executor's launch result to decide whether this rollback is safe.
     const reason = lastExecutedAction.error ?? "recovery process did not start";
@@ -280,6 +285,7 @@ export async function handleRoutedRecovery(
         lifecycle: "escalated",
         openIncidentId,
         lastUnknownAt: preAttemptIso,
+        ...actionReview,
         attemptTimestamps: preAttemptTimestamps,
         lastOutcome: "unknown",
         updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
@@ -304,6 +310,7 @@ export async function handleRoutedRecovery(
   if (record.evidence.verification.ok) {
     const lastOutcome = actionAttempted ? "recovered" : "healthy";
     record.outcome = lastOutcome;
+    if (resolvedAction.uncertain) record.evidence.reason = "action outcome uncertain; automatic retry requires explicit review";
     if (state.openIncidentId !== undefined) {
       record.evidence.resolvedIncidentId = state.openIncidentId;
       if (!actionAttempted) record.outcome = "resolved_externally";
@@ -316,6 +323,7 @@ export async function handleRoutedRecovery(
       lastProbeAt: record.evidence.verification.at,
       lastOutcome,
       updatedAt: actionIso,
+      ...actionReview,
       ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
     }, true, actionAttempted ? preAttemptIso : state.lastUnknownAt);
   }
@@ -334,6 +342,7 @@ export async function handleRoutedRecovery(
       consecutiveFailures: classification.consecutiveFailures,
       openIncidentId,
       lastUnknownAt: actionIso,
+      ...actionReview,
       attemptTimestamps,
       lastProbeAt: record.evidence.verification.at,
       lastOutcome: "unknown",

@@ -77,6 +77,8 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
       consecutiveFailures: 0,
       attemptTimestamps: prunedAttempts,
       lastProbeAt: input.probe.at,
+      ...(input.state.actionReviewRequiredAt !== undefined
+        ? { actionReviewRequiredAt: input.state.actionReviewRequiredAt } : {}),
       ...(input.state.lastOutcome !== undefined ? { lastOutcome: input.state.lastOutcome } : {}),
       ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
       updatedAt: nowIso,
@@ -95,7 +97,11 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
   let reason: string;
   let lifecycle: TargetState["lifecycle"];
 
-  if (input.state.lastUnknownAt !== undefined) {
+  if (input.state.actionReviewRequiredAt !== undefined) {
+    decision = "unknown_guard";
+    lifecycle = "escalated";
+    reason = "previous action outcome requires explicit review before retrying";
+  } else if (input.state.lastUnknownAt !== undefined) {
     decision = "unknown_guard";
     lifecycle = "escalated";
     reason = "previous recovery action had uncertain outcome; manual check or healthy probe required before retrying";
@@ -127,6 +133,8 @@ export function classifyEvent(input: ClassifyInput): ClassificationResult {
     ...(input.state.openIncidentId !== undefined ? { openIncidentId: input.state.openIncidentId } : {}),
     ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
     ...(input.state.lastUnknownAt !== undefined ? { lastUnknownAt: input.state.lastUnknownAt } : {}),
+    ...(input.state.actionReviewRequiredAt !== undefined
+      ? { actionReviewRequiredAt: input.state.actionReviewRequiredAt } : {}),
     ...(input.state.lastOutcome !== undefined ? { lastOutcome: input.state.lastOutcome } : {}),
     ...(input.state.lastAlertedIncidentId !== undefined
       ? { lastAlertedIncidentId: input.state.lastAlertedIncidentId }

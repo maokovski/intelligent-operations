@@ -34,7 +34,9 @@ export function bindSupervisedWrite(
       }
       const { action, verification, recoveryConfirmation, classification } = incident.evidence;
       let reason: WriteResult["reason"];
-      if (action === undefined && !handlingFailed) {
+      if (incident.evidence.actionReviewRequiredAt !== undefined) {
+        reason = "action-review-required";
+      } else if (action === undefined && !handlingFailed) {
         if (recoveryConfirmation === "not-needed" || classification?.decision === "healthy") {
           reason = "no-longer-needed";
         } else if (recoveryConfirmation === "indeterminate" || classification?.decision === "indeterminate") {

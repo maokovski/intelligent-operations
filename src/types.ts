@@ -197,7 +197,7 @@ export type WriteConfirmation = "required" | "not-needed" | "indeterminate";
 
 export type WriteResult = {
   action: "not-started" | "completed" | "failed" | "unknown";
-  reason?: "out-of-scope" | "guard-blocked" | "no-longer-needed" | "prerequisites-indeterminate";
+  reason?: "out-of-scope" | "guard-blocked" | "no-longer-needed" | "prerequisites-indeterminate" | "action-review-required";
   actionAt?: string;
   verification?: { verdict: ProbeVerdict; source: string; at: string; reference?: string };
   incidentId?: string;
@@ -284,6 +284,8 @@ export type TargetState = {
   attemptTimestamps: string[];
   /** Also written before execution so an interrupted handler leaves evidence of possible side effects. */
   lastUnknownAt?: string;
+  /** A potentially executed action requires explicit review before the target can be written again. */
+  actionReviewRequiredAt?: string;
   lastStartFailure?: string;
   lastProbeAt?: string;
   lastCompositeProbe?: CompositeProbeEvidence;
@@ -334,6 +336,7 @@ export type IncidentRecord = {
     route?: RouteDecision;
     handler?: string;
     action?: ActionEvent;
+    actionReviewRequiredAt?: string;
     verification?: VerificationEvent;
     alertId?: string;
     resolvedIncidentId?: string;

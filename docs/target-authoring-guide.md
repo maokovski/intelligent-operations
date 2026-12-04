@@ -99,6 +99,8 @@ node src/cli.ts handle --config "$ioa_config" --business app
 
 零动作回执区分护栏阻止 `guard-blocked`、无需恢复 `no-longer-needed` 和前置条件无法确认 `prerequisites-indeterminate`。后两种情况下，业务从 `recheck` 阶段的 Read/Test 得出当前结论。已执行的动作回执提供动作结果时间 `actionAt`。独立复查回执提供探针来源、采样时间和事故引用，Runtime 拒绝早于动作结果的复查证据。
 
+动作可能已执行但结果未知时，`status` 的 `actionReviewRequiredAt` 表示该目标的自动写入已挂起。业务回执和事故记录会指出待复核的动作。目标探针仍可采样并结案，写入保护继续适用于 `watch`、`handle --target` 和 `handle --business`。`resume` 只解除维护暂停。当前版本保留现场供后续诊断，动作复核和放行流程待后续实现。
+
 ## 可复制的只读配置
 
 以下一份配置同时观察本地 HTTP 服务、网卡、DNS 和有依赖的 TCP 目标。将端点、域名和网卡名换成实际要观察的目标。示例中的 TCP 目标和 HTTP 目标指向同一个测试服务，便于在本机试跑。可在仓库根目录运行 `node tests/fixtures/service.mjs 18080` 启动该服务。
