@@ -1,3 +1,6 @@
+import type { BusinessTest } from "./tools/registry.ts";
+export type { BusinessTest } from "./tools/registry.ts";
+
 export type Severity = "critical" | "high" | "medium" | "low" | "info";
 
 export type Priority = "P0" | "P1" | "P2" | "P3" | "P4";
@@ -178,12 +181,6 @@ export type Config = {
   businesses?: BusinessConfig[];
 };
 
-export const BUSINESS_TEST_KIND = {
-  "http-health": "http", "http-response": "http", "tcp-connect": "tcp",
-  "launchd-loaded": "launchd", "launchd-running": "launchd",
-} as const;
-
-export type BusinessTest = keyof typeof BUSINESS_TEST_KIND;
 export type BusinessConfig = {
   name: string;
   mode: CompositeProbeSettings["mode"];

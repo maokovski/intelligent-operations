@@ -148,7 +148,7 @@ test("mixed HTTP/TCP/launchd interleaved composition verifies evidence-first reu
     const allHealthy = await diagnoseBusiness(
       { name: "mixed-all", mode: "all", checks: reversedChecks },
       targets,
-      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+      { observation: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
     );
     assert.equal(allHealthy.verdict, "healthy");
     assert.equal(httpHits, 1);
@@ -177,7 +177,7 @@ test("mixed HTTP/TCP/launchd interleaved composition verifies evidence-first reu
     const httpFailShort = await diagnoseBusiness(
       { name: "mixed-all", mode: "all", checks: reversedChecks },
       targets,
-      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+      { observation: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
     );
     assert.equal(httpFailShort.verdict, "unhealthy");
     assert.equal(httpHits, 1);
@@ -195,7 +195,7 @@ test("mixed HTTP/TCP/launchd interleaved composition verifies evidence-first reu
     const launchdFailShort = await diagnoseBusiness(
       { name: "mixed-all", mode: "all", checks: interleavedChecks },
       targets,
-      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+      { observation: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
     );
     assert.equal(launchdFailShort.verdict, "unhealthy");
     assert.equal(httpHits, 1);
@@ -230,7 +230,7 @@ test("mixed HTTP/TCP/launchd interleaved composition verifies evidence-first reu
       const anyFallback = await diagnoseBusiness(
         { name: "mixed-any", mode: "any", checks: reversedChecks },
         unreachableTargets,
-        { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+        { observation: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
       );
       assert.equal(anyFallback.verdict, "healthy");
       assert.equal(hangingHttpHits, 1);
@@ -301,8 +301,8 @@ test("generative property: declaration permutation invariance, expected ID order
       const runner = makeLaunchdRunner(stateMap, (label) => touchedLabels.add(label));
 
       const [r1, r2] = await Promise.all([
-        diagnoseBusiness(originalBusiness, targets, { launchd: { platform: "darwin", commandRunner: runner } }),
-        diagnoseBusiness(permutedBusiness, targets, { launchd: { platform: "darwin", commandRunner: runner } }),
+        diagnoseBusiness(originalBusiness, targets, { observation: { platform: "darwin", commandRunner: runner } }),
+        diagnoseBusiness(permutedBusiness, targets, { observation: { platform: "darwin", commandRunner: runner } }),
       ]);
 
       const context = JSON.stringify({ seed: PROPERTY_SEED, trial, mode, checks: permutedChecks });
@@ -362,8 +362,8 @@ test("sequential and concurrent runs on same business with distinct states stay 
   };
 
   const [concurrentHealthy, concurrentUnhealthy] = await Promise.all([
-    diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: slowHealthyRunner } }),
-    diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: fastUnhealthyRunner } }),
+    diagnoseBusiness(business, targets, { observation: { platform: "darwin", commandRunner: slowHealthyRunner } }),
+    diagnoseBusiness(business, targets, { observation: { platform: "darwin", commandRunner: fastUnhealthyRunner } }),
   ]);
   assert.equal(concurrentHealthy.verdict, "healthy");
   assert.equal(concurrentUnhealthy.verdict, "unhealthy");
@@ -376,10 +376,10 @@ test("sequential and concurrent runs on same business with distinct states stay 
       ? { exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false }
       : { exitCode: 0, signal: null, stdout: "  incomplete = true\n", stderr: "", timedOut: false, aborted: false }
   );
-  const r1 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: seqRunner } });
+  const r1 = await diagnoseBusiness(business, targets, { observation: { platform: "darwin", commandRunner: seqRunner } });
   assert.equal(r1.verdict, "healthy");
   phase = "indeterminate";
-  const r2 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: seqRunner } });
+  const r2 = await diagnoseBusiness(business, targets, { observation: { platform: "darwin", commandRunner: seqRunner } });
   assert.equal(r2.verdict, "indeterminate");
   assert.notEqual(r1.checks[0]?.evidenceId, r2.checks[0]?.evidenceId);
 });
@@ -533,7 +533,7 @@ test("budget limits, mid-run timeout, cancellation preserve partial evidence and
   const touchedZero = new Set<string>();
   const zeroStep = await diagnoseBusiness(business, targets, {
     maxSteps: 0,
-    launchd: {
+    observation: {
       platform: "darwin",
       commandRunner: makeLaunchdRunner(new Map([["svc-a", "running"]]), (l) => touchedZero.add(l)),
     },
@@ -547,7 +547,7 @@ test("budget limits, mid-run timeout, cancellation preserve partial evidence and
   const touchedPartial = new Set<string>();
   const partialStep = await diagnoseBusiness(business, targets, {
     maxSteps: 2,
-    launchd: {
+    observation: {
       platform: "darwin",
       commandRunner: makeLaunchdRunner(
         new Map([["svc-a", "running"], ["svc-b", "running"], ["svc-c", "running"]]),
@@ -568,7 +568,7 @@ test("budget limits, mid-run timeout, cancellation preserve partial evidence and
   const touchedTimeout = new Set<string>();
   const midTimeout = await diagnoseBusiness(business, targets, {
     timeoutMs: 150,
-    launchd: {
+    observation: {
       platform: "darwin",
       commandRunner: async (argv, opts) => {
         const label = (argv[2] ?? "").split("/").at(-1) ?? "";

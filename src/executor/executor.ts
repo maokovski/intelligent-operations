@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { validateRestartCommand } from "../config.ts";
+import { validateRestartCommand } from "../config-values.ts";
 import type { ActionEvent, ActionExecutionOptions, ActionExecutor, RestartActionTarget } from "../types.ts";
 
 const MAX_BUFFER_BYTES = 64 * 1024;

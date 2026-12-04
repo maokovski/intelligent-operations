@@ -9,9 +9,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { BusinessConfig, IncidentRecord, TargetConfig } from "../src/types.ts";
-import { bindRead, bindTest } from "../src/diagnostics/probes.ts";
+import { bindRead, bindRegisteredWrite, bindTest } from "../src/tools/binding.ts";
 import { runDiagnosis, type Decide, type DiagnosisReport } from "../src/diagnostics/runtime.ts";
-import { bindSupervisedWrite } from "../src/diagnostics/supervised-write.ts";
 import { readTargetState } from "../src/supervisor/state.ts";
 import { waitFor } from "./helpers.ts";
 
@@ -396,7 +395,7 @@ test("C2 Runtime: rejects untrusted parameters, reserves post-Write budget and r
   const check = bindTest(f.target, "app-health", "http-health", read.id);
   // The fixture holds /app at 503 until the child changes it. This trusted
   // confirmation keeps the test focused on the Runtime's decision boundary.
-  const write = bindSupervisedWrite(f.target, check.id, [f.target], async () => "required", f.dir);
+  const write = bindRegisteredWrite(f.target, check.id, [f.target], async () => "required", f.dir);
   const goal = { target: "business", mode: "all", testIds: [check.id] } as const;
   const choose: Decide = ({ evidence }) => ({
     id: evidence.length === 0 ? read.id : evidence.length === 1 ? check.id : write.id,

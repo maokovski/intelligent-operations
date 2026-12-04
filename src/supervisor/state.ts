@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, link, mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { isCompositeCheckId, isLeafProbeKind, MAX_COMPOSITE_CHECKS } from "../config.ts";
+import { isCompositeCheckId, isLeafProbeKind, MAX_COMPOSITE_CHECKS } from "../config-values.ts";
 import { defaultStateDir } from "../incidents/store.ts";
 import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
 

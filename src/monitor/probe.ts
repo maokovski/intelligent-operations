@@ -5,7 +5,7 @@ import { networkInterfaces } from "node:os";
 import {
   isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions, validateLaunchdService,
   validateProbeTimeout, validateTcpEndpoint,
-} from "../config.ts";
+} from "../config-values.ts";
 import type {
   CommandProbeRunResult,
   CommandProbeSettings,

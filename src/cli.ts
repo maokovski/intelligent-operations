@@ -5,7 +5,6 @@ import { createLaunchAgentService } from "./deploy/launch-agent.ts";
 import { deployWatch } from "./deploy/watch.ts";
 import { diagnoseLocalTarget } from "./diagnostics/local.ts";
 import { diagnoseBusiness, handleBusiness } from "./diagnostics/business.ts";
-import { bindSupervisedWrite } from "./diagnostics/supervised-write.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
 import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts";
@@ -13,6 +12,7 @@ import { watchTargets } from "./monitor/watcher.ts";
 import { activeDeadline } from "./supervisor/classifier.ts";
 import { handleTarget } from "./supervisor/handle.ts";
 import { DEFAULT_PAUSE_MS, MAX_PAUSE_MS, readTargetLockStatus, readTargetState, setTargetPause } from "./supervisor/state.ts";
+import { bindRegisteredWrite } from "./tools/binding.ts";
 import type { IncidentRecord, TargetConfig } from "./types.ts";
 import { readPendingAlerts } from "./verification/notifier.ts";
 
@@ -204,7 +204,7 @@ async function main(argv: string[]): Promise<number> {
     }
     const run = target !== undefined ? (signal: AbortSignal) => diagnoseLocalTarget(target, config.targets, { signal })
       : business !== undefined ? (signal: AbortSignal) => handlingBusiness
-        ? handleBusiness(business, config.targets, bindSupervisedWrite, { signal })
+        ? handleBusiness(business, config.targets, bindRegisteredWrite, { signal })
         : diagnoseBusiness(business, config.targets, { signal }) : undefined;
     if (run === undefined) {
       process.stderr.write(values.business === undefined ? "unknown diagnosis target\n"

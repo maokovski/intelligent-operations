@@ -1,9 +1,11 @@
-import { canonicalIp, isLoopbackIp } from "../config.ts";
-import type { TargetConfig } from "../types.ts";
-import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
-import type { LaunchdOptions } from "./probes.ts";
+import { canonicalIp, isLoopbackIp } from "../config-values.ts";
+import type { ProbeOptions, TargetConfig } from "../types.ts";
+import { bindRead, bindTest } from "../tools/binding.ts";
+import { httpRead } from "../tools/http.ts";
 import { diagnosisLimits, runDiagnosis } from "./runtime.ts";
 import type { Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
+
+type LaunchdOptions = Pick<ProbeOptions, "platform" | "commandRunner">;
 
 type LocalReport = Omit<DiagnosisReport, "stopReason"> & {
   stopReason: DiagnosisReport["stopReason"] | "proxy-enabled" | "http-response-observed" | "tcp-assessed" | "launchd-assessed";
@@ -33,13 +35,15 @@ function bindHttp(target: TargetConfig, targets: readonly TargetConfig[]) {
     probe.kind === "tcp" && probe.port === port && canonicalIp(probe.host) === host,
   );
   const tcpTarget = matching.length === 1 ? matching[0] : undefined;
+  const httpRead = bindRead(target);
   const catalog = [
-    bindRead(target, "http-read"),
-    bindTest(target, "http-health", "http-health", "http-read"),
-    bindTest(target, "http-response", "http-response", "http-read"),
+    httpRead,
+    bindTest(target, "http-health", "http-health", httpRead.id),
+    bindTest(target, "http-response", "http-response", httpRead.id),
   ];
   if (tcpTarget !== undefined) {
-    catalog.push(bindRead(tcpTarget, "tcp-read"), bindTest(tcpTarget, "tcp-connect", "tcp-connect", "tcp-read"));
+    const tcpRead = bindRead(tcpTarget);
+    catalog.push(tcpRead, bindTest(tcpTarget, "tcp-connect", "tcp-connect", tcpRead.id));
   }
   return catalog;
 }
@@ -81,15 +85,16 @@ export async function diagnoseLocalTarget(
   if (options.signal?.aborted) return stopped("cancelled");
   if (target.probe.kind === "launchd") {
     const testId = target.probe.requireRunning === false ? "launchd-loaded" : "launchd-running";
+    const launchdRead = bindRead(target, undefined, options.launchd);
     const catalog = [
-      bindRead(target, "launchd-read", { launchd: options.launchd }),
-      bindTest(target, "launchd-loaded", "launchd-loaded", "launchd-read"),
-      bindTest(target, "launchd-running", "launchd-running", "launchd-read"),
+      launchdRead,
+      bindTest(target, "launchd-loaded", "launchd-loaded", launchdRead.id),
+      bindTest(target, "launchd-running", "launchd-running", launchdRead.id),
     ];
     return localReport(await runDiagnosis({ target: target.name, testId }, catalog, decideLaunchd, options));
   }
   const catalog = bindHttp(target, targets);
   if (catalog === undefined) return stopped("no-capability");
-  if (envProxyEnabled()) return stopped("proxy-enabled");
+  if (httpRead.unavailable?.() === "proxy-enabled") return stopped("proxy-enabled");
   return localReport(await runDiagnosis({ target: target.name, testId: "http-health" }, catalog, decideHttp, options));
 }

@@ -1,24 +1,45 @@
-import { validateBusinessWriteProbes } from "../config.ts";
 import { handleTarget } from "../supervisor/handle.ts";
 import type { IncidentRecord, TargetConfig, WriteConfirmation, WriteResult } from "../types.ts";
-import { envProxyEnabled } from "./probes.ts";
-import type { BoundWrite } from "./runtime.ts";
+import type { BoundWrite } from "../diagnostics/runtime.ts";
+import type { WriteDefinition } from "./contracts.ts";
+import { httpRead } from "./http.ts";
+import { launchdRead } from "./launchd.ts";
+import { tcpRead } from "./tcp.ts";
+
+// This is the supervised action's observation scope, independent of Read registration.
+const supervisedReads = [httpRead, tcpRead, launchdRead];
+
+function validateTarget(target: TargetConfig, targets: readonly TargetConfig[], field = "business Write") {
+  const inputs: TargetConfig[] = [target];
+  if (target.verification?.probe !== undefined) inputs.push({ ...target, probe: target.verification.probe });
+  for (const name of target.dependsOn ?? []) {
+    const parent = targets.find((candidate) => candidate.name === name);
+    if (parent === undefined) throw new Error("business Write dependency is not registered");
+    inputs.push(parent);
+  }
+  return inputs.map((input) => {
+    const read = supervisedReads.find(({ probeKind }) => probeKind === (input.probe.kind ?? "http"));
+    if (read === undefined) throw new Error(field + " requires local HTTP, TCP or launchd probes");
+    read.validateTarget(input, field);
+    return read;
+  });
+}
 
 /** The supervisor owns the target incident. The business owns its goal and evidence. */
-export function bindSupervisedWrite(
+function bindSupervisedWrite(
   target: TargetConfig, requires: string, targets: readonly TargetConfig[],
   confirm: (signal: AbortSignal) => Promise<WriteConfirmation>, stateDir?: string,
 ): BoundWrite {
-  const usesHttp = validateBusinessWriteProbes(target, targets).some(({ kind }) => kind === undefined || kind === "http");
+  const reads = validateTarget(target, targets);
   return {
     id: `write:${target.name}`,
     target: target.name,
     kind: "write",
-    question: "Can the configured target undergo one supervised change?",
+    question: supervisedRestart.description,
     requires,
     async run(signal): Promise<WriteResult> {
       if (signal.aborted) return { action: "not-started" };
-      if (usesHttp && envProxyEnabled()) {
+      if (reads.some((read) => read.unavailable?.() !== undefined)) {
         return { action: "not-started", reason: "out-of-scope" };
       }
       let incident: IncidentRecord | undefined;
@@ -68,3 +89,10 @@ export function bindSupervisedWrite(
     },
   };
 }
+
+export const supervisedRestart = {
+  id: "restart",
+  description: "Can the configured target undergo one supervised change?",
+  validateTarget,
+  bind: bindSupervisedWrite,
+} as const satisfies WriteDefinition;

@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { validateConfig } from "../src/config.ts";
 import { handleBusiness } from "../src/diagnostics/business.ts";
 import type { BoundWrite } from "../src/diagnostics/runtime.ts";
-import { bindSupervisedWrite } from "../src/diagnostics/supervised-write.ts";
+import { bindRegisteredWrite } from "../src/tools/binding.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
 import { acquireTargetLock, readTargetState, setTargetPause } from "../src/supervisor/state.ts";
 import type { BusinessConfig, IncidentRecord, TargetConfig, WriteConfirmation } from "../src/types.ts";
@@ -62,7 +62,7 @@ async function fixture(t: TestContext) {
   const run = (selected = target(), declaration = business(selected.name), targets = [selected], signal?: AbortSignal) => {
     const config = validateConfig({ targets, businesses: [declaration] });
     return handleBusiness(config.businesses![0]!, config.targets,
-      (target, requires, targets, confirm) => bindSupervisedWrite(target, requires, targets, confirm, directory), { signal });
+      (target, requires, targets, confirm) => bindRegisteredWrite(target, requires, targets, confirm, directory), { signal });
   };
   return { directory, marker, baseline, target, business, run, url };
 }
@@ -73,9 +73,20 @@ test("business Write rebinds the same tools, refreshes evidence, and stays absen
   const config = join(f.directory, "config.json");
   await writeFile(config, JSON.stringify({ targets: [target], businesses: [f.business()] }));
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  const invoke = (command: string) => promisify(execFile)(process.execPath,
-    [cli, command, "--config", config, "--business", "application"], { env: { ...process.env, IOA_STATE_DIR: f.directory } });
+  const invoke = (command: string, extraEnv: NodeJS.ProcessEnv = {}) => promisify(execFile)(process.execPath,
+    [cli, command, "--config", config, "--business", "application"], {
+      env: { ...process.env, IOA_STATE_DIR: f.directory, ...extraEnv },
+    });
   await assert.rejects(invoke("diagnose"), { code: 1 });
+  await assert.rejects(invoke("handle", { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "http://127.0.0.1:9" }), (error: unknown) => {
+    const { code, stdout } = error as { code: unknown; stdout: string };
+    const report = JSON.parse(stdout) as Awaited<ReturnType<typeof f.run>>;
+    assert.equal(code, 2);
+    assert.equal(report.stopReason, "proxy-enabled");
+    assert.equal(report.verdict, "indeterminate");
+    assert.deepEqual(report.steps, []);
+    return true;
+  });
   assert.equal(existsSync(f.marker), false);
   assert.deepEqual(await readRecentIncidents(f.directory), []);
 
@@ -124,7 +135,7 @@ test("the business entry point composes a different Write adapter through the sa
   const business = f.business();
   let calls = 0;
   const bind = (bound: TargetConfig, requires: string, _targets: readonly TargetConfig[],
-    confirm: (signal: AbortSignal) => Promise<WriteConfirmation>): BoundWrite => ({
+    confirm: (signal: AbortSignal) => Promise<WriteConfirmation>, _stateDir?: string): BoundWrite => ({
     id: "fixture:set-ready",
     target: bound.name,
     requires,
