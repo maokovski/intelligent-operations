@@ -31,7 +31,7 @@ export function diagnosisLines(report: Omit<DiagnosisReport, "stopReason"> & { s
     const summary = step.write ? `${step.write.action}${step.write.reason ? ` (${step.write.reason})` : ""}`
       : step.verdict ?? step.outcome;
     lines.push(`  ${kind} ${step.id} [${step.target}]: ${summary}${step.phase ? ` · ${step.phase}` : ""}`);
-    if (step.write?.actionAt) lines.push(`    Action at ${localTime(step.write.actionAt)}`);
+    if (step.write?.actionAt) lines.push(`    Action dispatched at ${localTime(step.write.actionAt)}`);
     if (step.write?.verification) {
       lines.push(`    Independent verification: ${step.write.verification.verdict} at ${localTime(step.write.verification.at)}`);
     }

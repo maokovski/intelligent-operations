@@ -183,6 +183,7 @@ test("incidents folds only adjacent repeat evidence in the returned window", asy
   const human = await run(["incidents", "--limit", "13", "--human"]);
   assert.match(human.stdout, /Returned 13 raw incident records \(limit 13\)/);
   assert.deepEqual(human.stdout.match(/\d+ records ·/g), ["2 records ·"]);
+  assert.match(human.stdout, /2 records ·[^\n]*\n  Probe: [^\n]*\n  Reason: Health could not be determined/);
   assert.match(human.stdout, /DNS timeout/);
   assert.match(human.stdout, /Resolved externally/);
   assert.match(human.stdout, /Action: outcome unknown/);
@@ -195,6 +196,40 @@ test("incidents folds only adjacent repeat evidence in the returned window", asy
   assert.deepEqual(JSON.parse(filtered.stdout).incidents, [standalone[7]]);
   const json = await run(["incidents"]);
   assert.deepEqual(JSON.parse(json.stdout).incidents, [...standalone].reverse());
+});
+
+test("incidents keeps incomplete evidence separate and summarizes only safe stop reasons", async (t) => {
+  const { run, stateDir } = await workspace(t);
+  const at = "2025-09-01T09:12:00.000Z";
+  const probe = { kind: "dns", ok: false, indeterminate: true, latencyMs: 3000, at,
+    error: "Error: dns probe timed out after 3000ms" } as const;
+  const classification = { decision: "indeterminate", reason: probe.error, consecutiveFailures: 0, attemptsInWindow: 0 } as const;
+  const first: IncidentRecord = { target: "dns", id: "first", startedAt: at, endedAt: at, outcome: "stopped",
+    evidence: { initialProbe: probe, classification } };
+  const missingReason = { ...first.evidence, classification: { ...classification, reason: "" } };
+  const invalidTime = { ...first.evidence, initialProbe: { ...probe, at: "invalid" } };
+  const noProof = { initialProbe: { ...probe, error: "fixture-private-value" },
+    classification: { ...classification, reason: "fixture-private-value" } };
+  const records = [first.evidence, first.evidence, missingReason, missingReason,
+    invalidTime, invalidTime, noProof, noProof,
+    { reason: "target recovery already in progress" },
+    { route: { route: "observe", severity: "low", priority: "P3", reason: "policy configured to observe only" } } as const,
+    { route: { route: "escalate", severity: "medium", priority: "P2", reason: "no authorized recovery action" } } as const,
+    { recoveryConfirmation: "indeterminate" } as const,
+    { action: { notStarted: true, uncertain: false, ok: false, stdout: "fixture-private-value", stderr: "", durationMs: 1,
+      at, exitCode: null, signal: null } } as const,
+    { reason: "fixture-private-value" },
+  ].map((evidence, index) => ({ ...first, id: `row-${index}`, evidence }));
+  for (const record of records) await appendIncident(record, stateDir);
+  const human = await run(["incidents", "--human", "--limit", "20"]);
+  assert.equal(human.code, 0);
+  assert.deepEqual(human.stdout.match(/\d+ records ·/g), ["2 records ·"]);
+  for (const reason of ["Target locked by a recovery already in progress", "Observe-only policy", "No authorized recovery action",
+    "Recovery prerequisites could not be confirmed", "Recovery action could not start", "Unknown"]) {
+    assert.ok(human.stdout.includes(`Reason: ${reason}\n`));
+  }
+  assert.doesNotMatch(human.stdout, /fixture-private-value/);
+  assert.deepEqual(JSON.parse((await run(["incidents", "--json"])).stdout).incidents, [...records].reverse());
 });
 
 test("discovery lists registry entries without config and distinguishes declared businesses from Watch coverage", async (t) => {
