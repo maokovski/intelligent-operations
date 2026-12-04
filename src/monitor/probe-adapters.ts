@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import type { CommandProbeRunResult } from "../types.ts";
+import type { CommandProbeRunResult, InterfaceFlags } from "../types.ts";
 
 const MAX_STREAM_BYTES = 64 * 1024;
 const FORCE_KILL_GRACE_MS = 250;
@@ -238,55 +238,17 @@ export function parseLaunchctlPrint(stdout: string): { state?: string; pid?: num
   return { state, pid: Number.isSafeInteger(pid) ? pid : undefined };
 }
 
-export function parseIfconfigOutput(
-  stdout: string,
-  requireIpv4: boolean,
-): { ok: boolean; indeterminate?: true; summary: string; error?: string } {
+export function parseIfconfigFlags(stdout: string): InterfaceFlags | undefined {
   const flagsMatch = stdout.match(/^\S+:\s+flags=\d+<([^>]*)>/m);
-  if (flagsMatch === null) {
-    return {
-      ok: false,
-      indeterminate: true,
-      summary: "interface output invalid",
-      error: "ifconfig output did not contain interface flags",
-    };
-  }
-  const flags = new Set(
-    (flagsMatch[1] ?? "")
-      .split(",")
-      .map((item) => item.trim().toUpperCase())
-      .filter(Boolean),
-  );
-  const isUp = flags.has("UP");
-  const isRunning = flags.has("RUNNING");
-
-  const statusMatch = stdout.match(/^\s*status:\s*([^\r\n]+)/m);
-  const linkStatus = statusMatch?.[1]?.trim().toLowerCase();
-  const statusOk = linkStatus === undefined || linkStatus === "active";
-  const hasIpv4 = /^\s+inet\s+\d+\.\d+\.\d+\.\d+/m.test(stdout);
-
-  const summaryParts = [
-    isUp ? "up" : "down",
-    isRunning ? "running" : "not-running",
-    ...(linkStatus !== undefined ? [`status=${sanitizeSummary(linkStatus, 32)}`] : []),
-    `ipv4=${hasIpv4 ? "present" : "absent"}`,
-  ];
-  const summary = summaryParts.join(",");
-
-  if (!isUp || !isRunning || !statusOk) {
-    return {
-      ok: false,
-      summary,
-      error: `interface link not ready (${summary})`,
-    };
-  }
-  if (requireIpv4 && !hasIpv4) {
-    return {
-      ok: false,
-      summary,
-      error: "interface has no IPv4 address",
-    };
-  }
-
-  return { ok: true, summary };
+  if (flagsMatch === null) return undefined;
+  const flags = new Set(flagsMatch[1]?.split(",").map((flag) => flag.trim().toUpperCase()));
+  const status = stdout.match(/^\s*status:\s*([^\r\n]+)/m)?.[1]?.trim().toLowerCase();
+  // Keep the observed distinction without retaining arbitrary command output.
+  const linkStatus = status === undefined || status === "active" || status === "inactive" ? status : "other";
+  return {
+    up: flags.has("UP"),
+    running: flags.has("RUNNING"),
+    ...(linkStatus === undefined ? {} : { linkStatus }),
+    hasIpv4: /^\s+inet\s+\d+\.\d+\.\d+\.\d+/m.test(stdout),
+  };
 }

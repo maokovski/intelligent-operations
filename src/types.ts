@@ -49,7 +49,7 @@ export type HttpBodyEvidence =
   | ({ state: "failed" } & HttpReadFailure);
 
 // Volatile input to a test. Only the reduced ProbeEvent reaches state and incident records.
-export type LocalEvidenceKind = "http" | "tcp" | "launchd";
+export type LocalEvidenceKind = "http" | "tcp" | "launchd" | "interface";
 
 export type LocalEvidence<Kind extends LocalEvidenceKind> = {
   id: string;
@@ -101,6 +101,21 @@ export type InterfaceProbeSettings = {
   timeoutMs?: number;
   intervalMs?: number;
 };
+
+export type InterfaceFlags = {
+  up: boolean;
+  running: boolean;
+  linkStatus?: "active" | "inactive" | "other";
+  hasIpv4: boolean;
+};
+
+export type InterfaceEvidence = LocalEvidence<"interface"> & (
+  | ({ source: "ifconfig"; outcome: "observed" } & InterfaceFlags)
+  | { source: "address-list"; outcome: "observed"; hasIpv4: boolean }
+  | { source: "ifconfig"; outcome: "absent"; exitCode: number }
+  | { source: "address-list"; outcome: "absent" }
+  | { source: "ifconfig" | "address-list"; outcome: "unobserved"; error: string; summary?: string; status?: number }
+);
 
 export type DnsProbeSettings = {
   kind: "dns";

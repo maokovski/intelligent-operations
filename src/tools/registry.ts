@@ -1,6 +1,7 @@
 import type { RecoverySettings } from "../types.ts";
 import type { ReadDefinition, TestDefinition, WriteDefinition } from "./contracts.ts";
 import { httpRead, httpTests } from "./http.ts";
+import { interfaceRead, interfaceTests } from "./interface.ts";
 import { launchdRead, launchdTests } from "./launchd.ts";
 import { supervisedRestart } from "./supervised-write.ts";
 import { tcpRead, tcpTests } from "./tcp.ts";
@@ -34,8 +35,8 @@ export function buildRegistry(
   return { readsByProbe, testsById, writesById };
 }
 
-const testGroups = [httpTests, tcpTests, launchdTests] as const;
-const registry = buildRegistry([httpRead, tcpRead, launchdRead], testGroups, [supervisedRestart]);
+const testGroups = [httpTests, tcpTests, launchdTests, interfaceTests] as const;
+const registry = buildRegistry([httpRead, tcpRead, launchdRead, interfaceRead], testGroups, [supervisedRestart]);
 
 type Keys<T> = T extends object ? keyof T : never;
 export type BusinessTest = Keys<(typeof testGroups)[number]>;
