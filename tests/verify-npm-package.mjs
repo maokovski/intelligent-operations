@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -34,6 +34,10 @@ const pack = async () => {
   const publicFiles = new Set(["package.json", "README.md", "LICENSE", "config/targets.example.json",
     "deploy/com.intelligent-operations.watch.plist.example"]);
   assert.ok(files.every((path) => (/^dist\/.+\.js$/.test(path) || publicFiles.has(path))), files.join(", "));
+  const readme = await readFile(join(checkout, "README.md"), "utf8");
+  for (const [, path] of readme.matchAll(/\]\((\.[^#)\s]*)(?:#[^)]*)?\)/g)) {
+    assert.ok(files.includes(posix.normalize(path)), `README link missing from package: ${path}`);
+  }
   return join(directory, metadata.filename);
 };
 const install = (tarball) => npm(["install", "--global", "--prefix", prefix, "--omit=dev", tarball], work);

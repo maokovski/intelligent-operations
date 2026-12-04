@@ -49,7 +49,7 @@ flowchart TB
 
 对其他机器分发时，运行 `npm pack` 构建 JavaScript 并生成 tarball，再用 `npm install -g ./intelligent-operations-0.1.0.tgz` 安装。使用较新版本的 tarball 执行同一安装命令即可升级。包中的 `ioa` 无第三方运行时依赖。请确保 npm 全局命令目录在 PATH 中，并运行 `ioa --version` 和 `ioa status --help` 验证。
 
-`npm uninstall -g intelligent-operations` 移除全局命令。常驻巡检由独立部署快照运行，服务停止与移除见[部署指南](./docs/target-authoring-guide.md#停止或移除常驻巡检)。配置选择见 [CLI 交互设计](./docs/cli-design.md)。
+`npm uninstall -g intelligent-operations` 移除全局命令。常驻巡检由独立部署快照运行。服务管理和配置选择见[停止或移除常驻巡检](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md#停止或移除常驻巡检)和 [CLI 交互设计](https://github.com/maokovski/intelligent-operations/blob/main/docs/cli-design.md)。
 
 ### 隔离试运行
 
@@ -81,8 +81,8 @@ node src/cli.ts watch --config config/targets.example.json
 
 ## 文档
 
-- [配置监控目标](./docs/target-authoring-guide.md)
-- [架构与验证基线](./Intelligent_Operations_Architecture_V0.1.md)
-- [持续监控与分级处置的需求规格](./docs/requirements-daemon-monitoring-and-tiered-remediation.md)
+- [配置监控目标](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md)
+- [架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)
+- [持续监控与分级处置的需求规格](https://github.com/maokovski/intelligent-operations/blob/main/docs/requirements-daemon-monitoring-and-tiered-remediation.md)
 
 [MIT 许可证](./LICENSE) · © 2026 Yiping Mao
