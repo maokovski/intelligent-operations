@@ -365,6 +365,7 @@ async function main(argv: string[]): Promise<number> {
         paused: state === undefined ? (missing ? false : null) : activeDeadline(state.pausedUntil, nowMs) !== undefined,
         pausedUntil: state?.pausedUntil ?? null,
         lastUnknownAt: state?.lastUnknownAt ?? null,
+        actionReviewRequiredAt: state?.actionReviewRequiredAt ?? null,
         lastOutcome: state?.lastOutcome ?? null,
         lastProbeAt: state?.lastProbeAt ?? null,
         ...(probeKind === "composite" ? { lastCompositeProbe: state?.lastCompositeProbe ?? null } : {}),

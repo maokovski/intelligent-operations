@@ -621,8 +621,9 @@ test("guardrails: concurrent handleTarget calls execute restart at most once", a
   assert.equal(second.evidence.reason, "target recovery already in progress");
 });
 
-test("guardrails: uncertain action blocks repeat restarts until a healthy probe clears it", async () => {
+test("guardrails: uncertain action stays blocked after a healthy probe closes the incident", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-guard-unknown-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const stateDir = join(dir, "state");
   let execCalls = 0;
   let healthy = false;
@@ -635,6 +636,8 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   };
   const executor = {
     execute: async () => {
+      const inFlight = await loadTargetState(target.name, stateDir);
+      assert.equal(inFlight.actionReviewRequiredAt, new Date(now).toISOString());
       execCalls += 1;
       return {
         ok: false,
@@ -652,6 +655,8 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
 
   const first = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
   assert.equal(first.outcome, "unknown");
+  const reviewRequiredAt = new Date(now).toISOString();
+  assert.equal(first.evidence.actionReviewRequiredAt, reviewRequiredAt);
   assert.equal(execCalls, 1);
 
   now += 1000;
@@ -670,13 +675,15 @@ test("guardrails: uncertain action blocks repeat restarts until a healthy probe 
   const resolvedState = await loadTargetState(target.name, stateDir);
   assert.equal(resolvedState.openIncidentId, undefined);
   assert.equal(resolvedState.lastUnknownAt, undefined);
+  assert.equal(resolvedState.actionReviewRequiredAt, reviewRequiredAt);
   assert.deepEqual(await readPendingAlerts(stateDir), []);
 
   now += 1000;
   healthy = false;
-  const retried = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
-  assert.equal(retried.evidence.classification?.decision, "confirmed");
-  assert.equal(execCalls, 2);
+  const stillBlocked = await handleTarget(target, { stateDir, probeImpl, executor, now: () => now });
+  assert.equal(stillBlocked.evidence.classification?.decision, "unknown_guard");
+  assert.equal(stillBlocked.evidence.actionReviewRequiredAt, reviewRequiredAt);
+  assert.equal(execCalls, 1);
 });
 
 test("a closure write or outbox failure preserves the incident and guard for retry", async (t) => {
@@ -833,6 +840,7 @@ test("recovery cooldown survives a failed reconciliation and a later healthy pro
   const checkpoint = await loadTargetState(target.name, stateDir);
   assert.equal(checkpoint.openIncidentId, original.id);
   assert.equal(checkpoint.lastUnknownAt, at());
+  assert.equal(checkpoint.actionReviewRequiredAt, undefined);
   assert.deepEqual(checkpoint.attemptTimestamps, [at()]);
   assert.equal(checkpoint.cooldownUntil, new Date(now + 60_000).toISOString());
   await writeFile(outbox, outboxBefore);
