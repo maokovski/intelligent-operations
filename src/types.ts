@@ -197,7 +197,7 @@ export type WriteConfirmation = "required" | "not-needed" | "indeterminate";
 
 export type WriteResult = {
   action: "not-started" | "completed" | "failed" | "unknown";
-  reason?: "out-of-scope" | "no-longer-needed";
+  reason?: "out-of-scope" | "guard-blocked" | "no-longer-needed" | "prerequisites-indeterminate";
   actionAt?: string;
   verification?: { verdict: ProbeVerdict; source: string; at: string; reference?: string };
   incidentId?: string;

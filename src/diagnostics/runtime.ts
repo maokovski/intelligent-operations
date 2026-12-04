@@ -205,7 +205,8 @@ export async function runDiagnosis<F extends Fact>(
         }
         const trigger = currentSteps.find(({ id }) => id === capability.requires);
         steps.push({ ...step, outcome, evidenceId: trigger?.evidenceId, write });
-        if (write.action !== "not-started" || write.reason === "no-longer-needed") {
+        if (write.action !== "not-started" || write.reason === "no-longer-needed"
+          || write.reason === "prerequisites-indeterminate") {
           phase = write.action === "not-started" ? "recheck" : "after-write";
           phaseStart = steps.length;
           facts.clear();

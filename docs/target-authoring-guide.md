@@ -97,7 +97,7 @@ node src/cli.ts handle --config "$ioa_config" --business app
 
 `diagnose` 只执行 Read/Test。`handle --business` 启用该业务声明的单次 Write；`steps` 分开记录动作前后的事实、判定和动作回执，回执含目标事故 ID（可用时）。动作已执行或结果未知时，`verdict` 仅反映动作后的业务证据，`recovery` 汇总目标的独立复查和业务判定。两者均健康才确认恢复，任一明确失败则整体判定为不健康，其余情况为无法判定。Supervisor 的事故结案继续只依据锁内的目标复查。此入口的退出码为 `0`（健康）、`1`（不健康）或 `2`（无法判定、取消或超时）。
 
-如果锁内发现目标已健康或业务触发条件已消失，动作回执记录 `not-started` 和 `no-longer-needed`。业务从 `recheck` 阶段的 Read/Test 得出当前结论。已执行的动作回执提供动作结果时间 `actionAt`。独立复查回执提供探针来源、采样时间和事故引用，Runtime 拒绝早于动作结果的复查证据。
+零动作回执区分护栏阻止 `guard-blocked`、无需恢复 `no-longer-needed` 和前置条件无法确认 `prerequisites-indeterminate`。后两种情况下，业务从 `recheck` 阶段的 Read/Test 得出当前结论。已执行的动作回执提供动作结果时间 `actionAt`。独立复查回执提供探针来源、采样时间和事故引用，Runtime 拒绝早于动作结果的复查证据。
 
 ## 可复制的只读配置
 

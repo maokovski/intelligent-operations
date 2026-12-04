@@ -32,9 +32,17 @@ export function bindSupervisedWrite(
         if (incident === undefined) throw error;
         handlingFailed = true;
       }
-      const { action, verification } = incident.evidence;
-      const noLongerNeeded = incident.evidence.recoveryConfirmation === "not-needed"
-        || incident.evidence.classification?.decision === "healthy";
+      const { action, verification, recoveryConfirmation, classification } = incident.evidence;
+      let reason: WriteResult["reason"];
+      if (action === undefined && !handlingFailed) {
+        if (recoveryConfirmation === "not-needed" || classification?.decision === "healthy") {
+          reason = "no-longer-needed";
+        } else if (recoveryConfirmation === "indeterminate" || classification?.decision === "indeterminate") {
+          reason = "prerequisites-indeterminate";
+        } else if (!signal.aborted) {
+          reason = "guard-blocked";
+        }
+      }
       const decisiveObservation = verification?.observed.findLast((observation) =>
         verification.ok ? observation.ok : !observation.indeterminate);
       return {
@@ -43,7 +51,7 @@ export function bindSupervisedWrite(
           : action.ok ? "completed" : "failed",
         incidentId: incident.id,
         incidentOutcome: incident.outcome,
-        ...(noLongerNeeded ? { reason: "no-longer-needed" } : {}),
+        ...(reason === undefined ? {} : { reason }),
         ...(action === undefined || action.notStarted || action.skipped ? {} : { actionAt: action.at }),
         ...(verification === undefined ? {} : {
           verification: {

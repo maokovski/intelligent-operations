@@ -22,13 +22,14 @@ import { waitFor } from "./helpers.ts";
 async function fixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "ioa-business-write-"));
   const marker = join(directory, "actions");
-  const baseline = { healthy: false, unknown: false, parent: 200, healthStatuses: [] as (number | "hang")[] };
+  const baseline = { healthy: false, unknown: false, parent: 200, healthStatuses: [] as (number | "hang" | "unknown")[] };
   const server = createServer((req, res) => {
     const state = existsSync(marker) ? readFileSync(marker, "utf8") : "";
     if (req.url === "/parent") return res.writeHead(baseline.parent).end();
     if (req.url === "/ready") return res.writeHead(state.includes("ready") ? 200 : 503).end();
     if (req.url === "/unknown" || baseline.unknown) return res.writeHead(200).end(" ".repeat(70_000));
     const status = baseline.healthStatuses.shift() ?? (baseline.healthy || state.includes("app") ? 200 : 503);
+    if (status === "unknown") return res.writeHead(200).end(" ".repeat(70_000));
     if (status !== "hang") res.writeHead(status).end('{"ok":true}');
   });
   await once(server.listen(0, "127.0.0.1"), "listening");
@@ -172,23 +173,27 @@ test("the business entry point composes a different Write adapter through the sa
   }
 });
 
-for (const [mode, when, first, later, expected] of [
-  ["all", "response", "hang", 503, "unhealthy"],
-  ["any", "app-health", "hang", 503, "healthy"],
-  ["all", "app-health", 503, 200, "healthy"],
+for (const { mode, when, health, expected, confirmation } of [
+  { mode: "all", when: "response", health: ["hang", 503, 503, 503], expected: "unhealthy", confirmation: "not-needed" },
+  { mode: "any", when: "app-health", health: ["hang", 503, 503, 503], expected: "healthy", confirmation: "not-needed" },
+  { mode: "all", when: "app-health", health: [503, 200, 200], expected: "healthy", confirmation: undefined },
+  { mode: "all", when: "app-health", health: [503, 503, "unknown", "unknown"], expected: "indeterminate", confirmation: "indeterminate" },
+  { mode: "all", when: "app-health", health: [503, 503, "unknown", 503], expected: "unhealthy", confirmation: "indeterminate" },
 ] as const) {
-  test(`rechecks ${mode}/${when} with zero actions when health changes from ${first} to ${later}`, async (t) => {
+  const reason = confirmation === "indeterminate" ? "prerequisites-indeterminate" : "no-longer-needed";
+  test(`rechecks ${mode}/${when} after ${reason}, yielding ${expected} with zero actions`, async (t) => {
     const f = await fixture(t);
-    f.baseline.healthStatuses.push(first, later, later, later);
-    f.baseline.healthy = later === 200;
-    const target = { ...f.target(), probe: { url: f.url + "/health", timeoutMs: 250 } };
+    f.baseline.healthStatuses.push(...health);
+    const target = { ...f.target(), probe: {
+      url: f.url + "/health", timeoutMs: 250, jsonEquals: [{ path: ["ok"], equals: true }],
+    } };
     const business = f.business(target.name, mode);
     business.write = { target: target.name, when };
 
     const report = await f.run(target, business);
     const proposal = report.steps.find(({ write }) => write);
     assert.equal(proposal?.write?.action, "not-started");
-    assert.equal(proposal?.write?.reason, "no-longer-needed");
+    assert.equal(proposal?.write?.reason, reason);
     assert.equal(report.phase, "recheck");
     assert.equal(report.verdict, expected);
     assert.equal(report.recovery, undefined);
@@ -203,12 +208,8 @@ for (const [mode, when, first, later, expected] of [
     assert.ok(report.checks.every(({ evidenceId }) => evidenceId === undefined || evidenceId === recheck?.evidenceId));
     const [incident] = await readRecentIncidents(f.directory);
     assert.equal(incident?.evidence.action, undefined);
-    if (later === 503) {
-      assert.equal(incident?.evidence.initialProbe?.status, 503);
-      assert.equal(incident?.evidence.recoveryConfirmation, "not-needed");
-    } else {
-      assert.equal(incident?.evidence.classification?.decision, "healthy");
-    }
+    assert.equal(incident?.evidence.initialProbe?.status, health[1]);
+    assert.equal(incident?.evidence.recoveryConfirmation, confirmation);
   });
 }
 
@@ -240,7 +241,10 @@ test("business Write uses the target authorization, lock, debounce, pause, depen
   assert.equal(existsSync(f.marker), false);
   const assertBlocked = async (selected: TargetConfig, targets = [selected]) => {
     const report = await f.run(selected, f.business(), targets);
-    assert.equal(report.steps.find(({ write }) => write)?.write?.action, "not-started");
+    const write = report.steps.find((step) => step.write)?.write;
+    assert.equal(write?.action, "not-started");
+    assert.equal(write?.reason, "guard-blocked");
+    assert.equal(report.phase, "before-write");
     assert.equal(existsSync(f.marker), false);
   };
   await assertBlocked({ ...target, recovery: { kind: "restart", allowed: false } });
