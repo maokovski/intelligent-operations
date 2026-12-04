@@ -79,10 +79,13 @@ async function fixture(t: TestContext, cliDeadlineMs = 7000) {
   const configure = (businesses: unknown[] = [standalone, composite]) =>
     writeFile(config, JSON.stringify({ targets: [target, peer], businesses }));
   function launch(command: string, ...args: string[]) {
+    const configArgs = command === "incidents" ? [] : ["--config", config];
+    return launchCli(command, ...configArgs, ...args);
+  }
+  function launchCli(command: string, ...args: string[]) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       !/^(https?_proxy|all_proxy|node_use_env_proxy|node_options)$/i.test(key)));
-    const configArgs = command === "incidents" ? [] : ["--config", config];
-    const child = spawn(process.execPath, [cli, command, ...configArgs, ...args], {
+    const child = spawn(process.execPath, [cli, command, ...args], {
       env: { ...env, IOA_STATE_DIR: dir }, stdio: ["ignore", "pipe", "pipe"],
     });
     children.add(child);
@@ -129,9 +132,49 @@ async function fixture(t: TestContext, cliDeadlineMs = 7000) {
     assert.equal(result.code, 0, result.stderr);
     return JSON.parse(result.stdout.split("\n")[0]!);
   }
-  return { dir, target, standalone, composite, controls, effects, requests, configure, launch,
+  return { dir, target, standalone, composite, controls, effects, requests, configure, launch, launchCli,
     json, business, incidents, state, status, hold, beginAction, gate, liveActions, watchOnce };
 }
+
+test("confirmed CLI recovery finishes under its selected configuration while later commands use the replacement", async (t) => {
+  const f = await fixture(t);
+  f.controls.app = 200;
+  f.target.probe.intervalMs = 30_000;
+  f.hold("partial");
+  await f.configure();
+  const initial = f.launch("watch", "--target", "app", "--all-records");
+  await waitFor(async () => initial.output().includes("\n"), 3000, 20);
+
+  f.controls.app = 503;
+  const pending = f.launchCli("handle", "--target", "app");
+  await waitFor(async () => f.effects().length === 1, 3000, 20);
+  f.liveActions.add(f.effects()[0]!.pid);
+  initial.child.kill("SIGTERM");
+  assert.equal((await initial.done).code, 0);
+
+  const replacementConfig = join(f.dir, "replacement.json");
+  await writeFile(replacementConfig, JSON.stringify({ targets: [{ ...f.target, recovery: undefined }] }));
+  const replacement = f.launchCli("watch", "--config", replacementConfig);
+  await waitFor(async () => {
+    const status = await f.launchCli("status", "--runtime").done;
+    return JSON.parse(status.stdout).watchers.some(({ configPath, status }: { configPath: string; status: string }) =>
+      configPath === replacementConfig && status === "running");
+  }, 3000, 20);
+  f.controls.ready = 200;
+  await writeFile(f.gate, "");
+  const finished = await pending.done;
+  assert.match(finished.stderr, /using active watch config: .*targets\.json/);
+  assert.equal(JSON.parse(finished.stdout).evidence.action.exitCode, 0);
+  f.liveActions.clear();
+
+  f.controls.ready = 503;
+  const next = await f.launchCli("handle", "--target", "app").done;
+  assert.match(next.stderr, /using active watch config: .*replacement\.json/);
+  assert.equal(JSON.parse(next.stdout).evidence.action, undefined);
+  assert.deepEqual(f.effects().map(({ effect }) => effect), ["partial", "released"]);
+  replacement.child.kill("SIGTERM");
+  assert.equal((await replacement.done).code, 0);
+});
 
 function receipt(report: DiagnosisReport) {
   const writes = report.steps.filter(({ write }) => write !== undefined);

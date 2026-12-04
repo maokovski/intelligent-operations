@@ -41,9 +41,17 @@ flowchart TB
 
 ## 快速开始
 
-需要 Node.js 24 或更新版本。CLI 直接运行 TypeScript，无需构建或安装运行时依赖。当前可监控 HTTP 健康端点，并通过预授权的重启动作恢复服务。示例配置默认关闭自动恢复。
+需要 Node.js 24 或更新版本。源码可直接用 `node src/cli.ts` 运行。当前可监控 HTTP 健康端点，并通过预授权的重启动作恢复服务。示例配置默认关闭自动恢复。
 
-可在仓库根目录运行 `npm link --ignore-scripts --omit=dev`，将当前 checkout 的 `ioa` 入口安装到 npm 全局前缀。将 `$(npm prefix -g)/bin` 加入 PATH，即可从任意工作目录运行 `ioa --version` 和 `ioa status --help`。用 `npm unlink -g intelligent-operations` 卸载入口。使用 `node src/cli.ts` 的调用方式仍然有效。参见 [配置选择与退出状态](./docs/cli-design.md)。
+### 安装命令行入口
+
+在仓库根目录运行 `npm install` 安装开发依赖。开发时可用 `npm run build` 和 `npm link` 将当前 checkout 链接到 npm 全局前缀。源码有变动时重新构建。
+
+对其他机器分发时，运行 `npm pack` 构建 JavaScript 并生成 tarball，再用 `npm install -g ./intelligent-operations-0.1.0.tgz` 安装。使用较新版本的 tarball 执行同一安装命令即可升级。包中的 `ioa` 无第三方运行时依赖。请确保 npm 全局命令目录在 PATH 中，并运行 `ioa --version` 和 `ioa status --help` 验证。
+
+`npm uninstall -g intelligent-operations` 移除全局命令。常驻巡检由独立部署快照运行，服务停止与移除见[部署指南](./docs/target-authoring-guide.md#停止或移除常驻巡检)。配置选择见 [CLI 交互设计](./docs/cli-design.md)。
+
+### 隔离试运行
 
 在仓库根目录启动测试 HTTP 服务：
 

@@ -777,15 +777,60 @@ test("CLI uses a clean workspace fallback and rejects invalid calls before creat
   await assert.rejects(access(stateDir), { code: "ENOENT" });
 
   await mkdir(join(dir, "config"));
-  const config = { targets: [{ name: "known", probe: { url: "http://127.0.0.1:9" } }] };
-  await writeFile(join(dir, "config", "targets.json"), JSON.stringify(config));
+  const effect = join(dir, "unexpected-action");
+  const config = { targets: [{
+    name: "known", probe: { url: "http://127.0.0.1:9" },
+    recovery: {
+      kind: "restart", allowed: true, executable: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", effect],
+    },
+  }] };
+  const configPath = join(dir, "config", "targets.json");
+  await writeFile(configPath, JSON.stringify(config));
   for (const args of [["validate"], ["list"], ["status", "--json"]]) {
     const result = await run(args);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stderr, "");
     assert.match(result.stdout, /known/);
   }
-  assert.equal((await run(["pause", "-t", "known"])).code, 0);
+  const rejectImplicitWrites = async (reason: RegExp) => {
+    for (const command of ["handle", "pause", "resume"]) {
+      const result = await run([command, "-t", "known"]);
+      assert.equal(result.code, 2);
+      assert.match(result.stderr, reason);
+      assert.equal(result.stdout, "");
+    }
+    await assert.rejects(access(effect), { code: "ENOENT" });
+    assert.equal((await loadTargetState("known", stateDir))?.pausedUntil, undefined);
+  };
+  await rejectImplicitWrites(/no active watch configuration can be confirmed/);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+
+  // A read-only watcher can stay alive even when its initial snapshot fails.
+  const readOnlyConfig = join(dir, "live-config.json");
+  await writeFile(readOnlyConfig, JSON.stringify({ targets: [{ ...config.targets[0], recovery: undefined }] }));
+  await mkdir(stateDir);
+  const blockedPath = join(stateDir, "watch");
+  await writeFile(blockedPath, "prevent snapshot directory creation");
+  const watcher = spawn(process.execPath, [cliPath, "watch", "-c", readOnlyConfig, "--all-records"], {
+    cwd: dir, env: { ...process.env, IOA_STATE_DIR: stateDir }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = once(watcher, "close");
+  let watchError = "";
+  let watchOutput = "";
+  watcher.stderr.on("data", (data) => { watchError += data; });
+  watcher.stdout.on("data", (data) => { watchOutput += data; });
+  try {
+    await waitFor(async () => watchError.includes("[watch:runtime]") && watchOutput.includes("\n"));
+    await rejectImplicitWrites(/cannot confirm watch deployment state/);
+    await rm(blockedPath);
+    await rejectImplicitWrites(/no active watch configuration can be confirmed/);
+    assert.equal(watcher.exitCode, null);
+  } finally {
+    watcher.kill("SIGTERM");
+    await closed;
+  }
+  assert.equal((await run(["pause", "-c", configPath, "-t", "known"])).code, 0);
   assert.equal((await loadTargetState("known", stateDir))?.pausedUntil !== undefined, true);
 });
 

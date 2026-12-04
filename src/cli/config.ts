@@ -44,8 +44,9 @@ export async function selectConfig({ command, values }: Invocation) {
     const active = watchers.filter(({ status }) => status === "running");
     const paths = new Set(active.map(({ configPath }) => configPath));
     if (paths.size > 1) return refuse("multiple active watch configurations");
-    if (active.length === 0 && changesState && watchers.length > 0) {
-      return refuse("the last watch deployment is stopped");
+    if (active.length === 0 && changesState) {
+      const reason = watchers.length === 0 ? "no active watch configuration can be confirmed" : "the last watch deployment is stopped";
+      return refuse(reason);
     }
     return active;
   };

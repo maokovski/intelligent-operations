@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, mkdtemp, open, readFile, rm, writeFile, rename } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { validateConfig } from "../config.ts";
@@ -26,6 +26,7 @@ type DeployOptions = {
 };
 
 const sourceDir = fileURLToPath(new URL("../", import.meta.url));
+const cliFile = `cli${extname(fileURLToPath(import.meta.url))}`;
 const manifestSource = fileURLToPath(new URL("../../package.json", import.meta.url));
 const deployTemplates = fileURLToPath(new URL("../../deploy/", import.meta.url));
 
@@ -119,7 +120,7 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
     await mkdir(join(stateDir, "logs"), { recursive: true, mode: 0o700 });
     generation = await mkdtemp(join(deployDir, "watch-"));
     const configPath = join(generation, "targets.json");
-    const cliPath = join(generation, "src", "cli.ts");
+    const cliPath = join(generation, "src", cliFile);
     // The running snapshot stays stable when a checkout or candidate file changes.
     await cp(sourceDir, join(generation, "src"), { recursive: true });
     await cp(manifestSource, join(generation, "package.json"));

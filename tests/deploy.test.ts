@@ -234,6 +234,7 @@ test("replacement validates the current CLI and requires a separate existing rol
   await assert.rejects(validateReplacementConfig([...args, "-c", old], alias), /candidate separate/);
   await assert.rejects(validateReplacementConfig(["/opt/node", "/other/script.ts", "watch", "-c", old], candidate), /expected IOA watch arguments/);
   await validateReplacementConfig([...args, "--config=" + old, "--target", "original"], candidate);
+  await validateReplacementConfig(["/opt/node", "/opt/ioa/src/cli.js", "watch", "--config", old], candidate);
 });
 
 test("launchd unload retries a replaced watcher and drains by process identity before bootstrap", async () => {
