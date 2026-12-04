@@ -225,13 +225,13 @@ ioa deploy --config "$ioa_config" --probe
 ioa status --runtime
 ```
 
-`deploy` 会检查配置、准备状态和日志目录，从随仓库提供的 [LaunchAgent 模板](../deploy/com.intelligent-operations.watch.plist.example) 安装用户级服务，并核对新进程加载的配置。它将代码和候选配置复制到状态目录的 `deployments/`，这样修改候选文件或切换 Git 分支也不会改变正在运行的版本。更新时先停止旧 IOA，再启动新版本。若未能启动或确认新配置，恢复旧 LaunchAgent 和原先的加载状态。成功的部署会保留本次快照和上一份 LaunchAgent。
+`deploy` 会检查配置、准备状态和日志目录，从随仓库提供的 [LaunchAgent 模板](../deploy/com.intelligent-operations.watch.plist.example) 安装用户级服务，并核对新进程加载的配置。它将代码和候选配置复制到状态目录的 `deployments/`，这样修改候选文件或切换 Git 分支也不会改变正在运行的版本。更新时先停止旧 IOA，再启动新版本。若未能启动或确认新配置，部署程序尝试还原原先的 plist 和加载状态。首次部署原来没有 plist 时，回退会移除已安装的新 plist。回退也失败时，程序抛出 `AggregateError` 并报告保留的快照目录；操作者需核对实际加载的服务、plist 和快照配置。成功时保留本次快照，原有 plist 存在时才会备份 `previous-watch.plist`。
 
-`--probe` 是可选的只读预检，任一目标试探失败都会阻止本次切换。配置本来就包含暂时离线的目标时，可先运行 `validate` 检查结构，再用不带 `--probe` 的 `deploy` 上线。上线确认表示守护进程加载了快照，各目标的最新健康结果请用 `status --config <path>` 查看。如果配置包含恢复授权，部署前应审阅配置及目标机上的动作路径。
+`--probe` 是可选的只读预检，任一目标试探失败都会阻止本次切换。配置本来就包含暂时离线的目标时，可先运行 `validate` 检查结构，再用不带 `--probe` 的 `deploy` 上线。上线确认表示守护进程加载了快照，各目标的最新健康结果请用 `status --config <path>` 查看。如果配置包含恢复授权，部署前应审阅动作路径。撤权切换前须先收敛使用旧配置的处置，详见 [CLI 配置选择](./cli-design.md#配置选择)。
 
 部署和查询使用相同的 `IOA_STATE_DIR`。常驻入口目前使用 macOS 的 `launchd`。首次接管手工部署时，原 LaunchAgent 需在标准路径，以 `cli.ts watch` 或 `cli.js watch` 启动并使用绝对配置路径。先复制原配置，再编辑候选文件和部署。原服务如果用过 `--target`，部署后将巡检候选配置里的全部目标，需要保留范围时请从候选文件中选好目标。
 
-强制中断后，如有残留锁，先用锁中的 PID、时间和当前 LaunchAgent 状态核对是否还有部署在运行。锁路径为 `~/Library/LaunchAgents/com.intelligent-operations.watch.plist.deploy.lock`，同目录的暂存文件匹配 `com.intelligent-operations.watch.plist.<uuid>.tmp`。
+部署有两把锁。`~/Library/LaunchAgents/com.intelligent-operations.watch.plist.deploy.lock` 串行化同一 plist 的更新，记录部署 PID 和开始时间。`$IOA_STATE_DIR/watch/deployment.lock` 标记该状态目录正在切换，存在时 CLI 拒绝自动选择配置。强制中断后，先核对在途部署进程、实际加载状态、plist 和 Watch 快照；确认部署已退出、现场已交接后，再处理残留文件。
 
 `status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。查询线上部署时，`status` 可自动选择唯一可确认的活跃配置，`status --runtime` 显示巡检进程及其启动配置。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
 
@@ -314,6 +314,6 @@ node src/cli.ts diagnose --config config/targets.json --business application-hea
 ```
 
 - 每个业务声明包含 1–8 项具名判据，使用 `all` 或 `any`。用 `ioa tools --json` 查看已登记的 Test、各自依赖的 Read 及适用的探针类型。网卡判据 `interface-ready` 的配置见上文 Interface 示例。判据必须与目标的探针类型匹配。HTTP 和 TCP 仅接受字面回环地址，HTTP 沿用环境代理限制。
-- 程序优先使用已采集的事实。需要新事实时按检查 ID 确定顺序。同一登记目标每轮最多读取一次，多个 Test 可关联同一个证据 ID。HTTP 正文只在同一目标绑定了需要 JSON 判定的 `http-health` 时读取。`all` 遇到明确失败时结束，`any` 遇到明确通过时结束。
+- 程序优先使用已采集的事实。需要新事实时按检查 ID 确定顺序。同一登记目标每轮最多读取一次，多个 Test 可关联同一个证据 ID。HTTP 正文只在同一目标绑定了需要 JSON 判定的 `http-health` 时读取。只读诊断中，`all` 遇到明确失败、`any` 遇到明确通过就结束。启用 Write 的业务处置在总体异常后，仍可能补查尚未评估的 `write.when`。
 - JSON 报告用 `not-evaluated` 表示尚未执行的判据，已执行但无法判定时使用 `indeterminate`。每轮总限时为 15 秒，最多执行检查数两倍的 Read 和 Test。配置在任何探测前校验，现有巡检、恢复和 `diagnose --target` 继续使用各自入口。
 - `all` 遇到明确失败时，报告 `verdict: unhealthy`、`stopReason: policy-stopped` 和 `policyReason: combination-decided`，退出码为 `1`。这表示诊断已正常完成并得出业务异常结论。
