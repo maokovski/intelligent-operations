@@ -1,12 +1,13 @@
 import { validateBusinessWriteProbes } from "../config.ts";
 import { handleTarget } from "../supervisor/handle.ts";
-import type { IncidentRecord, TargetConfig, WriteResult } from "../types.ts";
+import type { IncidentRecord, TargetConfig, WriteConfirmation, WriteResult } from "../types.ts";
 import { envProxyEnabled } from "./probes.ts";
 import type { BoundWrite } from "./runtime.ts";
 
 /** The supervisor owns the target incident. The business owns its goal and evidence. */
 export function bindSupervisedWrite(
-  target: TargetConfig, requires: string, targets: readonly TargetConfig[], stateDir?: string,
+  target: TargetConfig, requires: string, targets: readonly TargetConfig[],
+  confirm: (signal: AbortSignal) => Promise<WriteConfirmation>, stateDir?: string,
 ): BoundWrite {
   const usesHttp = validateBusinessWriteProbes(target, targets).some(({ kind }) => kind === undefined || kind === "http");
   return {
@@ -24,22 +25,34 @@ export function bindSupervisedWrite(
       let handlingFailed = false;
       try {
         incident = await handleTarget(target, {
-          allTargets: targets, signal, stateDir, onIncident: (record) => { incident = record; },
+          allTargets: targets, signal, stateDir, confirmRecovery: () => confirm(signal),
+          onIncident: (record) => { incident = record; },
         });
       } catch (error) {
         if (incident === undefined) throw error;
         handlingFailed = true;
       }
       const { action, verification } = incident.evidence;
+      const noLongerNeeded = incident.evidence.recoveryConfirmation === "not-needed"
+        || incident.evidence.classification?.decision === "healthy";
+      const decisiveObservation = verification?.observed.findLast((observation) =>
+        verification.ok ? observation.ok : !observation.indeterminate);
       return {
         action: action?.uncertain || (handlingFailed && action === undefined) ? "unknown"
           : action === undefined || action.skipped || action.notStarted ? "not-started"
           : action.ok ? "completed" : "failed",
         incidentId: incident.id,
         incidentOutcome: incident.outcome,
+        ...(noLongerNeeded ? { reason: "no-longer-needed" } : {}),
+        ...(action === undefined || action.notStarted || action.skipped ? {} : { actionAt: action.at }),
         ...(verification === undefined ? {} : {
-          verification: verification.ok ? "healthy"
-            : verification.observed.some((observation) => !observation.indeterminate) ? "unhealthy" : "indeterminate",
+          verification: {
+            verdict: verification.ok ? "healthy"
+              : decisiveObservation ? "unhealthy" : "indeterminate",
+            source: "supervisor-target-probe",
+            at: decisiveObservation?.at ?? verification.observed.at(-1)?.at ?? verification.at,
+            reference: incident.id,
+          },
         }),
       };
     },

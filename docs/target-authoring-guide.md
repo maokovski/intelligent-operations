@@ -88,7 +88,7 @@
 
 ## 单次业务恢复
 
-在 `businesses` 的某一项中加入 `"write": { "target": "local-app", "when": "app-health" }`。`when` 是该业务中针对 `local-app` 的检查 ID。业务总体和这项检查都明确失败时，才会向 Supervisor 请求一次恢复。目标仍须单独配置 `recovery.allowed` 和具体动作，并通过既有护栏。写目标、显式复查和直接依赖仅使用回环 HTTP/TCP 或本机 launchd 探针。
+在 `businesses` 的某一项中加入 `"write": { "target": "local-app", "when": "app-health" }`。`when` 是该业务中针对 `local-app` 的检查 ID。业务总体和这项检查都明确失败时，才会向 Supervisor 请求一次恢复。目标仍须单独配置 `recovery.allowed` 和具体动作，并通过既有护栏。Supervisor 取得目标锁并确认目标故障后，在启动动作前重新采样，复核上述两项业务条件。写目标、显式复查和直接依赖仅使用回环 HTTP/TCP 或本机 launchd 探针。
 
 ```sh
 node src/cli.ts diagnose --config "$ioa_config" --business app
@@ -96,6 +96,8 @@ node src/cli.ts handle --config "$ioa_config" --business app
 ```
 
 `diagnose` 只执行 Read/Test。`handle --business` 启用该业务声明的单次 Write；`steps` 分开记录动作前后的事实、判定和动作回执，回执含目标事故 ID（可用时）。动作已执行或结果未知时，`verdict` 仅反映动作后的业务证据，`recovery` 汇总目标的独立复查和业务判定。两者均健康才确认恢复，任一明确失败则整体判定为不健康，其余情况为无法判定。Supervisor 的事故结案继续只依据锁内的目标复查。此入口的退出码为 `0`（健康）、`1`（不健康）或 `2`（无法判定、取消或超时）。
+
+如果锁内发现目标已健康或业务触发条件已消失，动作回执记录 `not-started` 和 `no-longer-needed`。业务从 `recheck` 阶段的 Read/Test 得出当前结论。已执行的动作回执提供动作结果时间 `actionAt`。独立复查回执提供探针来源、采样时间和事故引用，Runtime 拒绝早于动作结果的复查证据。
 
 ## 可复制的只读配置
 

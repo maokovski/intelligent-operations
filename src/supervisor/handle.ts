@@ -3,6 +3,7 @@ import { defaultStateDir } from "../incidents/store.ts";
 import { probe } from "../monitor/probe.ts";
 import type {
   ActionExecutor, AlertNotifier, HandlerPolicy, IncidentRecord, ProbeFn, RecoveryHandler, RouterFn, TargetConfig,
+  WriteConfirmation,
 } from "../types.ts";
 import { verifyRecovery } from "../verification/verify.ts";
 import { handleRoutedRecovery, routeAuthorizedRecovery } from "./authorized-execution.ts";
@@ -25,6 +26,7 @@ export type HandleOptions = {
   recoveryHandler?: RecoveryHandler;
   handlers?: Partial<Record<HandlerPolicy, RecoveryHandler>>;
   router?: RouterFn;
+  confirmRecovery?: () => Promise<WriteConfirmation>;
   notifier?: AlertNotifier;
   signal?: AbortSignal;
   now?: () => number;

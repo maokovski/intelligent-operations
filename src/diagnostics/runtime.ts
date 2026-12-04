@@ -32,7 +32,7 @@ type Step = {
   latencyMs?: number;
   verdict?: ProbeVerdict;
   status?: number;
-  phase?: "before-write" | "after-write";
+  phase?: "before-write" | "after-write" | "recheck";
   write?: WriteResult;
 };
 
@@ -41,6 +41,7 @@ type StopReason = "goal-satisfied" | "policy-stopped" | "no-capability" | "no-pr
 export type DiagnosisReport = {
   target: string; verdict: ProbeVerdict; stopReason: StopReason; steps: Step[]; policyReason?: string;
   recovery?: ProbeVerdict;
+  phase?: Step["phase"];
 };
 export type DiagnosisOptions = { signal?: AbortSignal; maxSteps?: number; timeoutMs?: number };
 export type Decision = { id: string; reason: string } | { stop: true; reason?: string };
@@ -75,15 +76,25 @@ export function diagnosisLimits(options: DiagnosisOptions, ceiling = 5) {
 }
 
 function readWriteResult(result: WriteResult): WriteResult {
-  const { action, verification, reason, incidentId, incidentOutcome } = result;
+  const { action, verification, reason, actionAt, incidentId, incidentOutcome } = result;
   if (action !== "not-started" && action !== "completed" && action !== "failed" && action !== "unknown") {
     throw new Error("invalid Write action status");
   }
-  if (verification !== undefined && verification !== "healthy" && verification !== "unhealthy"
-    && verification !== "indeterminate") {
-    throw new Error("invalid Write verification verdict");
+  const receipt = { action, reason, actionAt, incidentId, incidentOutcome };
+  if (verification === undefined) return receipt;
+  const { verdict, at, source, reference } = verification;
+  const verificationTime = typeof at === "string" ? Date.parse(at) : NaN;
+  const actionTime = typeof actionAt === "string" ? Date.parse(actionAt) : NaN;
+  if ((verdict !== "healthy" && verdict !== "unhealthy" && verdict !== "indeterminate")
+    || typeof source !== "string" || source.trim() === "" || !Number.isFinite(verificationTime)
+    || (action !== "not-started" && (!Number.isFinite(actionTime) || verificationTime < actionTime))) {
+    throw new Error("invalid Write verification evidence");
   }
-  return { action, verification, reason, incidentId, incidentOutcome };
+  return { ...receipt, verification: { verdict, at, source, reference } };
+}
+
+function copyWriteResult(write: WriteResult): WriteResult {
+  return { ...write, ...(write.verification ? { verification: { ...write.verification } } : {}) };
 }
 
 export async function runDiagnosis<F extends Fact>(
@@ -122,11 +133,13 @@ export async function runDiagnosis<F extends Fact>(
   const assessments = new Map<string, ProbeVerdict>();
   let verdict: ProbeVerdict = "indeterminate";
   let phaseStart = 0;
+  let phase: Step["phase"] = writes.length === 0 ? undefined : "before-write";
   let write: WriteResult | undefined;
-  const recovery = (): ProbeVerdict => combineVerdicts("all", [write?.verification, verdict]);
+  const recovery = (): ProbeVerdict => combineVerdicts("all", [write?.verification?.verdict, verdict]);
   const report = (stopReason: StopReason): DiagnosisReport => ({
     target: goal.target, verdict, stopReason, steps,
-    ...(phaseStart > 0 ? { recovery: recovery() } : {}),
+    ...(phase === undefined ? {} : { phase }),
+    ...(phase === "after-write" ? { recovery: recovery() } : {}),
   });
 
   const deadline = new AbortController();
@@ -149,9 +162,9 @@ export async function runDiagnosis<F extends Fact>(
       try {
         decision = await awaitDecision(decide, {
           goal: "testIds" in goal ? { ...goal, testIds: [...testIds] } : { ...goal },
-          evidence: currentSteps.map((step) => ({ ...step, ...(step.write ? { write: { ...step.write } } : {}) })),
+          evidence: currentSteps.map((step) => ({ ...step, ...(step.write ? { write: copyWriteResult(step.write) } : {}) })),
           capabilities: descriptions.filter(({ kind }) => kind !== "write" || write === undefined),
-          ...(write === undefined ? {} : { lastWrite: { ...write } }),
+          ...(write === undefined ? {} : { lastWrite: copyWriteResult(write) }),
         }, signal);
       } catch {
         return report(interruption() ?? "no-progress");
@@ -163,7 +176,7 @@ export async function runDiagnosis<F extends Fact>(
         if (decision.stop !== true || (decision.reason !== undefined && typeof decision.reason !== "string")) {
           return report("no-progress");
         }
-        const satisfied = phaseStart > 0 ? recovery() === "healthy" : verdict === "healthy";
+        const satisfied = phase === "after-write" ? recovery() === "healthy" : verdict === "healthy";
         const result = report(satisfied ? "goal-satisfied" : "policy-stopped");
         if (decision.reason) result.policyReason = decision.reason;
         return result;
@@ -174,8 +187,7 @@ export async function runDiagnosis<F extends Fact>(
       if (capability === undefined) return report("no-capability");
       if (steps.length >= maxSteps) return report("step-limit");
       const { id, target, question } = capability;
-      const phase = phaseStart > 0 ? "after-write" as const : "before-write" as const;
-      const step = { id, target, question, reason: decision.reason, ...(writes.length ? { phase } : {}) };
+      const step = { id, target, question, reason: decision.reason, ...(phase === undefined ? {} : { phase }) };
 
       if (capability.kind === "write") {
         if (Object.keys(decision).some((key) => key !== "id" && key !== "reason") || write !== undefined
@@ -193,7 +205,8 @@ export async function runDiagnosis<F extends Fact>(
         }
         const trigger = currentSteps.find(({ id }) => id === capability.requires);
         steps.push({ ...step, outcome, evidenceId: trigger?.evidenceId, write });
-        if (write.action !== "not-started") {
+        if (write.action !== "not-started" || write.reason === "no-longer-needed") {
+          phase = write.action === "not-started" ? "recheck" : "after-write";
           phaseStart = steps.length;
           facts.clear();
           assessments.clear();

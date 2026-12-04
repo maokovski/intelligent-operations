@@ -156,7 +156,8 @@ test("runtime gates Write on evidence and never dispatches again within the run"
     kind: "write", id: "change", question: "Change?", target: assess.target, requires: assess.id,
     async run() {
       dispatches++;
-      return { action: "completed", verification: "healthy" };
+      const at = new Date().toISOString();
+      return { action: "completed", actionAt: at, verification: { verdict: "healthy", source: "fixture", at } };
     },
   };
   const choose = (id: string) => ({ id, reason: "test" });

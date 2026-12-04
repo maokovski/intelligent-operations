@@ -1,17 +1,17 @@
 import { validateBusinessProbeScope } from "../config.ts";
-import type { BusinessConfig, TargetConfig } from "../types.ts";
+import type { BusinessConfig, TargetConfig, WriteConfirmation } from "../types.ts";
 import { combineVerdicts } from "../verdict.ts";
 import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
 import type { DiagnosticFact, LaunchdOptions } from "./probes.ts";
 import { diagnosisLimits, runDiagnosis } from "./runtime.ts";
 import type { BoundRead, BoundWrite, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
 
-const decideBusiness: Decide = ({ goal, evidence, capabilities }) => {
+const decideBusiness = (requiredTest?: string): Decide => ({ goal, evidence, capabilities }) => {
   if (!("testIds" in goal)) return { stop: true };
   const completed = new Map(evidence.filter(({ outcome }) => outcome === "completed").map((step) => [step.id, step]));
   const verdict = combineVerdicts(goal.mode, goal.testIds.map((id) => completed.get(id)?.verdict));
   const write = capabilities.find(({ kind }) => kind === "write");
-  const triggerId = write?.kind === "write" ? write.requires : undefined;
+  const triggerId = write?.kind === "write" ? write.requires : requiredTest;
   const trigger = triggerId === undefined ? undefined : completed.get(triggerId);
   if (verdict === "unhealthy" && write !== undefined && trigger?.verdict === "unhealthy") {
     return { id: write.id, reason: "business-and-write-condition-failed" };
@@ -32,13 +32,16 @@ const decideBusiness: Decide = ({ goal, evidence, capabilities }) => {
 
 type BusinessOptions = DiagnosisOptions & { launchd?: LaunchdOptions };
 // Binding only constructs a capability. Side effects belong in the capability's run method.
-type BindBusinessWrite = (target: TargetConfig, requires: string, targets: readonly TargetConfig[]) => BoundWrite;
+type BindBusinessWrite = (
+  target: TargetConfig, requires: string, targets: readonly TargetConfig[],
+  confirm: (signal: AbortSignal) => Promise<WriteConfirmation>,
+) => BoundWrite;
 
 async function runBusiness(
   business: BusinessConfig, targets: readonly TargetConfig[],
-  options: BusinessOptions, write?: BoundWrite,
+  options: BusinessOptions, bindWrite?: BindBusinessWrite,
 ) {
-  diagnosisLimits(options, write === undefined ? 2 * business.checks.length : 4 * business.checks.length + 1);
+  diagnosisLimits(options, bindWrite === undefined ? 2 * business.checks.length : 4 * business.checks.length + 1);
   const checks = [...business.checks].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const httpHealthTargets = new Set(checks.filter(({ test }) => test === "http-health").map(({ target }) => target));
   const readings = new Map<string, BoundRead<DiagnosticFact>>();
@@ -56,13 +59,30 @@ async function runBusiness(
   });
 
   const goal = { target: business.name, mode: business.mode, testIds: checks.map(({ id }) => id) };
+  const readsAndTests = [...readings.values(), ...tests];
+  let write: BoundWrite | undefined;
+  if (bindWrite !== undefined) {
+    const binding = business.write;
+    const target = targets.find(({ name }) => name === binding?.target);
+    if (binding === undefined || target === undefined) throw new Error("business has no registered Write binding");
+    write = bindWrite(target, binding.when, targets, async (signal) => {
+      const confirmation = await runDiagnosis(goal, readsAndTests, decideBusiness(binding.when), { signal });
+      if (signal.aborted) return "indeterminate";
+      const trigger = confirmation.steps.find(({ id }) => id === binding.when)?.verdict;
+      if (confirmation.verdict === "healthy" || trigger === "healthy") return "not-needed";
+      return confirmation.verdict === "unhealthy" && trigger === "unhealthy" ? "required" : "indeterminate";
+    });
+    if (write.kind !== "write" || write.target !== binding.target || write.requires !== binding.when) {
+      throw new Error("Write capability does not match the business binding");
+    }
+  }
   const proxyEnabled = [...readings.values()].some(({ evidenceKind }) => evidenceKind === "http") && envProxyEnabled();
   const blocked = options.signal?.aborted ? "cancelled" : proxyEnabled ? "proxy-enabled" : undefined;
   const report: Omit<DiagnosisReport, "stopReason"> & { stopReason: DiagnosisReport["stopReason"] | "proxy-enabled" } = blocked === undefined
-    ? await runDiagnosis(goal, [...readings.values(), ...tests, ...(write === undefined ? [] : [write])], decideBusiness, options)
+    ? await runDiagnosis(goal, [...readsAndTests, ...(write === undefined ? [] : [write])], decideBusiness(), options)
     : { target: goal.target, verdict: "indeterminate" as const, stopReason: blocked, steps: [] };
   const results = new Map(report.steps.filter(({ verdict, phase }) => verdict !== undefined &&
-    (report.recovery === undefined || phase === "after-write")).map((step) => [step.id, step]));
+    phase === report.phase).map((step) => [step.id, step]));
   return {
     ...report,
     mode: business.mode,
@@ -79,15 +99,8 @@ export function diagnoseBusiness(business: BusinessConfig, targets: readonly Tar
 }
 
 /** The caller selects the trusted adapter. The business declaration limits its target and trigger. */
-export async function handleBusiness(
+export function handleBusiness(
   business: BusinessConfig, targets: readonly TargetConfig[], bindWrite: BindBusinessWrite, options: BusinessOptions = {},
 ) {
-  const binding = business.write;
-  const target = targets.find(({ name }) => name === binding?.target);
-  if (binding === undefined || target === undefined) throw new Error("business has no registered Write binding");
-  const write = bindWrite(target, binding.when, targets);
-  if (write.kind !== "write" || write.target !== binding.target || write.requires !== binding.when) {
-    throw new Error("Write capability does not match the business binding");
-  }
-  return runBusiness(business, targets, options, write);
+  return runBusiness(business, targets, options, bindWrite);
 }

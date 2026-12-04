@@ -193,10 +193,13 @@ export type BusinessConfig = {
 
 export type ProbeVerdict = "healthy" | "unhealthy" | "indeterminate";
 
+export type WriteConfirmation = "required" | "not-needed" | "indeterminate";
+
 export type WriteResult = {
   action: "not-started" | "completed" | "failed" | "unknown";
-  reason?: "out-of-scope";
-  verification?: ProbeVerdict;
+  reason?: "out-of-scope" | "no-longer-needed";
+  actionAt?: string;
+  verification?: { verdict: ProbeVerdict; source: string; at: string; reference?: string };
   incidentId?: string;
   incidentOutcome?: IncidentOutcome;
 };
@@ -327,6 +330,7 @@ export type IncidentRecord = {
       probe: ProbeEvent;
     };
     classification?: ClassificationEvidence;
+    recoveryConfirmation?: WriteConfirmation;
     route?: RouteDecision;
     handler?: string;
     action?: ActionEvent;

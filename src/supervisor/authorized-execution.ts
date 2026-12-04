@@ -177,6 +177,19 @@ export async function handleRoutedRecovery(
     });
   }
 
+  if (options.confirmRecovery !== undefined) {
+    // The target lock is held. Check the caller's prerequisites before reserving an attempt.
+    const confirmation = await options.confirmRecovery().catch(() => "indeterminate" as const);
+    record.evidence.recoveryConfirmation = options.signal?.aborted ? "indeterminate" : confirmation;
+    if (record.evidence.recoveryConfirmation !== "required") {
+      record.outcome = "stopped";
+      record.evidence.reason = confirmation === "not-needed" && !options.signal?.aborted
+        ? "recovery is no longer needed by the caller"
+        : "recovery prerequisites could not be confirmed";
+      return await finish({ ...classification.nextState, lifecycle: "suspected", openIncidentId, lastOutcome: "stopped" });
+    }
+  }
+
   const baseExecutor = options.executor ?? defaultActionExecutor;
   record.evidence.handler = recoveryHandler.name;
 
