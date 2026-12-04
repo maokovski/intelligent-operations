@@ -1,92 +1,188 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/hero.jpg" alt="Intelligent Operations — Offline-first operations for personal computing" width="100%">
+</p>
+
 # Intelligent Operations
 
-**面向个人计算环境的离线优先运维服务。**
+**面向个人计算环境的事件驱动、离线优先运维基础设施。**
 
 *Event-driven, offline-first operations for personal computing.*
 
-个人工作站上的服务可能仍在运行，却已经无法正常响应。Intelligent Operations（IOA）定期检查服务是否健康，确认异常后按预设策略处置，再用独立探针判断服务是否恢复。故障无法自动处理时，系统在本地保留处置记录和待处理告警，方便之后排查。
+**实验预览版**。面向个人使用与评估，关键生产场景超出本版支持范围。
 
-## 工作方式
+个人工作站上的服务可能仍在运行，却已经无法正常响应；而真实运维既包含可固化的周期巡检与受控重启，也包含需要结合多个判据按证据取证的业务诊断。Intelligent Operations（IOA）以轻量、零运行时依赖的本地程序把这两类工作纳入同一套可信边界：一方面持续探测服务健康并在护栏内执行预授权的确定性恢复，另一方面通过声明式业务判据与静态登记的 `Read / Test / Write` 能力目录动态组合诊断与单次受监督处置，并为未来按需接入本地小模型保留统一的校验与写保护机制。无法自动处理的故障会在本地保留事故台账与离线告警出箱，供后续排查或人工介入。
 
-- **先确认故障，再采取动作。** 连续失败达到阈值才进入恢复流程。冷却期、重试预算和单目标互斥限制重复或并发处置。
-- **优先使用确定性恢复。** 已知故障由事先配置并授权的动作处理。恢复动作的执行结果进入记录，服务是否恢复由独立的健康探测判定。
-- **离线保留处置证据。** 巡检、预授权恢复、事故记录和告警出箱都可以在本机运行。需要升级的告警先写入出箱，供后续处理。
+---
 
-```mermaid
-flowchart TB
-    P["周期性健康探测"] --> G["异常确认与恢复护栏"]
-    G --> S["按策略处置"]
-    S -->|"确定性恢复"| E["执行预授权动作"]
-    E --> V["独立健康复查"]
-    S -->|"观察或升级"| R["处置结果"]
-    V --> R
-    R --> J["事故记录"]
-    R -->|"符合告警策略"| A["离线告警出箱"]
-    S -.-> M["本地模型诊断与规划<br/>后续研究"]
-    M -.-> E
+## 设计理念
 
-    classDef monitoring fill:#dbeafe,stroke:#2563eb,color:#172554
-    classDef recovery fill:#dcfce7,stroke:#15803d,color:#14532d
-    classDef pending fill:#fef3c7,stroke:#b45309,color:#78350f,stroke-dasharray:5 4
-    classDef recording fill:#e2e8f0,stroke:#64748b,color:#0f172a
-    class P,G,S monitoring
-    class E,V recovery
-    class R,J,A recording
-    class M pending
-```
+传统轻量 Watchdog 通常把「探测 → 重启」写死在脚本里；当业务健康需要跨多个目标、多项判据综合判断，或未来需要引入本地模型协助排障时，规则与权限边界往往难以维持。IOA 将关注点拆分为四层，使业务声明、决策逻辑、能力执行与写入护栏各自独立：
 
-## 本地模型的角色
+- **业务目标与判据**：配置声明受监控目标、业务组合判据（当前支持平坦的 `all` / `any`）与允许使用的能力范围，无需为单一业务编写专用诊断模块。
+- **Logic · 动态决策**：围绕本次目标与当前证据，在运行时决定下一步（继续 `Read`、复用事实做 `Test`、满足条件时申请 `Write` 或直接停止）。当前由确定性规则实现；后续研究方向是让本地小模型作为同一层的按需推理器参与复杂故障诊断与候选规划，而非替代常规巡检。
+- **Runtime · 可信执行（`Read / Test / Write`）**：所有可用能力在静态工具目录中登记。Runtime 在调度前独立校验步骤合法性、目标绑定、证据关联与步数/时间预算；同一目标采集的 `Read` 事实可在多个 `Test` 间复用。
+- **Supervisor · 目标处置与写入安全边界**：所有周期目标处置与授权写入统一收口到 Supervisor，由其执行故障确认、依赖抑制、维护挂牌、单目标互斥锁、冷却与重试预算、未知动作跨轮写保护及受控执行（`shell: false`）。
 
-有些故障需要结合现场证据判断原因，并临时组合诊断步骤。IOA 的后续研究方向是让本地小模型按需参与这类事件的诊断和规划，验证它能否降低传统规则难以覆盖的处置成本。常规巡检由程序执行，执行权限由模型之外的执行层控制，恢复仍由独立探针判定。
+> **当前边界**：主线已实现确定性 Logic、平坦 `all` / `any` 业务组合、静态工具目录及单机单目标受监督 Write；本地小模型推理仍处于隔离实验与后续研究阶段，本仓库不宣称已实现通用智能运维。
+
+## 能力与组合
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="可组合运维工具的概念插画，Read、Test 与受监督的 Write 模块通过导轨连接" width="100%">
+</p>
+
+> 图中的三种模块代表可组合的运维工具。`Read` 采集事实，`Test` 按判据评估证据，`Write` 经 Supervisor 授权后执行变更。Logic 根据业务判据和本轮证据选择需要的工具。`diagnose` 只使用 Read 和 Test。`handle --business` 满足条件时可申请一次 Write，随后独立复查目标并重新评估业务判据。目标巡检及处置流程见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)。
+
+## 核心能力与边界
+
+- **多维健康观测**：支持 `http`（含可选 `jsonEquals` 业务字段断言）、`tcp`、`launchd`、`interface`、`dns`、受限 `command` 及 `composite`（`all` / `any`）组合探针；支持 `dependsOn` 依赖抑制，明确区分健康、异常与证据不足（`indeterminate`）。
+- **受控恢复与结案核验**：连续失败达到阈值后由 Supervisor 执行冷却期、重试预算、单目标互斥锁、维护挂牌（`pause` / `resume`）及动作结果未知时的跨轮写保护；预授权动作通过 `shell: false` 与固定参数数组执行，不以进程退出码替代健康结论。目标事故既可依据恢复动作后的独立探针复查结案，也可因后续巡检观测到目标自行/外部恢复而结案（若另配 `verification.probe`，还须通过该复查）；单次业务恢复则须同时满足动作后的目标独立复查通过与重新评估后的业务总体判据通过。
+- **只读诊断与单次业务处置**：基于静态登记的 `Read / Test / Write` 工具目录，支持单目标与声明式业务只读诊断（`diagnose`）及受监督的单次业务恢复（`handle --business`）。人类与 Agent 共用同一 CLI、能力范围与授权边界。
+- **离线台账与轻量常驻**：基于 Node.js ≥ 24，运行时零第三方依赖。巡检、确定性恢复、JSONL 事故记录与离线告警出箱（`alerts/outbox.json`）均可完全在本机运行，当前首发支持 macOS `launchd` 常驻部署。
 
 ## 快速开始
 
-需要 Node.js 24 或更新版本。源码可直接用 `node src/cli.ts` 运行。当前可监控 HTTP 健康端点，并通过预授权的重启动作恢复服务。示例配置默认关闭自动恢复。
+环境要求：**Node.js 24 或更新版本**（运行时零第三方依赖）。安装后使用 `ioa` 命令；若仅克隆仓库源码试跑，可将下文示例中的 `ioa` 替换为 `node src/cli.ts`。
 
-### 安装命令行入口
+### 1. 安装与验证
 
-在仓库根目录运行 `npm install` 安装开发依赖。开发时可用 `npm run build` 和 `npm link` 将当前 checkout 链接到 npm 全局前缀。源码有变动时重新构建。
+**源码开发链接**（在仓库根目录执行，源码变动后重新运行 `npm run build`）：
 
-对其他机器分发时，运行 `npm pack` 构建 JavaScript 并生成 tarball，再用 `npm install -g ./intelligent-operations-0.1.0.tgz` 安装。使用较新版本的 tarball 执行同一安装命令即可升级。包中的 `ioa` 无第三方运行时依赖。请确保 npm 全局命令目录在 PATH 中，并运行 `ioa --version` 和 `ioa status --help` 验证。
+```sh
+npm install
+npm run build
+npm link
+```
 
-`npm uninstall -g intelligent-operations` 移除全局命令。常驻巡检由独立部署快照运行。服务管理和配置选择见[停止或移除常驻巡检](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md#停止或移除常驻巡检)和 [CLI 交互设计](https://github.com/maokovski/intelligent-operations/blob/main/docs/cli-design.md)。
+**跨机器打包安装**。在构建机器的仓库根目录安装开发依赖，再打包。目标机器可用该 tarball 离线安装或升级。
 
-### 查询状态与能力
+```sh
+npm ci --include=dev
+npm pack
+npm install -g ./intelligent-operations-0.1.0.tgz
+```
 
-用 `ioa list` 查目标、业务及 Watch 覆盖范围，用 `ioa tools` 查只读目录，用 `ioa incidents --human --limit 20` 阅读一批事故记录的摘要。终端默认显示摘要。Agent 可显式运行 `ioa list --json`、`ioa tools --json`、`ioa status --json` 和 `ioa incidents --json`，取得结构化结果。执行已有恢复操作时用 `ioa handle --target <name>` 或 `ioa handle --business <name>`，由 Supervisor 校验授权。
+确保 npm 全局命令目录在 `PATH` 中，运行以下命令验证：
 
-### 隔离试运行
+```sh
+ioa --version
+ioa --help
+```
 
-在仓库根目录启动测试 HTTP 服务：
+如需卸载全局命令，运行 `npm uninstall -g intelligent-operations`。卸载只移除命令行软件，已部署的常驻巡检快照、配置与事故记录独立管理，详见[停止或移除常驻巡检](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md#停止或移除常驻巡检)。
+
+### 2. 隔离试运行：单目标巡检
+
+示例配置 [`config/targets.example.json`](./config/targets.example.json) 默认关闭自动恢复，适合在隔离状态目录中快速体验。
+
+在一个终端启动测试 HTTP 服务：
 
 ```sh
 node tests/fixtures/service.mjs 18080
 ```
 
-另开终端，在仓库根目录探测示例目标并启动巡检：
+另开终端，在仓库根目录校验配置、单次探测并启动巡检：
 
 ```sh
 export IOA_STATE_DIR="$(mktemp -d)"
-node src/cli.ts probe --config config/targets.example.json --target demo-http
-node src/cli.ts watch --config config/targets.example.json
+ioa validate --config config/targets.example.json
+ioa probe --config config/targets.example.json --target demo-http
+ioa watch --config config/targets.example.json
 ```
 
-按 Ctrl+C 退出巡检，在测试服务终端按 Ctrl+C 停止服务。运行 `node src/cli.ts --help` 查看单次处置、状态查询和事故记录等命令。macOS 常驻部署可参考 [LaunchAgent 模板](./deploy/com.intelligent-operations.watch.plist.example)。
+按 `Ctrl+C` 退出巡检（若要继续运行下面的业务诊断示例，可先保留测试 HTTP 服务）。
 
-探针无法取得可靠证据时返回 `ok: false, indeterminate: true`。守护进程保留原有故障计数和保护状态，等待下一次可判定的证据。HTTP 状态码不符、连接被拒绝、HTTP/TCP 超过可用性时限仍可证明相应健康条件未满足。命令探针只在有界输出内判断匹配，原始输出不进入事故记录。
+### 3. 声明式业务诊断示例
 
-`watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态。用 `status` 查看最近一次常规健康观测及其有效性，恢复复查和历史处置结果各自展示。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
+保持上述测试服务在 `127.0.0.1:18080` 运行，在仓库外生成一份包含多目标与平坦 `all` 业务判据的配置：
 
-使用与守护进程相同的 `IOA_STATE_DIR` 运行 `ioa status --runtime` 可查看实际巡检的目标和启动配置。运行 `ioa status` 可查询唯一活跃配置下目标的持久化状态，也可用 `ioa status --config <path>` 按目标名查询指定的磁盘配置。终端中的 `status` 默认显示摘要，自动化脚本可用 `--json` 固定输出格式。使用绝对路径设置 `IOA_STATE_DIR` 可以在不同工作目录中查询同一运行态。
+```sh
+export IOA_STATE_DIR="${IOA_STATE_DIR:-$(mktemp -d)}"
+business_config="$IOA_STATE_DIR/business.json"
+cat <<'EOF' > "$business_config"
+{
+  "targets": [
+    {
+      "name": "app-port",
+      "probe": { "kind": "tcp", "host": "127.0.0.1", "port": 18080 },
+      "policy": { "handler": "observe" }
+    },
+    {
+      "name": "app-http",
+      "probe": { "kind": "http", "url": "http://127.0.0.1:18080/health", "expectedStatus": 200 },
+      "policy": { "handler": "observe" }
+    }
+  ],
+  "businesses": [
+    {
+      "name": "application-health",
+      "mode": "all",
+      "checks": [
+        { "id": "port-open", "target": "app-port", "test": "tcp-connect" },
+        { "id": "http-responded", "target": "app-http", "test": "http-response" },
+        { "id": "http-ok", "target": "app-http", "test": "http-health" }
+      ]
+    }
+  ]
+}
+EOF
+```
 
-`status --config <path>` 的 `stateStatus` 区分状态可读（`available`）、文件缺失（`missing`）、内容损坏（`corrupt`）和读取失败（`unreadable`）。损坏或读取失败的目标显示未知的生命周期、失败计数和维护状态，其余目标照常展示。
+查看已登记的 `Read / Test / Write` 工具目录、列出配置中的目标与业务，并执行一次只读业务诊断：
 
-同一输出中的 `lockStatus` 是查询时的只读快照。其值包括未持锁（`unlocked`）、当前 PID 存活（`held`）、所有者已退出且可尝试回收（`orphaned`）、正在回收（`reaping`）、回收被协调文件阻塞（`reap_blocked`）、所有者记录损坏（`corrupt`）、权限不足（`permission_denied`）、读取失败（`unreadable`）和无法确认进程状态（`owner_unknown`）。持续阻塞时可用 `status --config <path> -t <name>` 排查。常规 `watch` 遇到目标锁占用会跳过本轮，避免每轮写入重复的事故和默认输出。`watch --all-records` 仍会输出每轮结果，手动 `handle` 也会保留本次结果。
+```sh
+ioa tools --human
+ioa list --human --config "$business_config"
+ioa diagnose --human --config "$business_config" --business application-health
+```
+
+运行时 `app-http` 仅采集一次 `http-read`，同一份事实会复用于 `http-health` 与 `http-response` 两项判据；若停止测试服务后重新运行，`all` 模式会在首个明确失败的判据处短路结束（退出码 `1`），且全程只读、不触发恢复动作。脚本或 Agent 可将 `--human` 改为 `--json` 获取含 `evidenceId` 的结构化步骤报告；完成后按 `Ctrl+C` 停止测试服务。
+
+### 4. macOS 常驻部署
+
+在目标 Mac 上准备好仓库外的监控配置文件。部署前先将 `IOA_STATE_DIR` 设为长期使用的绝对路径，覆盖隔离试运行的临时目录。更新已有部署时，沿用该部署的状态目录。
+
+`deploy` 根据随包提供的模板生成快照并安装用户级 LaunchAgent。[LaunchAgent 模板](./deploy/com.intelligent-operations.watch.plist.example)
+
+```sh
+export IOA_STATE_DIR="$HOME/.intelligent-operations"
+ioa_config="$HOME/.intelligent-operations/targets.json"  # 替换为仓库外的实际配置文件路径
+ioa deploy --config "$ioa_config" --probe
+ioa status --runtime
+```
+
+首次部署、滚动更新、回退与卸载步骤见[安装或更新 macOS 常驻巡检](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md#安装或更新-macos-常驻巡检)。
+
+## 常用命令
+
+| 命令 | 用途 |
+| --- | --- |
+| `ioa validate` | 校验目标与业务配置，可附加 `--probe` 执行只读预检 |
+| `ioa list` | 列出已配置的目标、业务及当前 Watch 覆盖范围（非交互模式请显式加 `--human` 或 `--json`） |
+| `ioa tools` | 查看静态登记的 Read、Test、Write 能力目录 |
+| `ioa probe` | 对单个目标执行一次只读健康探测 |
+| `ioa diagnose` | 对单个目标或声明式业务执行有界只读诊断（全程不触发写入） |
+| `ioa handle` | 对单个目标或业务执行一次受 Supervisor 监督的处置周期 |
+| `ioa watch` | 启动周期健康巡检直到收到 `SIGINT` / `SIGTERM` |
+| `ioa deploy` | 从候选配置安装或更新 macOS Watch 常驻服务 |
+| `ioa status` | 查看目标持久化健康与控制状态，或通过 `--runtime` 查看巡检进程状态 |
+| `ioa pause` / `resume` | 为单个目标设置带 TTL 的维护挂牌或解除维护暂停 |
+| `ioa incidents` | 按时间倒序查阅事故台账（终端模式自动折叠相邻同源观测） |
+
+- **人类与 Agent 共用入口**：终端默认展示人类可读摘要；脚本与 Agent 应显式传入 `--json`（或在管道中显式传入 `--human`），因为非交互默认模式会保留旧版 stdout 契约（例如 `ioa list` 默认仅输出目标 TSV，不展示业务与 Watch 覆盖范围）。配置自动发现、输出契约、退出码与健康观测状态语义见 [CLI 交互设计](https://github.com/maokovski/intelligent-operations/blob/main/docs/cli-design.md)。
+- **巡检日志与状态目录**：`watch` 默认仅在首次健康、状态跃迁及异常时输出记录（加 `--all-records` 可恢复逐轮输出）。建议使用绝对路径设置 `IOA_STATE_DIR`（默认 `~/.intelligent-operations`），以便在不同工作目录查询同一运行态。
 
 ## 文档
 
-- [配置监控目标](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md)
-- [架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)
-- [持续监控与分级处置的需求规格](https://github.com/maokovski/intelligent-operations/blob/main/docs/requirements-daemon-monitoring-and-tiered-remediation.md)
+- [架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md) — 系统定位、四层能力边界、设计不变量与验收底线
+- [目标配置指南](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md) — 探针选型、独立复查、业务诊断与 macOS 常驻部署
+- [CLI 交互设计](https://github.com/maokovski/intelligent-operations/blob/main/docs/cli-design.md) — 配置发现、Human / JSON 输出契约、退出码与状态语义
+- [受控恢复执行器](https://github.com/maokovski/intelligent-operations/blob/main/docs/recovery-executor.md) — 预授权执行、进程组清理与未知结果止损规则
+- [人工接管与维护挂牌](https://github.com/maokovski/intelligent-operations/blob/main/docs/human-takeover.md) — `pause` / `resume` 行为、目标锁与告警出箱
+- [需求规格](https://github.com/maokovski/intelligent-operations/blob/main/docs/requirements-daemon-monitoring-and-tiered-remediation.md) — 守护进程持续监控与分级处置需求追踪
+- [C0 本地模型隔离实测](https://github.com/maokovski/intelligent-operations/blob/main/docs/phase2-pilot.md) · [B3.2 业务组合专项验证](https://github.com/maokovski/intelligent-operations/blob/main/docs/b3-composition-verification.md) — 实验参数、结果与验证证据
+- [开发与协作规范](https://github.com/maokovski/intelligent-operations/blob/main/AGENTS.md) — 工程原则、Git 流程与项目红线
+
+---
 
 [MIT 许可证](./LICENSE) · © 2026 Yiping Mao
