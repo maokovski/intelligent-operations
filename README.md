@@ -43,6 +43,8 @@ flowchart TB
 
 需要 Node.js 24 或更新版本。CLI 直接运行 TypeScript，无需构建或安装运行时依赖。当前可监控 HTTP 健康端点，并通过预授权的重启动作恢复服务。示例配置默认关闭自动恢复。
 
+可在仓库根目录运行 `npm link --ignore-scripts --omit=dev`，将当前 checkout 的 `ioa` 入口安装到 npm 全局前缀。将 `$(npm prefix -g)/bin` 加入 PATH，即可从任意工作目录运行 `ioa --version` 和 `ioa status --help`。用 `npm unlink -g intelligent-operations` 卸载入口。使用 `node src/cli.ts` 的调用方式仍然有效。参见 [配置选择与退出状态](./docs/cli-design.md)。
+
 在仓库根目录启动测试 HTTP 服务：
 
 ```sh
@@ -63,7 +65,7 @@ node src/cli.ts watch --config config/targets.example.json
 
 `watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态，可通过 `status` 查看最后探测时间。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
 
-查询实际正在巡检的目标时，使用与守护进程相同的 `IOA_STATE_DIR` 运行 `node src/cli.ts status --runtime`。输出包含启动时加载的绝对配置路径、启动及最近心跳时间、实际巡检的目标与恢复授权。状态为 `running`、`stopped` 或 `unknown`。它反映巡检进程状态，单个目标的健康证据见 `status --config <path>`。后者显示本次读取的磁盘配置并按目标名关联状态，适合检查待部署配置。
+使用与守护进程相同的 `IOA_STATE_DIR` 运行 `ioa status --runtime` 可查看实际巡检的目标和启动配置。运行 `ioa status` 可查询唯一活跃配置下目标的持久化状态，也可用 `ioa status --config <path>` 按目标名查询指定的磁盘配置。终端中的 `status` 默认显示摘要，自动化脚本可用 `--json` 固定输出格式。使用绝对路径设置 `IOA_STATE_DIR` 可以在不同工作目录中查询同一运行态。
 
 `status --config <path>` 的 `stateStatus` 区分状态可读（`available`）、文件缺失（`missing`）、内容损坏（`corrupt`）和读取失败（`unreadable`）。损坏或读取失败的目标显示未知的生命周期、失败计数和维护状态，其余目标照常展示。
 

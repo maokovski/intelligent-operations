@@ -21,6 +21,7 @@ type WatchTarget = {
 
 type WatchSnapshot = {
   configPath: string;
+  configDigest?: string;
   pid: number;
   processStartedAt: string | null;
   startedAt: string;
@@ -64,6 +65,7 @@ export async function startWatchRuntime(
   configPath: string,
   targets: TargetConfig[],
   onError: (error: unknown) => void,
+  configDigest?: string,
 ): Promise<() => Promise<void>> {
   const directory = join(stateDir, "watch");
   const activePath = join(directory, `${process.pid}.json`);
@@ -71,6 +73,7 @@ export async function startWatchRuntime(
   // Store selected startup settings only. Probe URLs and action argv can contain credentials.
   const snapshot: WatchSnapshot = {
     configPath: resolve(configPath),
+    configDigest,
     pid: process.pid,
     processStartedAt: await readProcessStart(process.pid),
     startedAt,
@@ -116,10 +119,11 @@ function isTimestamp(value: unknown): value is string {
 }
 
 function parseSnapshot(raw: string): WatchSnapshot {
-  const { configPath, pid, processStartedAt, startedAt, lastHeartbeatAt, stoppedAt, targets } =
+  const { configPath, configDigest, pid, processStartedAt, startedAt, lastHeartbeatAt, stoppedAt, targets } =
     record(JSON.parse(raw) as unknown);
   if (
     typeof configPath !== "string" || !isAbsolute(configPath) ||
+    (configDigest !== undefined && (typeof configDigest !== "string" || !/^[a-f0-9]{64}$/.test(configDigest))) ||
     typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1 || pid > 2_147_483_647 ||
     (processStartedAt !== null && typeof processStartedAt !== "string") ||
     !isTimestamp(startedAt) || !isTimestamp(lastHeartbeatAt) ||
@@ -128,7 +132,7 @@ function parseSnapshot(raw: string): WatchSnapshot {
     throw new Error("invalid watch snapshot");
   }
   return {
-    configPath, pid, processStartedAt, startedAt, lastHeartbeatAt, stoppedAt,
+    configPath, configDigest, pid, processStartedAt, startedAt, lastHeartbeatAt, stoppedAt,
     targets: targets.map((value: unknown) => {
       const { target, probeKind, intervalMs, handler, authorized } = record(value);
       if (typeof target !== "string" || typeof probeKind !== "string" ||
@@ -157,10 +161,10 @@ async function snapshotStatus(snapshot: WatchSnapshot): Promise<WatchStatus> {
   return age >= 0 && age <= MAX_HEARTBEAT_AGE_MS ? "running" : "unknown";
 }
 
-export async function readWatchRuntime(stateDir: string) {
+export async function inspectWatchRuntime(stateDir: string) {
   const directory = join(stateDir, "watch");
   let files: string[];
-  const watchers: Array<Omit<WatchSnapshot, "processStartedAt"> & { status: WatchStatus }> = [];
+  const watchers: Array<WatchSnapshot & { status: WatchStatus }> = [];
   let unreadableSnapshots = 0;
   try {
     files = await readdir(directory);
@@ -171,9 +175,10 @@ export async function readWatchRuntime(stateDir: string) {
     if (file !== STOPPED_FILE && !/^[1-9]\d*\.json$/.test(file)) continue;
     try {
       const snapshot = parseSnapshot(await readFile(join(directory, file), "utf8"));
+      if (file !== STOPPED_FILE && file !== `${snapshot.pid}.json`) throw new Error("watch PID does not match snapshot name");
+      if (file === STOPPED_FILE && snapshot.stoppedAt === undefined) throw new Error("watch stop time is missing");
       const status = await snapshotStatus(snapshot);
-      const { processStartedAt: _identity, ...summary } = snapshot;
-      watchers.push({ ...summary, status });
+      watchers.push({ ...snapshot, status });
     } catch (error) {
       if (errorCode(error) !== "ENOENT") unreadableSnapshots += 1;
     }
@@ -185,4 +190,12 @@ export async function readWatchRuntime(stateDir: string) {
     ? "running"
     : active.length > 0 || unreadableSnapshots > 0 || watchers.length === 0 ? "unknown" : "stopped";
   return { status, watchers: active.length > 0 ? active : watchers.slice(0, 1), unreadableSnapshots };
+}
+
+export async function readWatchRuntime(stateDir: string) {
+  const runtime = await inspectWatchRuntime(stateDir);
+  return {
+    ...runtime,
+    watchers: runtime.watchers.map(({ processStartedAt: _identity, configDigest: _digest, ...summary }) => summary),
+  };
 }

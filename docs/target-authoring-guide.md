@@ -233,7 +233,7 @@ node src/cli.ts status --runtime
 
 强制中断后，如有残留锁，先用锁中的 PID、时间和当前 LaunchAgent 状态核对是否还有部署在运行。锁路径为 `~/Library/LaunchAgents/com.intelligent-operations.watch.plist.deploy.lock`，同目录的暂存文件匹配 `com.intelligent-operations.watch.plist.<uuid>.tmp`。
 
-`status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。查询线上部署时，可以从 `status --runtime` 取得服务实际加载的配置路径，再用该路径查询健康状态。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
+`status --config <path>` 用这次读取的磁盘配置列出目标，并按目标名称关联该状态目录中的巡检记录。查询线上部署时，`status` 可自动选择唯一可确认的活跃配置，`status --runtime` 显示巡检进程及其启动配置。准备预授权恢复时，参阅[受控恢复执行器](recovery-executor.md)。
 
 ## 读、测、写单元样板
 

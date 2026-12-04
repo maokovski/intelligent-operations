@@ -81,7 +81,8 @@ async function fixture(t: TestContext, cliDeadlineMs = 7000) {
   function launch(command: string, ...args: string[]) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       !/^(https?_proxy|all_proxy|node_use_env_proxy|node_options)$/i.test(key)));
-    const child = spawn(process.execPath, [cli, command, "--config", config, ...args], {
+    const configArgs = command === "incidents" ? [] : ["--config", config];
+    const child = spawn(process.execPath, [cli, command, ...configArgs, ...args], {
       env: { ...env, IOA_STATE_DIR: dir }, stdio: ["ignore", "pipe", "pipe"],
     });
     children.add(child);

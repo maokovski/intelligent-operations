@@ -29,6 +29,10 @@ const sourceDir = fileURLToPath(new URL("../", import.meta.url));
 const manifestSource = fileURLToPath(new URL("../../package.json", import.meta.url));
 const deployTemplates = fileURLToPath(new URL("../../deploy/", import.meta.url));
 
+export function deploymentLockPath(stateDir: string): string {
+  return join(stateDir, "watch", "deployment.lock");
+}
+
 async function waitForConfig(stateDir: string, configPath: string, timeoutMs: number, signal?: AbortSignal) {
   const deadline = performance.now() + timeoutMs;
   do {
@@ -94,6 +98,8 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
   let retainGeneration = false;
   let operationFailed = false;
   const stagedManifest = service.manifestPath + `.${randomUUID()}.tmp`;
+  const stateLockPath = deploymentLockPath(stateDir);
+  let stateLock: Awaited<ReturnType<typeof open>> | undefined;
   try {
     await lock.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n");
     const previous = await readPriorManifest(service.manifestPath);
@@ -103,6 +109,12 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
     }
     if (wasLoaded) await service.checkReplacement?.(candidate);
 
+    // Announce the transition in the same state directory that CLI discovery inspects.
+    await mkdir(dirname(stateLockPath), { recursive: true, mode: 0o700 });
+    stateLock = await open(stateLockPath, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "EEXIST") throw new Error(`watch deployment is locked: ${stateLockPath}`, { cause: error });
+      throw error;
+    });
     await mkdir(deployDir, { recursive: true, mode: 0o700 });
     await mkdir(join(stateDir, "logs"), { recursive: true, mode: 0o700 });
     generation = await mkdtemp(join(deployDir, "watch-"));
@@ -155,11 +167,15 @@ export async function deployWatch(options: DeployOptions, service: WatchService)
     if (generation !== undefined && !retainGeneration) {
       await rm(generation, { recursive: true, force: true }).catch(() => undefined);
     }
+    const stateClosed = stateLock === undefined ? [] : await Promise.allSettled([stateLock.close()]);
+    const stateRemoved = stateLock === undefined ? [] : await Promise.allSettled([rm(stateLockPath, { force: true })]);
     const closed = await Promise.allSettled([lock.close()]);
     const removed = await Promise.allSettled([rm(lockPath, { force: true })]);
-    const failure = [...closed, ...removed].find((result) => result.status === "rejected");
-    if (!operationFailed && failure?.status === "rejected") {
-      throw new Error(`watch deployment finished, but lock cleanup failed: ${lockPath}`, { cause: failure.reason });
+    const stateFailure = [...stateClosed, ...stateRemoved].find((result) => result.status === "rejected");
+    const failure = stateFailure ?? [...closed, ...removed].find((result) => result.status === "rejected");
+    if (!operationFailed && failure !== undefined) {
+      const failedPath = stateFailure === undefined ? lockPath : stateLockPath;
+      throw new Error(`watch deployment finished, but lock cleanup failed: ${failedPath}`, { cause: failure.reason });
     }
   }
 }

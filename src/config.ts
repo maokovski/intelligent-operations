@@ -461,6 +461,10 @@ export function validateConfig(value: unknown): Config {
 }
 
 export async function loadConfig(path: string): Promise<Config> {
+  return (await readConfig(path)).config;
+}
+
+export async function readConfig(path: string): Promise<{ config: Config; raw: string }> {
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
@@ -473,5 +477,5 @@ export async function loadConfig(path: string): Promise<Config> {
   } catch {
     throw new Error(`config is not valid JSON: ${path}`);
   }
-  return validateConfig(parsed);
+  return { config: validateConfig(parsed), raw };
 }
