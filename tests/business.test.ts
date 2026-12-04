@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { validateConfig } from "../src/config.ts";
 import { diagnoseBusiness } from "../src/diagnostics/business.ts";
+import { diagnoseLocalTarget } from "../src/diagnostics/local.ts";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -142,4 +143,70 @@ test("business validation rejects invalid bindings before the CLI probes a targe
   }));
   await assert.rejects(exec(process.execPath, [cli, "diagnose", "-c", path, "--business", business.name]), /match the target probe kind/);
   assert.equal(requests, 0);
+});
+
+test("response-only businesses finish while a configured JSON body is still incomplete", async (t) => {
+  let completeBody = false;
+  let requests = 0;
+  const server = createServer((_req, res) => {
+    requests++;
+    res.writeHead(200, { "content-type": "application/json" });
+    if (completeBody) res.end('{"ready":true}');
+    else res.write('{"ready":');
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const port = (server.address() as AddressInfo).port;
+  const config = validateConfig({
+    targets: [{ name: "http", probe: {
+      url: `http://127.0.0.1:${port}/health`, timeoutMs: 3000,
+      jsonEquals: [{ path: ["ready"], equals: true }],
+    } }],
+    businesses: [
+      { name: "headers", mode: "all", checks: [response] },
+      { name: "full", mode: "all", checks: [response, http] },
+    ],
+  });
+  const [headers, full] = config.businesses ?? [];
+  const [target] = config.targets;
+  assert.ok(headers && full && target);
+  const responseOnly = await diagnoseBusiness(headers, config.targets, { timeoutMs: 500 });
+  assert.equal(responseOnly.verdict, "healthy");
+  assert.equal(responseOnly.stopReason, "goal-satisfied");
+  assert.equal(requests, 1);
+
+  completeBody = true;
+  const combined = await diagnoseBusiness(full, config.targets);
+  assert.equal(combined.verdict, "healthy");
+  assert.deepEqual(combined.checks.map(({ verdict }) => verdict), ["healthy", "healthy"]);
+  assert.ok(combined.checks[0]?.evidenceId);
+  assert.equal(combined.checks[0]?.evidenceId, combined.checks[1]?.evidenceId);
+  assert.equal(requests, 2);
+  const single = await diagnoseLocalTarget(target, config.targets);
+  assert.equal(single.verdict, "healthy");
+  assert.equal(requests, 3);
+});
+
+test("business TCP accepts equivalent IPv6 loopback literals and rejects non-loopback addresses", async (t) => {
+  const server = createServer();
+  await once(server.listen(0, "::1"), "listening");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const port = (server.address() as AddressInfo).port;
+  const input = (host: string) => ({
+    targets: [{ name: "tcp", probe: { kind: "tcp", host, port } }],
+    businesses: [{ name: "listener", mode: "all", checks: [tcp] }],
+  });
+  for (const host of ["::1", "0:0:0:0:0:0:0:1"]) {
+    const config = validateConfig(input(host));
+    const business = config.businesses?.[0];
+    assert.ok(business);
+    const report = await diagnoseBusiness(business, config.targets);
+    assert.equal(report.verdict, "healthy");
+  }
+  for (const host of ["::2", "0:0:0:0:0:0:0:2", "::ffff:127.0.0.1"]) {
+    assert.throws(() => validateConfig(input(host)), /literal loopback IP/);
+  }
 });

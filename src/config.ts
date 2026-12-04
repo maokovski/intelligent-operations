@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { isIPv4 } from "node:net";
+import { isIPv4, isIPv6 } from "node:net";
 import { isAbsolute } from "node:path";
 import { BUSINESS_TEST_KIND } from "./types.ts";
 import type {
@@ -155,8 +155,14 @@ export function validateProbeTimeout(value: unknown, field = "timeoutMs"): numbe
   return positiveInt(value, field, MAX_TIMEOUT_MS);
 }
 
+export function canonicalIp(host: string): string | undefined {
+  if (isIPv4(host)) return host;
+  if (isIPv6(host)) return URL.parse(`http://[${host}]/`)?.hostname.slice(1, -1);
+}
+
 export function isLoopbackIp(host: string): boolean {
-  return host === "::1" || (isIPv4(host) && host.startsWith("127."));
+  const address = canonicalIp(host);
+  return address === "::1" || address?.startsWith("127.") === true;
 }
 
 export function validateHttpReadRequest(value: unknown, field = "HTTP read request"): HttpReadRequest {

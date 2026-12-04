@@ -1,4 +1,4 @@
-import type { BusinessConfig, ProbeVerdict, TargetConfig } from "../types.ts";
+import type { BusinessConfig, TargetConfig } from "../types.ts";
 import { combineVerdicts } from "../verdict.ts";
 import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
 import type { DiagnosticFact, LaunchdOptions } from "./probes.ts";
@@ -28,12 +28,17 @@ export async function diagnoseBusiness(
 ) {
   diagnosisLimits(options, 2 * business.checks.length);
   const checks = [...business.checks].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const httpHealthTargets = new Set(checks.filter(({ test }) => test === "http-health").map(({ target }) => target));
   const readings = new Map<string, BoundCapability<DiagnosticFact>>();
   const tests = checks.map(({ id, target, test }) => {
     const registered = targets.find(({ name }) => name === target);
     if (registered === undefined) throw new Error("business target is not registered");
     const readId = `read:${target}`;
-    if (!readings.has(readId)) readings.set(readId, bindRead(registered, readId, options.launchd));
+    if (!readings.has(readId)) {
+      readings.set(readId, bindRead(registered, readId, {
+        launchd: options.launchd, readHttpBody: httpHealthTargets.has(target),
+      }));
+    }
     return bindTest(registered, id, test, readId);
   });
 

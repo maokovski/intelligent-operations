@@ -1,5 +1,4 @@
-import { isIPv4, isIPv6 } from "node:net";
-import { isLoopbackIp } from "../config.ts";
+import { canonicalIp, isLoopbackIp } from "../config.ts";
 import type { TargetConfig } from "../types.ts";
 import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
 import type { LaunchdOptions } from "./probes.ts";
@@ -21,11 +20,6 @@ function localReport(result: DiagnosisReport): LocalReport {
     case "tcp-capability-unavailable": return { ...report, stopReason: "no-capability" };
     default: return result;
   }
-}
-
-function canonicalIp(host: string): string | undefined {
-  if (isIPv4(host)) return host;
-  if (isIPv6(host)) return URL.parse(`http://[${host}]/`)?.hostname.slice(1, -1);
 }
 
 function bindHttp(target: TargetConfig, targets: readonly TargetConfig[]) {
@@ -88,7 +82,7 @@ export async function diagnoseLocalTarget(
   if (target.probe.kind === "launchd") {
     const testId = target.probe.requireRunning === false ? "launchd-loaded" : "launchd-running";
     const catalog = [
-      bindRead(target, "launchd-read", options.launchd),
+      bindRead(target, "launchd-read", { launchd: options.launchd }),
       bindTest(target, "launchd-loaded", "launchd-loaded", "launchd-read"),
       bindTest(target, "launchd-running", "launchd-running", "launchd-read"),
     ];

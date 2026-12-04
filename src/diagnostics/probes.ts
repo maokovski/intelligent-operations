@@ -24,18 +24,20 @@ export function envProxyEnabled(): boolean {
 }
 
 export function bindRead(
-  { name: target, probe }: TargetConfig, id: string, launchd?: LaunchdOptions,
+  { name: target, probe }: TargetConfig, id: string,
+  { readHttpBody = true, launchd }: { readHttpBody?: boolean; launchd?: LaunchdOptions } = {},
 ): BoundCapability<DiagnosticFact> {
   switch (probe.kind) {
     case undefined:
     case "http": {
       const { url, method, expectedStatus, jsonEquals } = probe;
       const endpoint = new URL(url).href;
+      const readBodyForStatus = readHttpBody && jsonEquals !== undefined ? expectedStatus ?? 200 : undefined;
       return {
         id, target, kind: "read", evidenceKind: "http", question: "What did the configured HTTP request observe?",
         timeoutMs: probe.timeoutMs ?? 3000,
         run: (signal, timeoutMs) => readHttpEvidence({
-          url: endpoint, method, timeoutMs, ...(jsonEquals === undefined ? {} : { readBodyForStatus: expectedStatus ?? 200 }),
+          url: endpoint, method, timeoutMs, readBodyForStatus,
         }, { signal }),
       };
     }
