@@ -264,6 +264,17 @@ export type VerificationEvent = {
   observed: ProbeEvent[];
 };
 
+export type HealthObservation = {
+  verdict: ProbeVerdict;
+  at: string;
+  kind: ProbeKind;
+  source: "watch" | "handle" | "business";
+  probeId: string;
+  statusCode?: number;
+  errorSummary?: "probe-indeterminate" | "health-condition-failed";
+  errorCode?: string;
+};
+
 export type IncidentOutcome = "healthy" | "stopped" | "recovered" | "resolved_externally" | "escalated" | "unknown";
 
 export type ClassificationDecision =
@@ -300,6 +311,8 @@ export type TargetState = {
   actionReviewRequiredAt?: string;
   lastStartFailure?: string;
   lastProbeAt?: string;
+  lastHealthObservation?: HealthObservation;
+  lastVerificationObservation?: HealthObservation;
   lastCompositeProbe?: CompositeProbeEvidence;
   lastOutcome?: IncidentOutcome;
   lastAlertedIncidentId?: string;

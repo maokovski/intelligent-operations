@@ -65,6 +65,7 @@ export async function watchTargets(config: Config, options: WatchOptions = {}): 
           stateDir: options.stateDir,
           signal: options.signal,
           allTargets: options.allTargets ?? config.targets,
+          observationSource: "watch",
           recordHealthyHeartbeat: false,
           recordLockContention: false,
           onIncident: options.onIncident,

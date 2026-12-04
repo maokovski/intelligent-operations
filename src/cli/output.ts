@@ -1,5 +1,6 @@
 import type { readWatchRuntime } from "../monitor/watch-runtime.ts";
 import type { readPendingAlerts } from "../verification/notifier.ts";
+import type { TargetStatus } from "./target-status.ts";
 
 type StatusFormat = "human" | "json";
 
@@ -22,19 +23,22 @@ export function writeRuntimeStatus(
   process.stdout.write(lines.join("\n") + "\n");
 }
 
-type TargetStatus = {
-  target: string;
-  stateStatus: string;
-  lastOutcome: string | null;
-  paused: boolean | null;
-  actionReviewRequiredAt: string | null;
-};
+function describeObservation({ status, observation }: TargetStatus["health"]["routine"]): string {
+  if (observation === null) return status;
+  const time = new Date(observation.at).toLocaleString();
+  const evidence = `${observation.verdict} at ${time}, ${observation.source}/${observation.kind}`;
+  const detail = observation.errorCode
+    ?? (observation.statusCode === undefined ? observation.errorSummary : `status ${observation.statusCode}`);
+  const last = detail === undefined ? evidence : `${evidence}, ${detail}`;
+  return status === "fresh" ? `fresh (${last})` : `${status} (last: ${last})`;
+}
 
 export function writeTargetStatus(
   result: {
     stateDir: string;
     configPath: string;
     targets: TargetStatus[];
+    runtime: Awaited<ReturnType<typeof readWatchRuntime>>;
     pendingAlerts: { count: number; items: Awaited<ReturnType<typeof readPendingAlerts>> };
   },
   format: StatusFormat,
@@ -42,10 +46,20 @@ export function writeTargetStatus(
 ): void {
   if (format === "json") return writeJson(result);
   const lines = [`Config: ${result.configPath} (${source})`, `State: ${result.stateDir}`];
+  lines.push(`Watch: ${result.runtime.status}`);
+  for (const watcher of result.runtime.watchers) {
+    lines.push(`  ${watcher.status} ${watcher.configPath}: ${watcher.targets.map(({ target }) => target).join(", ")}`);
+  }
   for (const target of result.targets) {
-    const maintenance = target.paused === null ? "unknown" : target.paused ? "paused" : "unpaused";
-    const review = target.actionReviewRequiredAt === null ? "" : "  action review required";
-    lines.push(`${target.target}  state: ${target.stateStatus}  last outcome: ${target.lastOutcome ?? "—"}  maintenance: ${maintenance}${review}`);
+    const { control, health, recovery } = target;
+    const maintenance = control.paused === null ? "unknown" : control.paused ? "paused" : "unpaused";
+    const review = control.actionReviewRequiredAt === null ? "" : ", action review required";
+    const cooldown = control.cooldownUntil === null ? "" : `, cooldown until ${new Date(control.cooldownUntil).toLocaleString()}`;
+    lines.push(`${target.target}  state: ${target.stateStatus}  last outcome: ${recovery.lastOutcome ?? "—"}`);
+    lines.push(`  Health: ${describeObservation(health.routine)}`);
+    lines.push(`  Verification: ${describeObservation(health.verification)}`);
+    lines.push(`  Recovery: ${recovery.lifecycle ?? "unknown"}, incident ${recovery.openIncidentId ?? "—"}`);
+    lines.push(`  Control: ${control.authorized ? "authorized" : "read-only"}, maintenance ${maintenance}, lock ${control.lockStatus}${cooldown}${review}`);
   }
   lines.push(`Pending alerts: ${result.pendingAlerts.count}`);
   process.stdout.write(lines.join("\n") + "\n");

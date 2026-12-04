@@ -74,7 +74,12 @@ try {
   assert.match((await run(ioa, ["--help"])).stdout, /Usage: ioa/);
   assert.equal((await run(ioa, ["--version"])).stdout.trim(), `ioa ${manifest.version}`);
   assert.equal(JSON.parse((await run(ioa, ["validate", "-c", configPath])).stdout).valid, true);
-  assert.equal(JSON.parse((await run(ioa, ["status", "-c", configPath])).stdout).targets[0].target, "sample");
+  const firstStatus = JSON.parse((await run(ioa, ["status", "--json", "-c", configPath])).stdout);
+  assert.equal(firstStatus.targets[0].target, "sample");
+  assert.equal(firstStatus.targets[0].health.routine.status, "not-observed");
+  assert.equal(firstStatus.runtime.status, "unknown");
+  assert.match((await run(ioa, ["status", "--human", "-c", configPath])).stdout, /Health: not-observed/);
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
   console.log("PASS npm pack allowlist, tarball install, help, version, validate and status");
 
   const fixture = new URL("./fixtures/npm-watch-host.mjs", import.meta.url).href;
@@ -97,6 +102,9 @@ try {
     incidents = await readIncidents();
   }
   assert.ok(incidents.count > 0);
+  const watchedStatus = JSON.parse((await run(ioa, ["status", "--json"])).stdout);
+  assert.equal(watchedStatus.targets[0].health.routine.observation.source, "watch");
+  assert.equal(watchedStatus.runtime.watchers[0].pid, stagedPid);
   console.log("PASS installed ioa deploy, real template, staged JS Watch and incident persistence");
 
   const [major, minor, patch] = manifest.version.split(".").map(Number);

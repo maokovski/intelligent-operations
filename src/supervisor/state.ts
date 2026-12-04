@@ -3,7 +3,8 @@ import { constants, link, mkdir, open, readdir, readFile, rename, unlink, writeF
 import { join } from "node:path";
 import { isCompositeCheckId, isLeafProbeKind, MAX_COMPOSITE_CHECKS } from "../config-values.ts";
 import { defaultStateDir } from "../incidents/store.ts";
-import type { IncidentOutcome, LifecycleState, TargetState } from "../types.ts";
+import { isProbeErrorCode } from "../monitor/health-observation.ts";
+import type { HealthObservation, IncidentOutcome, LifecycleState, ProbeVerdict, TargetState } from "../types.ts";
 
 export const DEFAULT_PAUSE_MS = 30 * 60_000;
 export const MAX_PAUSE_MS = 120 * 60_000;
@@ -67,12 +68,30 @@ function isOptionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === "string";
 }
 
-function isProbeVerdict(value: unknown): boolean {
+function isProbeVerdict(value: unknown): value is ProbeVerdict {
   return value === "healthy" || value === "unhealthy" || value === "indeterminate";
 }
 
 function isObservationTime(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function readHealthObservation(value: unknown): HealthObservation | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { verdict, at, kind, source, probeId, statusCode, errorSummary, errorCode } = value as Record<string, unknown>;
+  if (!isProbeVerdict(verdict) || !isObservationTime(at) || (kind !== "composite" && !isLeafProbeKind(kind)) ||
+      (source !== "watch" && source !== "handle" && source !== "business") ||
+      typeof probeId !== "string" || !/^[a-f0-9]{64}$/.test(probeId) ||
+      (errorCode !== undefined && !isProbeErrorCode(errorCode)) ||
+      (errorSummary !== undefined && errorSummary !== "probe-indeterminate" && errorSummary !== "health-condition-failed")) {
+    return undefined;
+  }
+  return {
+    verdict, at, kind, source, probeId,
+    ...(typeof statusCode === "number" && Number.isInteger(statusCode) ? { statusCode } : {}),
+    ...(errorSummary === undefined ? {} : { errorSummary }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+  };
 }
 
 function isCompositeEvidence(value: unknown): boolean {
@@ -152,6 +171,13 @@ async function readStateFile(path: string, targetName?: string): Promise<TargetS
   try {
     const parsed: unknown = JSON.parse(raw);
     if (isValidTargetState(parsed) && (targetName === undefined || parsed.target === targetName)) {
+      // Invalid optional evidence cannot invalidate the independent recovery guards in the file.
+      if (parsed.lastHealthObservation !== undefined) {
+        parsed.lastHealthObservation = readHealthObservation(parsed.lastHealthObservation);
+      }
+      if (parsed.lastVerificationObservation !== undefined) {
+        parsed.lastVerificationObservation = readHealthObservation(parsed.lastVerificationObservation);
+      }
       return { status: "available", state: parsed };
     }
   } catch {

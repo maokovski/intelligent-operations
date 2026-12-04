@@ -84,6 +84,7 @@ export function createFinish(
   persist: boolean,
   stateDir: string,
   options: HandleOptions,
+  observations: Pick<TargetState, "lastHealthObservation" | "lastVerificationObservation">,
 ) {
   return async function finish(
     nextState: TargetState,
@@ -106,6 +107,7 @@ export function createFinish(
               : {}),
           };
     if (persist) {
+      stateToSave = { ...stateToSave, ...observations };
       if (initialProbe.composite !== undefined) {
         stateToSave = { ...stateToSave, lastCompositeProbe: initialProbe.composite };
       } else if (stateToSave.lastCompositeProbe !== undefined) {

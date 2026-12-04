@@ -11,7 +11,7 @@ import { ActionNotPermittedError } from "../src/executor/executor.ts";
 import { probe } from "../src/monitor/probe.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
 import { handleTarget } from "../src/supervisor/handle.ts";
-import { initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
+import { acquireTargetLock, initialTargetState, listTargetStates, loadTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import type { ActionEvent, TargetConfig } from "../src/types.ts";
 import { createAlertRecord, enqueueAlert, readPendingAlerts } from "../src/verification/notifier.ts";
 import { freePort, httpHealthy, waitFor } from "./helpers.ts";
@@ -1675,6 +1675,37 @@ test("mid-probe cancellation returns stopped without mutating target state or al
   assert.equal(record.evidence.alertId, undefined);
   assert.deepEqual(await readPendingAlerts(stateDir), []);
   assert.deepEqual(await listTargetStates(stateDir), []);
+});
+
+test("lock contention and cancelled probes preserve the last completed health observation", async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), "ioa-observation-guards-"));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const target = { name: "app", probe: { url: "http://127.0.0.1:9" } };
+  await handleTarget(target, {
+    stateDir, probeImpl: async () => ({ ok: true, at: new Date().toISOString(), latencyMs: 0 }),
+  });
+  const initial = await loadTargetState(target.name, stateDir);
+  assert.equal(initial.lastHealthObservation?.verdict, "healthy");
+  const lock = await acquireTargetLock(target.name, stateDir);
+  assert.ok(lock);
+  try {
+    const stopped = await handleTarget(target, {
+      stateDir, probeImpl: async () => assert.fail("lock contention must prevent the probe"),
+    });
+    assert.equal(stopped.outcome, "stopped");
+  } finally {
+    await lock.release();
+  }
+
+  const controller = new AbortController();
+  await handleTarget(target, {
+    stateDir, signal: controller.signal,
+    probeImpl: async () => {
+      controller.abort();
+      return { ok: false, indeterminate: true, at: new Date().toISOString(), latencyMs: 0 };
+    },
+  });
+  assert.deepEqual(await loadTargetState(target.name, stateDir), initial);
 });
 
 test("dependsOn: unhealthy live parent suppresses child recovery, alerts, and state failure counters", async () => {

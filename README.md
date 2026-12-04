@@ -71,7 +71,7 @@ node src/cli.ts watch --config config/targets.example.json
 
 探针无法取得可靠证据时返回 `ok: false, indeterminate: true`。守护进程保留原有故障计数和保护状态，等待下一次可判定的证据。HTTP 状态码不符、连接被拒绝、HTTP/TCP 超过可用性时限仍可证明相应健康条件未满足。命令探针只在有界输出内判断匹配，原始输出不进入事故记录。
 
-`watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态，可通过 `status` 查看最后探测时间。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
+`watch` 的 stdout 默认与事故台账一致。首次健康、异常及恢复跃迁可查，后续连续健康仅更新状态。用 `status` 查看最近一次常规健康观测及其有效性，恢复复查和历史处置结果各自展示。需要旧版的逐轮 stdout 时加 `--all-records`，此选项只影响 stdout。使用 LaunchAgent 时预先创建模板指定的日志目录，并为 Node、配置文件和外部命令使用绝对路径。
 
 使用与守护进程相同的 `IOA_STATE_DIR` 运行 `ioa status --runtime` 可查看实际巡检的目标和启动配置。运行 `ioa status` 可查询唯一活跃配置下目标的持久化状态，也可用 `ioa status --config <path>` 按目标名查询指定的磁盘配置。终端中的 `status` 默认显示摘要，自动化脚本可用 `--json` 固定输出格式。使用绝对路径设置 `IOA_STATE_DIR` 可以在不同工作目录中查询同一运行态。
 

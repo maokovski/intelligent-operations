@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { Invocation } from "./args.ts";
 import { selectConfig } from "./config.ts";
 import { writeJson, writeRuntimeStatus, writeTargetStatus } from "./output.ts";
+import { readTargetStatus } from "./target-status.ts";
 import { createLaunchAgentService } from "../deploy/launch-agent.ts";
 import { deployWatch } from "../deploy/watch.ts";
 import { diagnoseLocalTarget } from "../diagnostics/local.ts";
@@ -10,9 +11,8 @@ import { defaultStateDir, readRecentIncidents } from "../incidents/store.ts";
 import { describeProbe, probe } from "../monitor/probe.ts";
 import { readWatchRuntime, startWatchRuntime } from "../monitor/watch-runtime.ts";
 import { watchTargets } from "../monitor/watcher.ts";
-import { activeDeadline } from "../supervisor/classifier.ts";
 import { handleTarget } from "../supervisor/handle.ts";
-import { readTargetLockStatus, readTargetState, setTargetPause } from "../supervisor/state.ts";
+import { setTargetPause } from "../supervisor/state.ts";
 import { bindRegisteredWrite } from "../tools/binding.ts";
 import type { IncidentRecord, TargetConfig } from "../types.ts";
 import { readPendingAlerts } from "../verification/notifier.ts";
@@ -181,47 +181,10 @@ export async function runCommand(invocation: Invocation): Promise<number> {
       return 2;
     }
     const stateDir = defaultStateDir();
-    // State is keyed by target name and may have been recorded under a different config.
-    const nowMs = Date.now();
-    const targets = [];
-    for (const target of selected) {
-      const [result, lockStatus] = await Promise.all([
-        readTargetState(target.name, stateDir),
-        readTargetLockStatus(target.name, stateDir),
-      ]);
-      const state = result.status === "available" ? result.state : undefined;
-      const missing = result.status === "missing";
-      const probeKind = target.probe.kind ?? "http";
-      targets.push({
-        target: target.name,
-        probeKind,
-        probe: describeProbe(target.probe),
-        ...(target.probe.kind === undefined || target.probe.kind === "http"
-          ? { url: target.probe.url }
-          : {}),
-        dependsOn: target.dependsOn ?? [],
-        intervalMs: target.probe.intervalMs ?? 30_000,
-        authorized: target.recovery?.allowed === true,
-        policy: {
-          severity: target.policy?.severity ?? "medium",
-          priority: target.policy?.priority ?? "P2",
-          handler: target.policy?.handler ?? "deterministic",
-        },
-        stateStatus: result.status,
-        lockStatus,
-        lifecycle: state?.lifecycle ?? (missing ? "idle" : null),
-        consecutiveFailures: state?.consecutiveFailures ?? (missing ? 0 : null),
-        openIncidentId: state?.openIncidentId ?? null,
-        cooldownUntil: state?.cooldownUntil ?? null,
-        paused: state === undefined ? (missing ? false : null) : activeDeadline(state.pausedUntil, nowMs) !== undefined,
-        pausedUntil: state?.pausedUntil ?? null,
-        lastUnknownAt: state?.lastUnknownAt ?? null,
-        actionReviewRequiredAt: state?.actionReviewRequiredAt ?? null,
-        lastOutcome: state?.lastOutcome ?? null,
-        lastProbeAt: state?.lastProbeAt ?? null,
-        ...(probeKind === "composite" ? { lastCompositeProbe: state?.lastCompositeProbe ?? null } : {}),
-      });
-    }
+    const [targets, runtime] = await Promise.all([
+      Promise.all(selected.map((target) => readTargetStatus(target, stateDir))),
+      readWatchRuntime(stateDir),
+    ]);
     const allAlerts = await readPendingAlerts(stateDir);
     const alerts =
       values.target === undefined
@@ -232,6 +195,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
       stateDir,
       configPath: resolve(configPath),
       targets,
+      runtime,
       pendingAlerts: { count: alerts.length, items: alerts },
     }, statusFormat, source);
     return 0;
