@@ -56,7 +56,7 @@ async function runBusiness(
     }
   }
   const blocked = options.signal?.aborted ? "cancelled" : unavailable;
-  const report: Omit<DiagnosisReport, "stopReason"> & { stopReason: DiagnosisReport["stopReason"] | "proxy-enabled" } = blocked === undefined
+  const report: Omit<DiagnosisReport, "stopReason"> & { stopReason: string } = blocked === undefined
     ? await runDiagnosis(goal, [...readsAndTests, ...(write === undefined ? [] : [write])], decideBusiness(), options)
     : { target: goal.target, verdict: "indeterminate" as const, stopReason: blocked, steps: [] };
   const results = new Map(report.steps.filter(({ verdict, phase }) => verdict !== undefined &&

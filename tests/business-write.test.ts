@@ -73,9 +73,20 @@ test("business Write rebinds the same tools, refreshes evidence, and stays absen
   const config = join(f.directory, "config.json");
   await writeFile(config, JSON.stringify({ targets: [target], businesses: [f.business()] }));
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  const invoke = (command: string) => promisify(execFile)(process.execPath,
-    [cli, command, "--config", config, "--business", "application"], { env: { ...process.env, IOA_STATE_DIR: f.directory } });
+  const invoke = (command: string, extraEnv: NodeJS.ProcessEnv = {}) => promisify(execFile)(process.execPath,
+    [cli, command, "--config", config, "--business", "application"], {
+      env: { ...process.env, IOA_STATE_DIR: f.directory, ...extraEnv },
+    });
   await assert.rejects(invoke("diagnose"), { code: 1 });
+  await assert.rejects(invoke("handle", { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: "http://127.0.0.1:9" }), (error: unknown) => {
+    const { code, stdout } = error as { code: unknown; stdout: string };
+    const report = JSON.parse(stdout) as Awaited<ReturnType<typeof f.run>>;
+    assert.equal(code, 2);
+    assert.equal(report.stopReason, "proxy-enabled");
+    assert.equal(report.verdict, "indeterminate");
+    assert.deepEqual(report.steps, []);
+    return true;
+  });
   assert.equal(existsSync(f.marker), false);
   assert.deepEqual(await readRecentIncidents(f.directory), []);
 

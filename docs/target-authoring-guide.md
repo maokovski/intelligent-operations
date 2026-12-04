@@ -99,7 +99,7 @@ node src/cli.ts handle --config "$ioa_config" --business app
 
 零动作回执区分护栏阻止 `guard-blocked`、无需恢复 `no-longer-needed` 和前置条件无法确认 `prerequisites-indeterminate`。后两种情况下，业务从 `recheck` 阶段的 Read/Test 得出当前结论。已执行的动作回执提供动作结果时间 `actionAt`。独立复查回执提供探针来源、采样时间和事故引用，Runtime 拒绝早于动作结果的复查证据。
 
-业务工具按领域定义并在 [`src/tools/registry.ts`](../src/tools/registry.ts) 静态登记。配置校验和能力绑定共用工具定义。同一目标的多个 Test 可以共享一次 Read，采集范围由该领域工具根据已声明的 Test 决定。登记和绑定限定了可选工具，Write 是否执行仍由 Supervisor 根据目标授权和现场状态裁决。
+业务工具按领域定义并在 [`src/tools/registry.ts`](../src/tools/registry.ts) 静态登记。注册时拒绝重复标识、重复的 Read 探针类型，以及引用未注册 Read 的 Test。配置校验和能力绑定共用工具定义。同一目标的多个 Test 可以共享一次 Read，采集范围由该领域工具根据已声明的 Test 决定。工具不可用时，业务报告传递该工具提供的停止原因。登记和绑定限定了可选工具，Write 是否执行仍由 Supervisor 根据目标授权和现场状态裁决。
 
 动作可能已执行但结果未知时，`status` 的 `actionReviewRequiredAt` 表示该目标的自动写入已挂起。业务回执和事故记录会指出待复核的动作。目标探针仍可采样并结案，写入保护继续适用于 `watch`、`handle --target` 和 `handle --business`。`resume` 只解除维护暂停。当前版本保留现场供后续诊断，动作复核和放行流程待后续实现。
 

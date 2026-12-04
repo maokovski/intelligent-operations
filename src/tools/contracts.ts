@@ -11,7 +11,7 @@ export type ReadDefinition<F extends DiagnosticFact = DiagnosticFact> = {
   probeKind: NonNullable<TargetConfig["probe"]["kind"]>;
   evidenceKind: F["kind"];
   validateTarget(target: TargetConfig, field: string): void;
-  unavailable?: () => "proxy-enabled" | undefined;
+  unavailable?: () => string | undefined;
   bind(
     target: TargetConfig, id: string, requirements: readonly string[] | undefined, options: ProbeOptions,
   ): BoundRead<F>;

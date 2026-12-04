@@ -5,24 +5,57 @@ import { launchdRead, launchdTests } from "./launchd.ts";
 import { supervisedRestart } from "./supervised-write.ts";
 import { tcpRead, tcpTests } from "./tcp.ts";
 
-const reads: readonly ReadDefinition[] = [httpRead, tcpRead, launchdRead];
-const tests = { ...httpTests, ...tcpTests, ...launchdTests };
-const writes = { [supervisedRestart.id]: supervisedRestart } satisfies Record<RecoverySettings["kind"], WriteDefinition>;
+function addUnique<T>(index: Map<string, T>, key: string, item: T, label: string): void {
+  if (index.has(key)) throw new Error(`duplicate ${label}: ${key}`);
+  index.set(key, item);
+}
 
-export type BusinessTest = keyof typeof tests;
+export function buildRegistry(
+  reads: readonly ReadDefinition[], testGroups: readonly Readonly<Record<string, TestDefinition>>[],
+  writes: readonly WriteDefinition[],
+) {
+  const readsById = new Map<string, ReadDefinition>();
+  const readsByProbe = new Map<string, ReadDefinition>();
+  for (const read of reads) {
+    addUnique(readsById, read.id, read, "Read ID");
+    addUnique(readsByProbe, read.probeKind, read, "Read probe kind");
+  }
+  const testsById = new Map<string, TestDefinition>();
+  for (const group of testGroups) {
+    for (const [id, test] of Object.entries(group)) {
+      if (readsById.get(test.read.id) !== test.read) {
+        throw new Error(`Test ${id} requires an unregistered Read: ${test.read.id}`);
+      }
+      addUnique(testsById, id, test, "Test ID");
+    }
+  }
+  const writesById = new Map<string, WriteDefinition>();
+  for (const write of writes) addUnique(writesById, write.id, write, "Write ID");
+  return { readsByProbe, testsById, writesById };
+}
+
+const testGroups = [httpTests, tcpTests, launchdTests] as const;
+const registry = buildRegistry([httpRead, tcpRead, launchdRead], testGroups, [supervisedRestart]);
+
+type Keys<T> = T extends object ? keyof T : never;
+export type BusinessTest = Keys<(typeof testGroups)[number]>;
 
 export function isBusinessTest(value: unknown): value is BusinessTest {
-  return typeof value === "string" && Object.hasOwn(tests, value);
+  return typeof value === "string" && registry.testsById.has(value);
 }
 
 export function findRead(kind: ReadDefinition["probeKind"]): ReadDefinition | undefined {
-  return reads.find(({ probeKind }) => probeKind === kind);
+  return registry.readsByProbe.get(kind);
 }
 
 export function getTest(test: BusinessTest): TestDefinition {
-  return tests[test];
+  const definition = registry.testsById.get(test);
+  if (definition === undefined) throw new Error(`unregistered Test: ${test}`);
+  return definition;
 }
 
 export function getWrite(kind: RecoverySettings["kind"]): WriteDefinition {
-  return writes[kind];
+  const definition = registry.writesById.get(kind);
+  if (definition === undefined) throw new Error(`unregistered Write: ${kind}`);
+  return definition;
 }
