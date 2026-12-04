@@ -215,7 +215,7 @@ test("business handle presents the same Write and verification in Human and JSON
           assert.equal(report.recovery, scenario.verification);
         } else {
           assert.match(result.stdout, new RegExp(`Write write:app \\[app\\]: ${scenario.action}`));
-          assert.match(result.stdout, /Action dispatched at /);
+          assert.match(result.stdout, /Action result recorded at /);
           assert.match(result.stdout, new RegExp(`Independent verification: ${scenario.verification}`));
           assert.match(result.stdout, new RegExp(`Recovery verdict: ${scenario.verification}`));
         }
@@ -229,7 +229,7 @@ test("business handle presents the same Write and verification in Human and JSON
             assert.equal(blocked.reason, "action-review-required");
           } else {
             assert.match(retry.stdout, /Write write:app \[app\]: not-started \(action-review-required\)/);
-            assert.doesNotMatch(retry.stdout, /Action dispatched at /);
+            assert.doesNotMatch(retry.stdout, /Action result recorded at /);
           }
           assert.deepEqual(f.effects().map(({ effect }) => effect), [scenario.effect]);
           assert.equal((await f.state()).attemptTimestamps.length, 1);
