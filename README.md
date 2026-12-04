@@ -25,59 +25,11 @@
 
 ## 总体架构
 
-下图展示 IOA 的总体分层与两条运行路径（详细的周期恢复控制流与生命周期状态机见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)）：
+<p align="center">
+  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="Intelligent Operations — High-level architecture: Business Goals & Criteria, Dynamic Path (Logic & Runtime Read/Test/Write), Continuous Watch, Supervisor Safety & Write Boundary, and Incident Ledger" width="100%">
+</p>
 
-```mermaid
-flowchart TB
-    G["业务目标与判据<br/>目标配置 · 业务声明（all / any）"]
-
-    subgraph DYN["单次诊断与业务处置（diagnose / handle --business）"]
-        L["Logic · 动态决策<br/>当前：确定性规则"]
-        M["本地小模型推理器<br/>后续研究：受限诊断与候选规划"]
-        RT["Runtime · 可信执行<br/>静态目录校验 · 权限与预算 · 证据关联"]
-        RW["Read / Test 能力<br/>采集事实 · 复用事实评估判据"]
-
-        L -.->|"后续研究：按需调用"| M
-        L -->|"候选步骤（Read / Test / Write / 停止）"| RT
-        M -.->|"候选步骤（同边界校验）"| RT
-        RT -->|"只读执行"| RW
-        RW -->|"证据回流（diagnose 全程只读）"| L
-    end
-
-    W["周期巡检与单目标处置<br/>watch / handle --target"]
-
-    subgraph SUP["Supervisor · 目标处置与写入安全边界"]
-        S["Supervisor<br/>异常确认 · 依赖抑制 · 维护挂牌 · 互斥锁 · 预算 · 未知动作保护"]
-        E["Write · 受控执行（shell: false）"]
-        V["独立健康复查<br/>日常探针 / verification.probe"]
-
-        S -->|"预授权动作"| E
-        E --> V
-        V --> S
-    end
-
-    R["事故台账（JSONL）与离线告警出箱"]
-
-    G --> L
-    G --> W
-    RT -->|"Write 申请（仅 handle --business）"| S
-    S -->|"动作与复查回执（重评业务判据）"| RT
-    W -->|"探针观测"| S
-    S -->|"结案 / 观察 / 升级"| R
-
-    classDef goal fill:#f1f5f9,stroke:#64748b,color:#0f172a
-    classDef logic fill:#eff6ff,stroke:#2563eb,color:#1e3a8a
-    classDef runtime fill:#f0fdfa,stroke:#0d9488,color:#134e4a
-    classDef supervisor fill:#ecfdf5,stroke:#059669,color:#064e3b
-    classDef record fill:#f8fafc,stroke:#94a3b8,color:#334155
-    classDef research fill:#fffbeb,stroke:#d97706,color:#78350f,stroke-dasharray:5 4
-    class G,W goal
-    class L logic
-    class RT,RW runtime
-    class S,E,V supervisor
-    class R record
-    class M research
-```
+> `diagnose` 全程停留在只读 `Read / Test` 证据闭环，不触发写入；`handle --business` 的写入申请与 `watch` / `handle --target` 的周期观测统一收口至 Supervisor 执行护栏与独立复查（业务处置完成后还需重评业务总体判据）。详细的恢复控制流与生命周期状态机见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)。
 
 ## 核心能力与边界
 
