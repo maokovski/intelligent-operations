@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
+import { isIPv4, isIPv6 } from "node:net";
 import { isAbsolute } from "node:path";
+import { BUSINESS_TEST_KIND } from "./types.ts";
 import type {
+  BusinessConfig,
+  BusinessTest,
   CompositeProbeSettings,
   Config,
   EscalateOutcome,
@@ -149,6 +153,16 @@ export function isHttpStatus(value: unknown): value is number {
 
 export function validateProbeTimeout(value: unknown, field = "timeoutMs"): number {
   return positiveInt(value, field, MAX_TIMEOUT_MS);
+}
+
+export function canonicalIp(host: string): string | undefined {
+  if (isIPv4(host)) return host;
+  if (isIPv6(host)) return URL.parse(`http://[${host}]/`)?.hostname.slice(1, -1);
+}
+
+export function isLoopbackIp(host: string): boolean {
+  const address = canonicalIp(host);
+  return address === "::1" || address?.startsWith("127.") === true;
 }
 
 export function validateHttpReadRequest(value: unknown, field = "HTTP read request"): HttpReadRequest {
@@ -563,11 +577,59 @@ function validateTarget(value: unknown, index: number): TargetConfig {
   return target;
 }
 
+function isBusinessTest(value: unknown): value is BusinessTest {
+  return typeof value === "string" && Object.hasOwn(BUSINESS_TEST_KIND, value);
+}
+
+export function validateBusinessProbeScope(probe: ProbeSettings, field: string): void {
+  const host = probe.kind === "tcp" ? probe.host
+    : probe.kind === "http" || probe.kind === undefined ? new URL(probe.url).hostname : undefined;
+  if (host !== undefined && !isLoopbackIp(host === "[::1]" && probe.kind !== "tcp" ? "::1" : host)) {
+    throw new Error(`${field} must use a literal loopback IP`);
+  }
+}
+
+function validateBusinesses(value: unknown, targets: ReadonlyMap<string, TargetConfig>): BusinessConfig[] {
+  if (!Array.isArray(value)) throw new Error("config.businesses must be an array");
+  const names = new Set<string>();
+  return value.map((business: unknown, index) => {
+    const field = `businesses[${index}]`;
+    if (!isRecord(business)) throw new Error(`${field} must be an object`);
+    rejectUnknownFields(business, field, ["name", "mode", "checks"]);
+    const { name, mode, checks } = business;
+    if (!isCompositeCheckId(name) || names.has(name)) throw new Error(`${field}.name must be a unique business ID`);
+    names.add(name);
+    if (mode !== "all" && mode !== "any") throw new Error(`${field}.mode must be all or any`);
+    if (!Array.isArray(checks) || checks.length < 1 || checks.length > MAX_COMPOSITE_CHECKS) {
+      throw new Error(`${field}.checks must contain 1 to ${MAX_COMPOSITE_CHECKS} checks`);
+    }
+    const ids = new Set<string>();
+    const bindings = checks.map((check: unknown, checkIndex) => {
+      const entry = `${field}.checks[${checkIndex}]`;
+      if (!isRecord(check)) throw new Error(`${entry} must be an object`);
+      rejectUnknownFields(check, entry, ["id", "target", "test"]);
+      const { id, target, test } = check;
+      if (!isCompositeCheckId(id) || ids.has(id)) throw new Error(`${entry}.id must be a unique check ID`);
+      ids.add(id);
+      if (!isBusinessTest(test)) throw new Error(`${entry}.test must name a supported business Test`);
+      if (typeof target !== "string") throw new Error(`${entry}.target must name a registered target`);
+      const probe = targets.get(target)?.probe;
+      if (probe === undefined) throw new Error(`${entry}.target must name a registered target`);
+      if ((probe.kind ?? "http") !== BUSINESS_TEST_KIND[test]) {
+        throw new Error(`${entry}.test does not match the target probe kind`);
+      }
+      validateBusinessProbeScope(probe, `${entry}.target`);
+      return { id, target, test };
+    });
+    return { name, mode, checks: bindings };
+  });
+}
+
 export function validateConfig(value: unknown): Config {
   if (!isRecord(value) || !Array.isArray(value.targets)) {
     throw new Error("config.targets must be an array");
   }
-  rejectUnknownFields(value, "config", ["targets"]);
+  rejectUnknownFields(value, "config", ["targets", "businesses"]);
   const targets = value.targets.map(validateTarget);
   const byName = new Map<string, TargetConfig>();
   for (const target of targets) {
@@ -609,7 +671,7 @@ export function validateConfig(value: unknown): Config {
     visit(target.name);
   }
 
-  return { targets };
+  return { targets, ...(value.businesses === undefined ? {} : { businesses: validateBusinesses(value.businesses, byName) }) };
 }
 
 export async function loadConfig(path: string): Promise<Config> {

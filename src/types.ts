@@ -175,6 +175,19 @@ export type TargetConfig = {
 
 export type Config = {
   targets: TargetConfig[];
+  businesses?: BusinessConfig[];
+};
+
+export const BUSINESS_TEST_KIND = {
+  "http-health": "http", "http-response": "http", "tcp-connect": "tcp",
+  "launchd-loaded": "launchd", "launchd-running": "launchd",
+} as const;
+
+export type BusinessTest = keyof typeof BUSINESS_TEST_KIND;
+export type BusinessConfig = {
+  name: string;
+  mode: CompositeProbeSettings["mode"];
+  checks: { id: string; target: string; test: BusinessTest }[];
 };
 
 export type ProbeVerdict = "healthy" | "unhealthy" | "indeterminate";

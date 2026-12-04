@@ -32,6 +32,7 @@ import type {
   TcpObservation,
   TcpProbeSettings,
 } from "../types.ts";
+import { combineVerdicts } from "../verdict.ts";
 import {
   parseIfconfigOutput,
   parseLaunchctlPrint,
@@ -136,13 +137,7 @@ async function probeComposite(
       ...(event?.status === undefined ? {} : { status: event.status }),
     };
   }));
-  const decisive = settings.mode === "all" ? "unhealthy" : "healthy";
-  let verdict: ProbeVerdict = settings.mode === "all" ? "healthy" : "unhealthy";
-  if (checks.some((check) => check.verdict === decisive)) {
-    verdict = decisive;
-  } else if (checks.some((check) => check.verdict === "indeterminate")) {
-    verdict = "indeterminate";
-  }
+  const verdict = combineVerdicts(settings.mode, checks.map((check) => check.verdict));
   return {
     ok: verdict === "healthy",
     kind: "composite",

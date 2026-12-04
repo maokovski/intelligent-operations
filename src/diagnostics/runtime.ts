@@ -1,6 +1,8 @@
 import { addAbortListener } from "node:events";
-import { validateProbeTimeout } from "../config.ts";
+import { MAX_COMPOSITE_CHECKS, validateProbeTimeout } from "../config.ts";
+import type { BusinessConfig } from "../types.ts";
 import type { LocalEvidence, LocalEvidenceKind, ProbeAssessment, ProbeVerdict } from "../types.ts";
+import { combineVerdicts } from "../verdict.ts";
 
 type Fact = LocalEvidence<LocalEvidenceKind>;
 type Description = { id: string; target: string; question: string; evidenceKind: LocalEvidenceKind };
@@ -12,7 +14,9 @@ export type BoundCapability<F extends Fact> =
   | (ReadDescription & { run: (signal: AbortSignal, timeoutMs: number) => Promise<F> })
   | (TestDescription & { run: (fact: F) => ProbeAssessment });
 
-type Goal = { target: string; testId: string };
+type Goal = { target: string } & (
+  { testId: string } | { mode: BusinessConfig["mode"]; testIds: readonly string[] }
+);
 type Step = {
   id: string;
   reason: string;
@@ -56,8 +60,9 @@ async function awaitDecision(decide: Decide, input: DecisionInput, signal: Abort
   }
 }
 
-export function diagnosisLimits({ maxSteps = 5, timeoutMs = 15_000 }: DiagnosisOptions) {
-  if (!Number.isInteger(maxSteps) || maxSteps < 0 || maxSteps > 5) throw new RangeError("invalid step budget");
+export function diagnosisLimits(options: DiagnosisOptions, ceiling = 5) {
+  const { maxSteps = ceiling, timeoutMs = 15_000 } = options;
+  if (!Number.isInteger(maxSteps) || maxSteps < 0 || maxSteps > ceiling) throw new RangeError("invalid step budget");
   validateProbeTimeout(timeoutMs, "diagnosis timeout");
   return { maxSteps, timeoutMs };
 }
@@ -65,11 +70,16 @@ export function diagnosisLimits({ maxSteps = 5, timeoutMs = 15_000 }: DiagnosisO
 export async function runDiagnosis<F extends Fact>(
   goal: Goal, capabilities: readonly BoundCapability<F>[], decide: Decide, options: DiagnosisOptions = {},
 ): Promise<DiagnosisReport> {
-  const { maxSteps, timeoutMs } = diagnosisLimits(options);
   const { signal: parentSignal } = options;
+  const mode = "mode" in goal ? goal.mode : undefined;
+  const testIds = "testId" in goal ? [goal.testId] : [...goal.testIds];
+  const { maxSteps, timeoutMs } = diagnosisLimits(options, mode === undefined ? 5 : testIds.length * 2);
   const catalog = new Map(capabilities.map((capability) => [capability.id, capability]));
-  const goalTest = catalog.get(goal.testId);
-  if (catalog.size !== capabilities.length || goalTest?.kind !== "test" || goalTest.target !== goal.target) {
+  if (catalog.size !== capabilities.length || testIds.length < 1 || testIds.length > MAX_COMPOSITE_CHECKS
+    || new Set(testIds).size !== testIds.length || testIds.some((id) => {
+      const test = catalog.get(id);
+      return test?.kind !== "test" || (mode === undefined && test.target !== goal.target);
+    })) {
     throw new Error("invalid diagnosis bindings");
   }
   const descriptions: readonly CapabilityDescription[] = capabilities.map((capability) => {
@@ -81,6 +91,7 @@ export async function runDiagnosis<F extends Fact>(
   });
   const steps: Step[] = [];
   const facts = new Map<string, F>();
+  const assessments = new Map<string, ProbeVerdict>();
   let verdict: ProbeVerdict = "indeterminate";
   const report = (stopReason: StopReason): DiagnosisReport => ({ target: goal.target, verdict, stopReason, steps });
 
@@ -102,7 +113,7 @@ export async function runDiagnosis<F extends Fact>(
       let decision: Decision;
       try {
         decision = await awaitDecision(decide, {
-          goal: { ...goal },
+          goal: "testIds" in goal ? { ...goal, testIds: [...testIds] } : { ...goal },
           evidence: steps.map((step) => ({ ...step })),
           capabilities: [...descriptions],
         }, signal);
@@ -156,7 +167,9 @@ export async function runDiagnosis<F extends Fact>(
           }
           if (evidenceId !== fact.id) throw new Error("invalid test evidence reference");
           steps.push({ ...step, outcome: "completed", evidenceId, verdict: assessment, status });
-          if (id === goal.testId) verdict = assessment;
+          assessments.set(id, assessment);
+          verdict = "testId" in goal ? assessments.get(goal.testId) ?? "indeterminate"
+            : combineVerdicts(goal.mode, testIds.map((testId) => assessments.get(testId)));
         }
       } catch {
         const interrupted = interruption();

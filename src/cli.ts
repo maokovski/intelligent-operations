@@ -4,6 +4,7 @@ import { loadConfig } from "./config.ts";
 import { createLaunchAgentService } from "./deploy/launch-agent.ts";
 import { deployWatch } from "./deploy/watch.ts";
 import { diagnoseLocalTarget } from "./diagnostics/local.ts";
+import { diagnoseBusiness } from "./diagnostics/business.ts";
 import { defaultStateDir, readRecentIncidents } from "./incidents/store.ts";
 import { describeProbe, probe } from "./monitor/probe.ts";
 import { readWatchRuntime, startWatchRuntime } from "./monitor/watch-runtime.ts";
@@ -20,7 +21,7 @@ Usage:
   node src/cli.ts validate  --config <path> [--probe] [--target <name>]
   node src/cli.ts list      --config <path>
   node src/cli.ts probe     --config <path> --target <name>
-  node src/cli.ts diagnose  --config <path> --target <name>
+  node src/cli.ts diagnose  --config <path> (--target <name> | --business <name>)
   node src/cli.ts handle    --config <path> --target <name>
   node src/cli.ts watch     --config <path> [--target <name>] [--all-records]
   node src/cli.ts deploy    --config <path> [--probe]
@@ -34,7 +35,7 @@ Commands:
   validate   Validate config schema, capability catalog, and optional read-only probes.
   list       Show configured targets and whether recovery is authorized.
   probe      Run one read-only health probe; exit 0 when healthy.
-  diagnose   Diagnose one configured loopback HTTP or launchd target with bounded read-only checks.
+  diagnose   Run bounded read-only checks for a configured target or business.
   handle     Run one incident loop (probe, guardrails, route, recovery, verify, record);
              exit 0 on healthy/recovered/resolved_externally/stopped, 1 on escalated/unknown.
   watch      Run periodic monitoring loops until SIGINT or SIGTERM.
@@ -47,6 +48,7 @@ Commands:
 Options:
   -c, --config <path>   Target configuration JSON (default: config/targets.json)
   -t, --target <name>   Target name filter
+      --business <name> Select a configured business for diagnose
       --probe           Run read-only preflight probes for validate or deploy
       --all-records     Emit every watch cycle to stdout, including healthy heartbeats
       --runtime         Read watch startup configuration from IOA_STATE_DIR
@@ -98,6 +100,7 @@ async function main(argv: string[]): Promise<number> {
     options: {
       config: { type: "string", short: "c" },
       target: { type: "string", short: "t" },
+      business: { type: "string" },
       probe: { type: "boolean" },
       "all-records": { type: "boolean" },
       runtime: { type: "boolean" },
@@ -120,6 +123,11 @@ async function main(argv: string[]): Promise<number> {
 
   if (values["all-records"] === true && command !== "watch") {
     process.stderr.write("--all-records requires watch\n");
+    return 2;
+  }
+
+  if (values.business !== undefined && command !== "diagnose") {
+    process.stderr.write("--business requires diagnose\n");
     return 2;
   }
 
@@ -150,9 +158,10 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (command === "diagnose" && (
-    positionals.length !== 1 || !values.target || values.probe || values.limit !== undefined
+    positionals.length !== 1 || (values.target === undefined) === (values.business === undefined)
+    || (values.target ?? values.business) === "" || values.probe || values.limit !== undefined
   )) {
-    process.stderr.write("diagnose requires --target and accepts only --config and --target\n");
+    process.stderr.write("diagnose requires exactly one of --target or --business\n");
     return 2;
   }
 
@@ -185,8 +194,11 @@ async function main(argv: string[]): Promise<number> {
 
   if (command === "diagnose") {
     const target = config.targets.find(({ name }) => name === values.target);
-    if (target === undefined) {
-      process.stderr.write("unknown diagnosis target\n");
+    const business = config.businesses?.find(({ name }) => name === values.business);
+    const run = target !== undefined ? (signal: AbortSignal) => diagnoseLocalTarget(target, config.targets, { signal })
+      : business !== undefined ? (signal: AbortSignal) => diagnoseBusiness(business, config.targets, { signal }) : undefined;
+    if (run === undefined) {
+      process.stderr.write(values.business === undefined ? "unknown diagnosis target\n" : "unknown diagnosis business\n");
       return 2;
     }
     const controller = new AbortController();
@@ -194,7 +206,7 @@ async function main(argv: string[]): Promise<number> {
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     try {
-      const report = await diagnoseLocalTarget(target, config.targets, { signal: controller.signal });
+      const report = await run(controller.signal);
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       if (report.stopReason === "cancelled" || report.stopReason === "timeout") return 2;
       return report.verdict === "healthy" ? 0 : report.verdict === "unhealthy" ? 1 : 2;
