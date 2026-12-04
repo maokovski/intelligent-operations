@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { validateConfig } from "../src/config.ts";
 import { diagnoseBusiness } from "../src/diagnostics/business.ts";
 import { diagnoseLocalTarget } from "../src/diagnostics/local.ts";
+import type { BusinessTest, TargetConfig } from "../src/types.ts";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -83,6 +84,9 @@ test("business composition runs two declarations on the same runtime and short-c
   state = "waiting";
   const stopped = await execute("app-http");
   assert.equal(stopped.verdict, "unhealthy");
+  assert.equal(stopped.stopReason, "policy-stopped");
+  assert.ok("policyReason" in stopped);
+  assert.equal(stopped.policyReason, "combination-decided");
   assert.deepEqual(stopped.checks.map(({ verdict }) => verdict), ["unhealthy", "not-evaluated"]);
   assert.equal(requests, 1);
 
@@ -209,4 +213,31 @@ test("business TCP accepts equivalent IPv6 loopback literals and rejects non-loo
   for (const host of ["::2", "0:0:0:0:0:0:0:2", "::ffff:127.0.0.1"]) {
     assert.throws(() => validateConfig(input(host)), /literal loopback IP/);
   }
+});
+
+test("direct business binding rejects out-of-scope HTTP and TCP targets before any probe", async (t) => {
+  let connections = 0;
+  const server = createServer((_req, res) => res.end("fixture"));
+  server.on("connection", () => { connections++; });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const port = (server.address() as AddressInfo).port;
+  const cases: readonly [TargetConfig["probe"], BusinessTest][] = [
+    [{ kind: "http", url: `http://localhost:${port}/health` }, "http-health"],
+    [{ kind: "tcp", host: "::ffff:127.0.0.1", port }, "tcp-connect"],
+  ];
+  for (const [probe, test] of cases) {
+    const { targets } = validateConfig({ targets: [
+      { name: "permitted", probe: { kind: "tcp", host: "127.0.0.1", port } },
+      { name: "outside", probe },
+    ] });
+    await assert.rejects(diagnoseBusiness({ name: "direct", mode: "all", checks: [
+      { id: "a-permitted", target: "permitted", test: "tcp-connect" },
+      { id: "b-outside", target: "outside", test },
+    ] }, targets), /literal loopback IP/);
+  }
+  assert.equal(connections, 0);
 });

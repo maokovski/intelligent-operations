@@ -581,6 +581,14 @@ function isBusinessTest(value: unknown): value is BusinessTest {
   return typeof value === "string" && Object.hasOwn(BUSINESS_TEST_KIND, value);
 }
 
+export function validateBusinessProbeScope(probe: ProbeSettings, field: string): void {
+  const host = probe.kind === "tcp" ? probe.host
+    : probe.kind === "http" || probe.kind === undefined ? new URL(probe.url).hostname : undefined;
+  if (host !== undefined && !isLoopbackIp(host === "[::1]" && probe.kind !== "tcp" ? "::1" : host)) {
+    throw new Error(`${field} must use a literal loopback IP`);
+  }
+}
+
 function validateBusinesses(value: unknown, targets: ReadonlyMap<string, TargetConfig>): BusinessConfig[] {
   if (!Array.isArray(value)) throw new Error("config.businesses must be an array");
   const names = new Set<string>();
@@ -610,11 +618,7 @@ function validateBusinesses(value: unknown, targets: ReadonlyMap<string, TargetC
       if ((probe.kind ?? "http") !== BUSINESS_TEST_KIND[test]) {
         throw new Error(`${entry}.test does not match the target probe kind`);
       }
-      const host = probe.kind === "tcp" ? probe.host
-        : probe.kind === "http" || probe.kind === undefined ? new URL(probe.url).hostname : undefined;
-      if (host !== undefined && !isLoopbackIp(host === "[::1]" && probe.kind !== "tcp" ? "::1" : host)) {
-        throw new Error(`${entry}.target must use a literal loopback IP`);
-      }
+      validateBusinessProbeScope(probe, `${entry}.target`);
       return { id, target, test };
     });
     return { name, mode, checks: bindings };

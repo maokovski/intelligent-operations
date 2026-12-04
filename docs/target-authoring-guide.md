@@ -255,3 +255,4 @@ node src/cli.ts diagnose --config config/targets.json --business application-hea
 - 每个业务声明包含 1–8 项具名判据，使用 `all` 或 `any`。允许的判据是 `http-health`、`http-response`、`tcp-connect`、`launchd-loaded` 和 `launchd-running`。判据必须与目标的探针类型匹配。HTTP 和 TCP 仅接受字面回环地址，HTTP 沿用环境代理限制。
 - 程序优先使用已采集的事实。需要新事实时按检查 ID 确定顺序。同一登记目标每轮最多读取一次，多个 Test 可关联同一个证据 ID。HTTP 正文只在同一目标绑定了需要 JSON 判定的 `http-health` 时读取。`all` 遇到明确失败时结束，`any` 遇到明确通过时结束。
 - JSON 报告用 `not-evaluated` 表示尚未执行的判据，已执行但无法判定时使用 `indeterminate`。每轮总限时为 15 秒，最多执行检查数两倍的 Read 和 Test。配置在任何探测前校验，现有巡检、恢复和 `diagnose --target` 继续使用各自入口。
+- `all` 遇到明确失败时，报告 `verdict: unhealthy`、`stopReason: policy-stopped` 和 `policyReason: combination-decided`，退出码为 `1`。这表示诊断已正常完成并得出业务异常结论。

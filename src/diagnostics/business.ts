@@ -1,3 +1,4 @@
+import { validateBusinessProbeScope } from "../config.ts";
 import type { BusinessConfig, TargetConfig } from "../types.ts";
 import { combineVerdicts } from "../verdict.ts";
 import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
@@ -35,6 +36,7 @@ export async function diagnoseBusiness(
     if (registered === undefined) throw new Error("business target is not registered");
     const readId = `read:${target}`;
     if (!readings.has(readId)) {
+      validateBusinessProbeScope(registered.probe, "business target");
       readings.set(readId, bindRead(registered, readId, {
         launchd: options.launchd, readHttpBody: httpHealthTargets.has(target),
       }));
