@@ -26,10 +26,10 @@
 ## 总体架构
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="Intelligent Operations — Architecture concept: Capability Library (Read, Test, Supervised Write), Dynamic Composition assembled live from base capabilities, and on-demand local LLM escalation" width="100%">
+  <img src="https://raw.githubusercontent.com/maokovski/intelligent-operations/main/docs/assets/architecture.jpg" alt="可组合运维工具的概念插画，Read、Test 与受监督的 Write 模块通过导轨连接" width="100%">
 </p>
 
-> 底层工具库提供静态登记的 `Read / Test / Write` 基础能力（其中写入始终受 `Supervisor` 安全边界约束），上层围绕业务判据按证据现场动态组合步骤，疑难故障可按需路由升级至本地小模型（后续研究）并在同一边界内返回候选步骤。运行入口上，`diagnose` 全程停留在只读闭环，`handle --business` 的写申请与 `watch` / `handle --target` 的周期观测统一收口至 Supervisor 执行护栏与独立复查（业务处置完成后还需重评业务总体判据）。详细的恢复控制流与生命周期状态机见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)。
+> 图中的三种模块代表可组合的运维工具。`Read` 采集事实，`Test` 按判据评估证据，`Write` 经 Supervisor 授权后执行变更。Logic 根据业务判据和本轮证据选择需要的工具。`diagnose` 只使用 Read 和 Test。`handle --business` 满足条件时可申请一次 Write，随后独立复查目标并重新评估业务判据。目标巡检及处置流程见[架构与验证基线](https://github.com/maokovski/intelligent-operations/blob/main/Intelligent_Operations_Architecture_V0.1.md)。
 
 ## 核心能力与边界
 
