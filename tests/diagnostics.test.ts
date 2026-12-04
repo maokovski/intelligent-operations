@@ -3,7 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { diagnoseLocalTarget } from "../src/diagnostics/local.ts";
 import { runDiagnosis } from "../src/diagnostics/runtime.ts";
-import type { BoundCapability, Decide, Decision } from "../src/diagnostics/runtime.ts";
+import type { BoundCapability, BoundWrite, Decide, Decision } from "../src/diagnostics/runtime.ts";
 import type { TargetConfig, TcpEvidence } from "../src/types.ts";
 
 test("launchd diagnosis uses one Read for loading and running assessments", async () => {
@@ -144,6 +144,42 @@ test("the executor rejects unknown, repeated, and mismatched capability requests
     ({ id: evidence.length === 0 ? read.id : assess.id, reason: "test" }));
   assert.equal(mismatched.stopReason, "no-progress");
   assert.deepEqual(calls, ["read", "read"]);
+});
+
+test("runtime gates Write on evidence and never dispatches again within the run", async () => {
+  const { read, assess } = fixture();
+  assert.equal(assess.kind, "test");
+  const failed = { ...assess, run: (fact: TcpEvidence) => ({ ...assess.run(fact), verdict: "unhealthy" as const }) };
+  const goal = { target: "business", mode: "all" as const, testIds: [assess.id] };
+  let dispatches = 0;
+  const write: BoundWrite = {
+    kind: "write", id: "change", question: "Change?", target: assess.target, requires: assess.id,
+    async run() {
+      dispatches++;
+      return { action: "completed", verification: "healthy" };
+    },
+  };
+  const choose = (id: string) => ({ id, reason: "test" });
+  const capabilities = [read, failed, write];
+  const premature = await runDiagnosis(goal, capabilities, () => choose(write.id));
+  assert.equal(premature.stopReason, "write-blocked");
+  const inject = await runDiagnosis(goal, capabilities, ({ evidence }) =>
+    evidence.length === 0 ? choose(read.id) : evidence.length === 1 ? choose(assess.id)
+      : { ...choose(write.id), args: ["unexpected"] });
+  assert.equal(inject.stopReason, "write-blocked");
+  assert.equal(dispatches, 0);
+
+  const repeat = await runDiagnosis(goal, capabilities, ({ evidence }) =>
+    dispatches > 0 ? choose(write.id) : choose([read.id, assess.id, write.id][evidence.length]!));
+  assert.equal(repeat.stopReason, "write-blocked");
+  assert.equal(repeat.recovery, "indeterminate");
+  assert.equal(dispatches, 1);
+
+  const reuse = await runDiagnosis(goal, capabilities, ({ evidence, lastWrite }) =>
+    lastWrite?.action === "completed" ? choose(assess.id) : choose([read.id, assess.id, write.id][evidence.length]!));
+  assert.equal(reuse.stopReason, "no-progress");
+  assert.equal(reuse.verdict, "indeterminate");
+  assert.equal(dispatches, 2);
 });
 
 function deferred<T>() {

@@ -4,15 +4,23 @@ import { combineVerdicts } from "../verdict.ts";
 import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
 import type { DiagnosticFact, LaunchdOptions } from "./probes.ts";
 import { diagnosisLimits, runDiagnosis } from "./runtime.ts";
-import type { BoundCapability, Decide, DiagnosisOptions } from "./runtime.ts";
+import type { BoundCapability, BoundWrite, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
 
 const decideBusiness: Decide = ({ goal, evidence, capabilities }) => {
   if (!("testIds" in goal)) return { stop: true };
   const completed = new Map(evidence.filter(({ outcome }) => outcome === "completed").map((step) => [step.id, step]));
-  if (combineVerdicts(goal.mode, goal.testIds.map((id) => completed.get(id)?.verdict)) !== "indeterminate") {
+  const verdict = combineVerdicts(goal.mode, goal.testIds.map((id) => completed.get(id)?.verdict));
+  const write = capabilities.find(({ kind }) => kind === "write");
+  const triggerId = write?.kind === "write" ? write.requires : undefined;
+  const trigger = triggerId === undefined ? undefined : completed.get(triggerId);
+  if (verdict === "unhealthy" && write !== undefined && trigger?.verdict === "unhealthy") {
+    return { id: write.id, reason: "business-and-write-condition-failed" };
+  }
+  const needsTrigger = verdict === "unhealthy" && triggerId !== undefined && trigger === undefined;
+  if (verdict !== "indeterminate" && !needsTrigger) {
     return { stop: true, reason: "combination-decided" };
   }
-  const pending = goal.testIds.filter((id) => !completed.has(id));
+  const pending = needsTrigger ? [triggerId] : goal.testIds.filter((id) => !completed.has(id));
   if (pending.length === 0) return { stop: true, reason: "conditions-exhausted" };
   const tests = capabilities.filter((capability) => capability.kind === "test")
     .filter(({ id }) => pending.includes(id));
@@ -22,12 +30,13 @@ const decideBusiness: Decide = ({ goal, evidence, capabilities }) => {
   return next === undefined ? { stop: true } : { id: next.requires, reason: "required-evidence-missing" };
 };
 
-/** Binds a business and its targets from the same validated configuration. */
-export async function diagnoseBusiness(
+type BusinessOptions = DiagnosisOptions & { launchd?: LaunchdOptions };
+
+export async function runBusiness(
   business: BusinessConfig, targets: readonly TargetConfig[],
-  options: DiagnosisOptions & { launchd?: LaunchdOptions } = {},
+  options: BusinessOptions, write?: BoundWrite,
 ) {
-  diagnosisLimits(options, 2 * business.checks.length);
+  diagnosisLimits(options, write === undefined ? 2 * business.checks.length : 4 * business.checks.length + 1);
   const checks = [...business.checks].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const httpHealthTargets = new Set(checks.filter(({ test }) => test === "http-health").map(({ target }) => target));
   const readings = new Map<string, BoundCapability<DiagnosticFact>>();
@@ -45,13 +54,13 @@ export async function diagnoseBusiness(
   });
 
   const goal = { target: business.name, mode: business.mode, testIds: checks.map(({ id }) => id) };
-  const blocked = options.signal?.aborted ? "cancelled"
-    : [...readings.values()].some(({ evidenceKind }) => evidenceKind === "http") && envProxyEnabled() ? "proxy-enabled"
-    : undefined;
-  const report = blocked === undefined
-    ? await runDiagnosis(goal, [...readings.values(), ...tests], decideBusiness, options)
+  const proxyEnabled = [...readings.values()].some(({ evidenceKind }) => evidenceKind === "http") && envProxyEnabled();
+  const blocked = options.signal?.aborted ? "cancelled" : proxyEnabled ? "proxy-enabled" : undefined;
+  const report: Omit<DiagnosisReport, "stopReason"> & { stopReason: DiagnosisReport["stopReason"] | "proxy-enabled" } = blocked === undefined
+    ? await runDiagnosis(goal, [...readings.values(), ...tests, ...(write === undefined ? [] : [write])], decideBusiness, options)
     : { target: goal.target, verdict: "indeterminate" as const, stopReason: blocked, steps: [] };
-  const results = new Map(report.steps.filter(({ verdict }) => verdict !== undefined).map((step) => [step.id, step]));
+  const results = new Map(report.steps.filter(({ verdict, phase }) => verdict !== undefined &&
+    (report.recovery === undefined || phase === "after-write")).map((step) => [step.id, step]));
   return {
     ...report,
     mode: business.mode,
@@ -60,4 +69,9 @@ export async function diagnoseBusiness(
       return { id, target, test, verdict: observed?.verdict ?? "not-evaluated", evidenceId: observed?.evidenceId };
     }),
   };
+}
+
+/** Binds a read-only business and its targets from the same validated configuration. */
+export function diagnoseBusiness(business: BusinessConfig, targets: readonly TargetConfig[], options: BusinessOptions = {}) {
+  return runBusiness(business, targets, options);
 }

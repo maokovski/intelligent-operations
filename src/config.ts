@@ -589,14 +589,24 @@ export function validateBusinessProbeScope(probe: ProbeSettings, field: string):
   }
 }
 
+export function businessWriteProbes(target: TargetConfig, targets: readonly TargetConfig[]): ProbeSettings[] {
+  const probes = [target.probe, ...(target.verification?.probe ? [target.verification.probe] : [])];
+  for (const name of target.dependsOn ?? []) {
+    const parent = targets.find((candidate) => candidate.name === name);
+    if (parent === undefined) throw new Error("business Write dependency is not registered");
+    probes.push(parent.probe);
+  }
+  return probes;
+}
+
 function validateBusinesses(value: unknown, targets: ReadonlyMap<string, TargetConfig>): BusinessConfig[] {
   if (!Array.isArray(value)) throw new Error("config.businesses must be an array");
   const names = new Set<string>();
   return value.map((business: unknown, index) => {
     const field = `businesses[${index}]`;
     if (!isRecord(business)) throw new Error(`${field} must be an object`);
-    rejectUnknownFields(business, field, ["name", "mode", "checks"]);
-    const { name, mode, checks } = business;
+    rejectUnknownFields(business, field, ["name", "mode", "checks", "write"]);
+    const { name, mode, checks, write } = business;
     if (!isCompositeCheckId(name) || names.has(name)) throw new Error(`${field}.name must be a unique business ID`);
     names.add(name);
     if (mode !== "all" && mode !== "any") throw new Error(`${field}.mode must be all or any`);
@@ -621,7 +631,23 @@ function validateBusinesses(value: unknown, targets: ReadonlyMap<string, TargetC
       validateBusinessProbeScope(probe, `${entry}.target`);
       return { id, target, test };
     });
-    return { name, mode, checks: bindings };
+    if (write === undefined) return { name, mode, checks: bindings };
+    const writeField = `${field}.write`;
+    if (!isRecord(write)) throw new Error(`${writeField} must be an object`);
+    rejectUnknownFields(write, writeField, ["target", "when"]);
+    const { target, when } = write;
+    const registered = typeof target === "string" ? targets.get(target) : undefined;
+    if (registered === undefined) throw new Error(`${writeField}.target must name a registered target`);
+    if (typeof when !== "string" || !bindings.some((binding) => binding.id === when && binding.target === target)) {
+      throw new Error(`${writeField}.when must name a Test on the Write target`);
+    }
+    for (const probe of businessWriteProbes(registered, [...targets.values()])) {
+      if (probe.kind !== undefined && probe.kind !== "http" && probe.kind !== "tcp" && probe.kind !== "launchd") {
+        throw new Error(`${writeField} requires local HTTP, TCP or launchd probes`);
+      }
+      validateBusinessProbeScope(probe, writeField);
+    }
+    return { name, mode, checks: bindings, write: { target: registered.name, when } };
   });
 }
 

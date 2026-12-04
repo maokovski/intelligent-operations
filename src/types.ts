@@ -188,9 +188,18 @@ export type BusinessConfig = {
   name: string;
   mode: CompositeProbeSettings["mode"];
   checks: { id: string; target: string; test: BusinessTest }[];
+  write?: { target: string; when: string };
 };
 
 export type ProbeVerdict = "healthy" | "unhealthy" | "indeterminate";
+
+export type WriteResult = {
+  action: "not-started" | "completed" | "failed" | "unknown";
+  reason?: "local-scope-unavailable";
+  verification?: ProbeVerdict;
+  incidentId?: string;
+  incidentOutcome?: IncidentOutcome;
+};
 
 export type CompositeProbeEvidence = {
   mode: CompositeProbeSettings["mode"];
