@@ -3,7 +3,8 @@ import {
   ALLOWED_COMMAND_PROBE, boundedInt, DEFAULT_RECOVERY_TIMEOUT_MS, isAllowedCommandProbe, isCompositeCheckId,
   isLeafProbeKind, isRecord, LEAF_PROBE_FIELDS,
   MAX_COMPOSITE_CHECKS, MAX_TIMEOUT_MS, nonNegativeInt, optionalInt, positiveInt, rejectUnknownFields, validateHttpReadRequest,
-  validateHttpTestConditions, validateLaunchdService, validateProbeTimeout, validateRestartCommand, validateTcpEndpoint,
+  validateHttpTestConditions, validateInterfaceName, validateLaunchdService, validateProbeTimeout, validateRestartCommand,
+  validateTcpEndpoint,
 } from "./config-values.ts";
 import { resolveTest, resolveWrite } from "./tools/binding.ts";
 import { isBusinessTest } from "./tools/registry.ts";
@@ -18,7 +19,6 @@ const SEVERITIES = new Set<Severity>(["critical", "high", "medium", "low", "info
 const PRIORITIES = new Set<Priority>(["P0", "P1", "P2", "P3", "P4"]);
 const HANDLERS = new Set<HandlerPolicy>(["observe", "deterministic", "local-agent", "escalate"]);
 const ESCALATE_OUTCOMES = new Set<EscalateOutcome>(["escalated", "unknown"]);
-const INTERFACE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DNS_HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
 function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
@@ -85,15 +85,7 @@ function validateLeafProbe(probe: unknown, where: string): LeafProbeSettings {
     }
 
     case "interface": {
-      const iface = probe.interface;
-      if (
-        typeof iface !== "string" ||
-        iface.length === 0 ||
-        iface.length > 32 ||
-        !INTERFACE_NAME_RE.test(iface)
-      ) {
-        throw new Error(`${where}.probe.interface must match ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ (1-32 chars)`);
-      }
+      const iface = validateInterfaceName(probe.interface, `${where}.probe.interface`);
       if (probe.requireIpv4 !== undefined && typeof probe.requireIpv4 !== "boolean") {
         throw new Error(`${where}.probe.requireIpv4 must be a boolean`);
       }

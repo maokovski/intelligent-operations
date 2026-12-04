@@ -17,6 +17,7 @@ const COMPOSITE_CHECK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 export const ALLOWED_COMMAND_PROBE = ["/usr/sbin/scutil", "--dns"] as const;
 const LAUNCHD_LABEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const LAUNCHD_DOMAIN_RE = /^(gui\/\d+|user\/\d+|system)$/;
+const INTERFACE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 // Check the full argv in both config loading and probe execution.
 export function isAllowedCommandProbe(argv: unknown): argv is [string, string] {
@@ -195,4 +196,11 @@ export function validateLaunchdService(
     throw new Error(`${field}.domain must match gui/<uid>, user/<uid>, or system`);
   }
   return { label, ...(domain === undefined ? {} : { domain }) };
+}
+
+export function validateInterfaceName(value: unknown, field = "interface"): string {
+  if (typeof value !== "string" || value.length > 32 || !INTERFACE_NAME_RE.test(value)) {
+    throw new Error(`${field} must match ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ (1-32 chars)`);
+  }
+  return value;
 }

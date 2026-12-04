@@ -103,6 +103,39 @@ node src/cli.ts handle --config "$ioa_config" --business app
 
 动作可能已执行但结果未知时，`status` 的 `actionReviewRequiredAt` 表示该目标的自动写入已挂起。业务回执和事故记录会指出待复核的动作。目标探针仍可采样并结案，写入保护继续适用于 `watch`、`handle --target` 和 `handle --business`。`resume` 只解除维护暂停。当前版本保留现场供后续诊断，动作复核和放行流程待后续实现。
 
+## 新增领域工具
+
+以 [`src/tools/contracts.ts`](../src/tools/contracts.ts) 中的接口为准。每种工具有稳定 ID、用途描述及明确的输入和输出。先在同一领域定义原语和绑定，再将 Read、Test 或 Write 登记到静态注册表。
+
+| 工具 | 开发与验证要求 |
+|---|---|
+| Read | 声明适用的目标配置和输出证据类型。绑定时校验目标与参数，执行时遵守取消和超时。采样结果携带目标、来源、时间及证据 ID，只保留判定所需事实。 |
+| Test | 用配置中的 Test ID 登记并引用实际登记的 Read。按目标配置绑定判据，使用该 Read 的证据返回三态判定和证据 ID。测试同一份事实能否供不同判据复用。 |
+| Write | 用可信入口登记适配器，绑定预授权目标和触发 Test。由 Supervisor 在目标锁内复核前置条件、执行授权与预算、未知动作保护及独立复查。测试未授权、重复调用和异常中断的实际副作用。 |
+
+接入后用独立调用验证工具契约，用声明式业务验证与其他工具的组合，补测非法绑定和既有安全回归。新增领域所需的证据定义与静态注册应当可从 diff 中识别。
+
+### Interface 示例
+
+配置 macOS 本机回环接口和隔离 HTTP 服务，再运行 `node src/cli.ts diagnose --config <path> --business local-service`。HTTP 示例假定已在本机运行 `node tests/fixtures/service.mjs 18080`。
+
+```json
+{
+  "targets": [
+    { "name": "nic", "probe": { "kind": "interface", "interface": "lo0", "requireIpv4": true } },
+    { "name": "app", "probe": { "kind": "http", "url": "http://127.0.0.1:18080/health" } }
+  ],
+  "businesses": [
+    { "name": "local-service", "mode": "all", "checks": [
+      { "id": "a-interface", "target": "nic", "test": "interface-ready" },
+      { "id": "b-http", "target": "app", "test": "http-health" }
+    ] }
+  ]
+}
+```
+
+`interface-ready` 和 Interface 巡检共用同一判据。macOS 取证包含实际读到的 `UP`、`RUNNING`、可用的链路状态和 IPv4 存在性。其他平台沿用地址列表判定，只记录有无地址条目及是否存在 IPv4。`requireIpv4` 由 Test 应用，原始地址和命令输出不进入业务报告。Interface 可用于业务 Read/Test，Supervisor Write 的目标、复查与直接依赖仍遵循原有探针范围。
+
 ## 可复制的只读配置
 
 以下一份配置同时观察本地 HTTP 服务、网卡、DNS 和有依赖的 TCP 目标。将端点、域名和网卡名换成实际要观察的目标。示例中的 TCP 目标和 HTTP 目标指向同一个测试服务，便于在本机试跑。可在仓库根目录运行 `node tests/fixtures/service.mjs 18080` 启动该服务。

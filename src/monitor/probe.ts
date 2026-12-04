@@ -3,7 +3,8 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
 import {
-  isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions, validateLaunchdService,
+  isAllowedCommandProbe, isHttpStatus, validateHttpReadRequest, validateHttpTestConditions, validateInterfaceName,
+  validateLaunchdService,
   validateProbeTimeout, validateTcpEndpoint,
 } from "../config-values.ts";
 import type {
@@ -16,7 +17,7 @@ import type {
   HttpEvidence,
   HttpReadRequest,
   HttpTestConditions,
-  InterfaceProbeSettings,
+  InterfaceEvidence,
   JsonFieldCheck,
   LaunchdEvidence,
   LaunchdProbeSettings,
@@ -34,7 +35,7 @@ import type {
 } from "../types.ts";
 import { combineVerdicts } from "../verdict.ts";
 import {
-  parseIfconfigOutput,
+  parseIfconfigFlags,
   parseLaunchctlPrint,
   runBoundedCommand,
   sanitizeSummary,
@@ -501,49 +502,87 @@ export function testLaunchdEvidence(evidence: LaunchdEvidence, requireRunning = 
   });
 }
 
-async function probeInterface(
-  config: InterfaceProbeSettings,
-  timeoutMs: number,
-  activeSignal: AbortSignal | undefined,
-  options: ProbeOptions,
-): Promise<ProbeObservation> {
-  const platform = options.platform ?? process.platform;
-  const requireIpv4 = config.requireIpv4 ?? false;
+export async function readInterfaceEvidence(
+  interfaceName: string, timeoutMs: number,
+  options: Pick<ProbeOptions, "platform" | "signal" | "commandRunner" | "networkInterfacesImpl"> = {},
+): Promise<InterfaceEvidence> {
+  validateInterfaceName(interfaceName);
+  validateProbeTimeout(timeoutMs);
+  const started = Date.now();
+  const stamp = () => localEvidence("interface", interfaceName, started);
+  const source = (options.platform ?? process.platform) === "darwin" || options.commandRunner !== undefined
+    ? "ifconfig" : "address-list";
 
-  if (platform === "darwin" || options.commandRunner !== undefined) {
+  if (options.signal?.aborted) {
+    return { ...stamp(), source, outcome: "unobserved", error: "interface probe cancelled" };
+  }
+  if (source === "ifconfig") {
     const runner = options.commandRunner ?? runBoundedCommand;
-    const run = await runner(["ifconfig", config.interface], { timeoutMs, signal: activeSignal });
+    const run = await runner(["ifconfig", interfaceName], { timeoutMs, signal: options.signal });
     const error = commandObservationError(run, "interface", timeoutMs);
-    if (error !== undefined) return indeterminate("interface", error);
+    if (error !== undefined) return { ...stamp(), source, outcome: "unobserved", error };
     if (run.exitCode !== 0) {
-      if (!/does not exist|no such device/i.test(run.stderr)) {
-        return indeterminate("interface", `ifconfig failed (exit ${run.exitCode})`);
+      if (run.exitCode !== null && /does not exist|no such device/i.test(run.stderr)) {
+        return { ...stamp(), source, outcome: "absent", exitCode: run.exitCode };
       }
-      return { ok: false, kind: "interface", status: run.exitCode ?? undefined, error: "interface not found" };
+      return { ...stamp(), source, outcome: "unobserved", error: `ifconfig failed (exit ${run.exitCode})` };
     }
-    return { ...parseIfconfigOutput(run.stdout, requireIpv4), kind: "interface", status: 0 };
+    const flags = parseIfconfigFlags(run.stdout);
+    if (flags === undefined) {
+      return {
+        ...stamp(), source, outcome: "unobserved", status: 0,
+        summary: "interface output invalid", error: "ifconfig output did not contain interface flags",
+      };
+    }
+    return { ...stamp(), source, outcome: "observed", ...flags };
   }
 
-  const ifaceMap = (options.networkInterfacesImpl ?? networkInterfaces)();
-  const entries = ifaceMap[config.interface];
-  if (entries === undefined || entries.length === 0) {
-    return {
-      ok: false,
-      kind: "interface",
-      error: `interface ${config.interface} not found or has no addresses`,
-    };
-  }
+  const interfaces = (options.networkInterfacesImpl ?? networkInterfaces)();
+  const entries = Object.hasOwn(interfaces, interfaceName) ? interfaces[interfaceName] : undefined;
+  if (entries === undefined || entries.length === 0) return { ...stamp(), source, outcome: "absent" };
   const hasIpv4 = entries.some((entry) => entry.family === "IPv4" || entry.family === 4);
-  const summary = `up,ipv4=${hasIpv4 ? "present" : "absent"}`;
-  if (requireIpv4 && !hasIpv4) {
-    return {
-      ok: false,
-      kind: "interface",
-      summary,
-      error: "interface has no IPv4 address",
-    };
+  return { ...stamp(), source, outcome: "observed", hasIpv4 };
+}
+
+export function testInterfaceEvidence(evidence: InterfaceEvidence, requireIpv4 = false): ProbeAssessment {
+  if (!isLocalEvidence(evidence, "interface") || (evidence.source !== "ifconfig" && evidence.source !== "address-list")) {
+    throw new Error("invalid interface evidence");
   }
-  return { ok: true, kind: "interface", summary };
+  if (typeof requireIpv4 !== "boolean") throw new Error("requireIpv4 must be a boolean");
+  if (evidence.outcome === "unobserved") {
+    const { error, summary, status } = evidence;
+    return assess(evidence, { ok: false, indeterminate: true, error, summary, status });
+  }
+  if (evidence.outcome === "absent") {
+    return assess(evidence, evidence.source === "ifconfig"
+      ? { ok: false, status: evidence.exitCode, error: "interface not found" }
+      : { ok: false, error: `interface ${evidence.target} not found or has no addresses` });
+  }
+  if (evidence.outcome !== "observed" || typeof evidence.hasIpv4 !== "boolean") {
+    throw new Error("invalid interface evidence");
+  }
+
+  const ipv4 = `ipv4=${evidence.hasIpv4 ? "present" : "absent"}`;
+  // Preserve the existing address-list summary. It reports address presence, not link flags.
+  let summary = `up,${ipv4}`;
+  let status: number | undefined;
+  if (evidence.source === "ifconfig") {
+    const { up, running, linkStatus } = evidence;
+    if (typeof up !== "boolean" || typeof running !== "boolean"
+      || (linkStatus !== undefined && linkStatus !== "active" && linkStatus !== "inactive" && linkStatus !== "other")) {
+      throw new Error("invalid interface link evidence");
+    }
+    summary = [up ? "up" : "down", running ? "running" : "not-running",
+      ...(linkStatus === undefined ? [] : [`status=${linkStatus}`]), ipv4].join(",");
+    status = 0;
+    if (!up || !running || (linkStatus !== undefined && linkStatus !== "active")) {
+      return assess(evidence, { ok: false, status, summary, error: `interface link not ready (${summary})` });
+    }
+  }
+  if (requireIpv4 && !evidence.hasIpv4) {
+    return assess(evidence, { ok: false, status, summary, error: "interface has no IPv4 address" });
+  }
+  return assess(evidence, { ok: true, status, summary });
 }
 
 function commandObservationError(
@@ -648,9 +687,11 @@ export async function probe(target: TargetConfig, options: ProbeOptions = {}): P
       const evidence = await readLaunchdEvidence(target.probe, timeoutMs, { ...options, signal: activeSignal });
       return probeEvent(testLaunchdEvidence(evidence, target.probe.requireRunning));
     }
-    case "interface":
-      outcome = await probeInterface(target.probe, timeoutMs, activeSignal, options);
-      break;
+    case "interface": {
+      const { interface: interfaceName, requireIpv4 } = target.probe;
+      const evidence = await readInterfaceEvidence(interfaceName, timeoutMs, { ...options, signal: activeSignal });
+      return probeEvent(testInterfaceEvidence(evidence, requireIpv4));
+    }
     case "command":
       outcome = await probeCommand(target.probe, timeoutMs, activeSignal, options);
       break;
