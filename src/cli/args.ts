@@ -25,8 +25,8 @@ const optionHelp = {
   runtime: "    --runtime         Inspect watch startup configuration without loading a config",
   limit: "-n, --limit <n>       Show up to this many records (1–500, default: 20)",
   ttl: "    --ttl <duration>  Pause for whole minutes or hours (default: 30m, max: 2h)",
-  human: "    --human           Print a human-readable status summary",
-  json: "    --json            Print the stable JSON status output",
+  human: "    --human           Print human-readable output",
+  json: "    --json            Print structured output (NDJSON for watch)",
   help: "-h, --help            Show help",
   version: "-V, --version         Show the IOA version",
 } satisfies Record<keyof typeof options, string>;
@@ -46,8 +46,14 @@ const commands = {
   },
   list: {
     usage: "[--config <path>]",
-    summary: "List targets and their recovery authorization.",
+    summary: "List configured targets and businesses, with Watch coverage.",
     options: ["config"],
+    details: "Non-interactive default: legacy target TSV. Use --json for targets and businesses.",
+  },
+  tools: {
+    usage: "",
+    summary: "List registered Read, Test, and Write tools.",
+    options: [],
   },
   probe: {
     usage: "[--config <path>] --target <name>",
@@ -78,9 +84,9 @@ const commands = {
     options: ["config", "probe"],
   },
   status: {
-    usage: "([--config <path>] [--target <name>] | --runtime) [--human | --json]",
+    usage: "([--config <path>] [--target <name>] | --runtime)",
     summary: "Inspect persisted target state or the watch runtime.",
-    options: ["config", "target", "runtime", "human", "json"],
+    options: ["config", "target", "runtime"],
   },
   pause: {
     usage: "[--config <path>] --target <name> [--ttl <duration>]",
@@ -104,14 +110,15 @@ export type Command = keyof typeof commands;
 export function help(command?: Command): string {
   if (command !== undefined) {
     const spec: CommandSpec = commands[command];
-    return `${spec.summary}\n\nUsage: ioa ${command} ${spec.usage}\n`
+    return `${spec.summary}\n\nUsage: ioa ${[command, spec.usage, "[--human | --json]"].filter(Boolean).join(" ")}\n`
       + (spec.details === undefined ? "" : `\n${spec.details}\n`)
-      + `\nOptions:\n${[...spec.options, "help" as const].map((name) => `  ${optionHelp[name]}`).join("\n")}\n`;
+      + `\nOptions:\n${([...spec.options, "human", "json", "help"] as const).map((name) => `  ${optionHelp[name]}`).join("\n")}\n`;
   }
   return "intelligent-operations\n\nUsage: ioa <command> [options]\n\nCommands:\n"
     + Object.entries(commands).map(([name, spec]) => `  ${name.padEnd(10)} ${spec.summary}`).join("\n")
     + `\n\nOptions:\n  ${optionHelp.help}\n  ${optionHelp.version}\n`
     + "\nRun ioa <command> --help for command options.\n"
+    + "Terminal output defaults to a summary. Use --json for structured output.\n"
     + "Use ioa status --runtime to find the active watch configuration. Use -c to select a config explicitly.\n"
     + "Equivalent checkout entry point: node src/cli.ts\n"
     + "State directory: IOA_STATE_DIR (default: ~/.intelligent-operations).\n";
@@ -143,6 +150,10 @@ export function parseCommand(argv: string[]) {
       if (command !== undefined) fail("--version is a global option");
       continue;
     }
+    if (option === "human" || option === "json") {
+      if (command === undefined) fail(`--${option} requires a command`);
+      continue;
+    }
     const key = option as keyof typeof options;
     const spec: CommandSpec | undefined = command === undefined ? undefined : commands[command];
     if (!spec?.options.includes(key)) {
@@ -152,13 +163,13 @@ export function parseCommand(argv: string[]) {
     if (typeof value === "string" && value.trim() === "") fail(`--${option} requires a non-empty value`);
   }
   if (values.help && values.version) fail("--help and --version cannot be used together");
+  if (values.human && values.json) fail("--human and --json cannot be used together");
   if (values.version) return { kind: "version" } as const;
   if (values.help || command === undefined) return { kind: "help", command, exitCode: values.help ? 0 : 2 } as const;
 
   if (values.runtime && (values.config !== undefined || values.target !== undefined)) {
     fail("--runtime requires status without --config or --target");
   }
-  if (values.human && values.json) fail("--human and --json cannot be used together");
   if (command === "diagnose" || command === "handle") {
     if ((values.target === undefined) === (values.business === undefined)) {
       fail(`${command} requires exactly one of --target or --business`);

@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 
 const directory = process.env.IOA_PACKAGE_TEST_DIR;
 if (!directory) throw new Error("the package test directory is required");
+const serviceDirectory = process.env.IOA_PACKAGE_TEST_SERVICE_DIR ?? directory;
 const launchAgent = pathToFileURL(join(directory, "prefix/lib/node_modules/intelligent-operations/dist/deploy/launch-agent.js")).href;
 const execFile = childProcess.execFile;
 const execFileAsync = promisify(execFile);
@@ -41,7 +42,7 @@ registerHooks({
 export function makeTestService(renderLaunchAgent) {
   let settings;
   return {
-    manifestPath: join(directory, "test-watch.plist"),
+    manifestPath: join(serviceDirectory, "test-watch.plist"),
     async render(input) {
       settings = input;
       return renderLaunchAgent({ ...input, nodePath: process.execPath, label: "test.ioa.package" });
@@ -56,11 +57,11 @@ export function makeTestService(renderLaunchAgent) {
         child.once("spawn", resolve);
         child.once("error", reject);
       });
-      await writeFile(join(directory, "test-watch.pid"), String(child.pid));
+      await writeFile(join(serviceDirectory, "test-watch.pid"), String(child.pid));
       child.unref();
     },
     async stop() {
-      const pid = Number(await readFile(join(directory, "test-watch.pid"), "utf8"));
+      const pid = Number(await readFile(join(serviceDirectory, "test-watch.pid"), "utf8"));
       process.kill(pid, "SIGTERM");
     },
   };

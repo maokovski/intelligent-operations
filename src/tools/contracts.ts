@@ -27,6 +27,7 @@ export type TestDefinition = {
 export type WriteDefinition = {
   id: string;
   description: string;
+  probeKinds?: readonly ReadDefinition["probeKind"][];
   validateTarget(target: TargetConfig, targets: readonly TargetConfig[], field: string): void;
   /** Binding constructs a capability. Write authorization and effects belong to its execution path. */
   bind(

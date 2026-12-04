@@ -1,18 +1,63 @@
 import type { readWatchRuntime } from "../monitor/watch-runtime.ts";
 import type { readPendingAlerts } from "../verification/notifier.ts";
+import type { DiagnosisReport } from "../diagnostics/runtime.ts";
+import type { ProbeEvent } from "../types.ts";
+import { probeSummary } from "./incident-output.ts";
 import type { TargetStatus } from "./target-status.ts";
+import { localTime, writeHuman } from "./terminal.ts";
 
-type StatusFormat = "human" | "json";
+export type OutputFormat = "human" | "json" | "legacy";
 
-export function writeJson(result: unknown, pretty = true): void {
+export function outputFormat(values: { human?: boolean; json?: boolean }, terminal = process.stdout.isTTY): OutputFormat {
+  if (values.json) return "json";
+  return values.human || terminal ? "human" : "legacy";
+}
+
+function writeJson(result: unknown, pretty = true): void {
   process.stdout.write(`${JSON.stringify(result, null, pretty ? 2 : undefined)}\n`);
+}
+
+export function writeResult<Result>(
+  format: OutputFormat, result: Result, render: (result: Result) => string[], pretty = true,
+): void {
+  if (format === "human") writeHuman(render(result));
+  else writeJson(result, pretty);
+}
+
+export function diagnosisLines(report: Omit<DiagnosisReport, "stopReason"> & { stopReason: string }): string[] {
+  const lines = [`${report.target}  Diagnosis: ${report.verdict} · ${report.stopReason}`];
+  for (const step of report.steps) {
+    const kind = step.write ? "Write" : step.verdict ? "Test" : step.observer ? "Read" : "Step";
+    const summary = step.write ? `${step.write.action}${step.write.reason ? ` (${step.write.reason})` : ""}`
+      : step.verdict ?? step.outcome;
+    lines.push(`  ${kind} ${step.id} [${step.target}]: ${summary}${step.phase ? ` · ${step.phase}` : ""}`);
+    if (step.write?.actionAt) lines.push(`    Action result recorded at ${localTime(step.write.actionAt)}`);
+    if (step.write?.verification) {
+      lines.push(`    Independent verification: ${step.write.verification.verdict} at ${localTime(step.write.verification.at)}`);
+    }
+  }
+  if (report.recovery !== undefined) lines.push(`  Recovery verdict: ${report.recovery}`);
+  return lines;
+}
+
+export function validationLines(result: {
+  configPath: string;
+  probesOk?: boolean;
+  targets: readonly { target: string; probeKind: string; authorized: boolean; probeResult?: ProbeEvent }[];
+}): string[] {
+  return [
+    `Valid configuration: ${result.configPath}`,
+    ...result.targets.map((target) =>
+      `  ${target.target}  ${target.probeKind}  ${target.authorized ? "recovery configured" : "read-only"}${target.probeResult ? `  ${probeSummary(target.probeResult)}` : ""}`),
+    ...(result.probesOk === undefined ? [] : [result.probesOk ? "Preflight passed" : "Preflight did not pass"]),
+  ];
 }
 
 export function writeRuntimeStatus(
   result: Awaited<ReturnType<typeof readWatchRuntime>> & { stateDir: string },
-  format: StatusFormat,
+  format: OutputFormat,
 ): void {
-  if (format === "json") return writeJson(result);
+  if (format !== "human") return writeJson(result);
   const lines = [`Watch: ${result.status}   State: ${result.stateDir}`];
   for (const watcher of result.watchers) {
     lines.push(`${watcher.status} (PID ${watcher.pid})  ${watcher.configPath}`);
@@ -20,7 +65,7 @@ export function writeRuntimeStatus(
     lines.push(`  Last heartbeat: ${new Date(watcher.lastHeartbeatAt).toLocaleString()}`);
   }
   if (result.unreadableSnapshots > 0) lines.push(`Unreadable snapshots: ${result.unreadableSnapshots}`);
-  process.stdout.write(lines.join("\n") + "\n");
+  writeHuman(lines);
 }
 
 function describeObservation({ status, observation }: TargetStatus["health"]["routine"]): string {
@@ -41,10 +86,10 @@ export function writeTargetStatus(
     runtime: Awaited<ReturnType<typeof readWatchRuntime>>;
     pendingAlerts: { count: number; items: Awaited<ReturnType<typeof readPendingAlerts>> };
   },
-  format: StatusFormat,
+  format: OutputFormat,
   source: string,
 ): void {
-  if (format === "json") return writeJson(result);
+  if (format !== "human") return writeJson(result);
   const lines = [`Config: ${result.configPath} (${source})`, `State: ${result.stateDir}`];
   lines.push(`Watch: ${result.runtime.status}`);
   for (const watcher of result.runtime.watchers) {
@@ -62,5 +107,5 @@ export function writeTargetStatus(
     lines.push(`  Control: ${control.authorized ? "authorized" : "read-only"}, maintenance ${maintenance}, lock ${control.lockStatus}${cooldown}${review}`);
   }
   lines.push(`Pending alerts: ${result.pendingAlerts.count}`);
-  process.stdout.write(lines.join("\n") + "\n");
+  writeHuman(lines);
 }

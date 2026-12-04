@@ -2,6 +2,7 @@
 import manifest from "../package.json" with { type: "json" };
 import { help, parseCommand, UsageError } from "./cli/args.ts";
 import { runCommand } from "./cli/commands.ts";
+import { terminalText } from "./cli/terminal.ts";
 
 async function main(): Promise<number> {
   const invocation = parseCommand(process.argv.slice(2));
@@ -20,7 +21,7 @@ async function main(): Promise<number> {
 main().then(
   (code) => { process.exitCode = code; },
   (error: unknown) => {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.stderr.write(`${terminalText(error instanceof Error ? error.message : String(error))}\n`);
     if (error instanceof UsageError || (error as NodeJS.ErrnoException | null)?.code?.startsWith("ERR_PARSE_ARGS")) {
       const command = error instanceof UsageError && error.command !== undefined ? ` ${error.command}` : "";
       process.stderr.write(`Run ioa${command} --help for usage.\n`);

@@ -94,6 +94,7 @@ function bindSupervisedWrite(
 export const supervisedRestart = {
   id: "restart",
   description: "Can the configured target undergo one supervised change?",
+  probeKinds: supervisedReads.map(({ probeKind }) => probeKind),
   validateTarget,
   bind: bindSupervisedWrite,
 } as const satisfies WriteDefinition;

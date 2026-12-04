@@ -14,10 +14,14 @@ export async function selectConfig({ command, values }: Invocation) {
   if (requestedPath !== undefined || command === "validate" || command === "watch") {
     const path = requestedPath ?? DEFAULT_CONFIG;
     const { config, raw } = await readConfig(path);
+    const digest = command === "watch" || command === "list" ? hash("sha256", raw) : undefined;
     return {
       path, config,
-      source: requestedPath === undefined ? "cwd default" : "explicit",
-      watchDigest: command === "watch" ? hash("sha256", raw) : undefined,
+      source: requestedPath === undefined ? "cwd default" as const : "explicit" as const,
+      watchDigest: command === "watch" ? digest : undefined,
+      declaredTargets: config.targets,
+      configDigest: digest,
+      watchScope: undefined,
     };
   }
 
@@ -54,6 +58,8 @@ export async function selectConfig({ command, values }: Invocation) {
   const active = await activeSelection();
   const path = active[0]?.configPath ?? DEFAULT_CONFIG;
   const { config, raw } = await readConfig(path);
+  const declaredTargets = config.targets;
+  const watched = new Set(active.flatMap(({ targets }) => targets.map(({ target }) => target)));
   if (active.length > 0) {
     const digest = hash("sha256", raw);
     if (active.some(({ configDigest }) => configDigest !== undefined && configDigest !== digest)) {
@@ -63,7 +69,6 @@ export async function selectConfig({ command, values }: Invocation) {
       refuse("watch startup configuration cannot be verified for this operation");
     }
 
-    const watched = new Set(active.flatMap(({ targets }) => targets.map(({ target }) => target)));
     const business = config.businesses?.find(({ name }) => name === values.business);
     const selected = new Set(business?.checks.map(({ target }) => target));
     if (business?.write !== undefined && command === "handle") selected.add(business.write.target);
@@ -84,5 +89,17 @@ export async function selectConfig({ command, values }: Invocation) {
   if (generation(active) !== generation(current)) refuse("active watch configuration changed during selection");
   await confirmNoDeployment();
 
-  return { path, config, source: active.length > 0 ? "active watch" : "cwd default" };
+  return {
+    path, config,
+    source: active.length > 0 ? "active watch" as const : "cwd default" as const,
+    declaredTargets,
+    configDigest: undefined,
+    watchScope: {
+      status: active.length === 0 ? "not-watched" as const
+        : active.some(({ configDigest }) => configDigest === undefined) ? "unconfirmed" as const : "confirmed" as const,
+      targets: [...watched],
+    },
+  };
 }
+
+export type ConfigSelection = Awaited<ReturnType<typeof selectConfig>>;

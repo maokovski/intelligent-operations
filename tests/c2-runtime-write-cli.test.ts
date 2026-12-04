@@ -18,6 +18,7 @@ import { waitFor } from "./helpers.ts";
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const action = fileURLToPath(new URL("./fixtures/write-effect.mjs", import.meta.url));
 type Effect = { effect: string; pid: number; at: number };
+type ProbeRequest = { path: string; at: number; count: number; status: number };
 
 async function fixture(t: TestContext, cliDeadlineMs = 7000) {
   const dir = await mkdtemp(join(tmpdir(), "ioa-c2-"));
@@ -26,7 +27,7 @@ async function fixture(t: TestContext, cliDeadlineMs = 7000) {
   const config = join(dir, "targets.json");
   const effects = (): Effect[] => existsSync(journal)
     ? readFileSync(journal, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
-  const requests: { path: string; at: number; count: number; status: number }[] = [];
+  const requests: ProbeRequest[] = [];
   const controls = { app: 503, peer: 200, ready: 503, hang: false, unknown: false };
   const children = new Set<ReturnType<typeof spawn>>();
   const server = createServer((request, response) => {
@@ -182,6 +183,63 @@ function receipt(report: DiagnosisReport) {
   assert.equal(writes.length, 1);
   return writes[0]!.write!;
 }
+
+test("business handle presents the same Write and verification in Human and JSON", async (t) => {
+  for (const scenario of [
+    { action: "completed", verification: "healthy", code: 0, effect: "app", ready: 204 },
+    { action: "unknown", verification: "unhealthy", code: 1, effect: "partial", ready: 503 },
+  ] as const) {
+    const traces: Omit<ProbeRequest, "at">[][] = [];
+    for (const format of ["--human", "--json"]) {
+      await t.test(`${scenario.action} ${format}`, async (t) => {
+        const f = await fixture(t);
+        f.controls.ready = scenario.ready;
+        assert.ok(f.target.verification?.probe && f.target.verification.probe.kind === undefined);
+        f.target.verification.probe.expectedStatus = 204;
+        if (scenario.action === "unknown") f.hold(scenario.effect, 1200);
+        await f.configure();
+        const args = ["--business", "standalone", format];
+        const result = await f.launch("handle", ...args).done;
+        assert.equal(result.code, scenario.code, result.stderr || result.stdout);
+        assert.deepEqual(f.effects().map(({ effect }) => effect), [scenario.effect]);
+        assert.equal((await f.state()).attemptTimestamps.length, 1);
+        const requests = f.requests.map(({ path, count, status }) => ({ path, count, status }));
+        assert.deepEqual(requests.filter(({ path }) => path === "/ready"), [{ path: "/ready", count: 1, status: scenario.ready }]);
+        traces.push(requests);
+        if (format === "--json") {
+          const report = JSON.parse(result.stdout) as DiagnosisReport;
+          const write = receipt(report);
+          assert.equal(write.action, scenario.action);
+          assert.ok(write.actionAt);
+          assert.equal(write.verification?.verdict, scenario.verification);
+          assert.equal(report.recovery, scenario.verification);
+        } else {
+          assert.match(result.stdout, new RegExp(`Write write:app \\[app\\]: ${scenario.action}`));
+          assert.match(result.stdout, /Action result recorded at /);
+          assert.match(result.stdout, new RegExp(`Independent verification: ${scenario.verification}`));
+          assert.match(result.stdout, new RegExp(`Recovery verdict: ${scenario.verification}`));
+        }
+        if (scenario.action === "unknown") {
+          assert.ok((await f.state()).actionReviewRequiredAt);
+          const retry = await f.launch("handle", ...args).done;
+          assert.equal(retry.code, 1, retry.stderr || retry.stdout);
+          if (format === "--json") {
+            const blocked = receipt(JSON.parse(retry.stdout));
+            assert.equal(blocked.action, "not-started");
+            assert.equal(blocked.reason, "action-review-required");
+          } else {
+            assert.match(retry.stdout, /Write write:app \[app\]: not-started \(action-review-required\)/);
+            assert.doesNotMatch(retry.stdout, /Action result recorded at /);
+          }
+          assert.deepEqual(f.effects().map(({ effect }) => effect), [scenario.effect]);
+          assert.equal((await f.state()).attemptTimestamps.length, 1);
+          assert.equal(f.requests.filter(({ path }) => path === "/ready").length, 1);
+        }
+      });
+    }
+    assert.deepEqual(traces[0], traces[1]);
+  }
+});
 
 for (const scenario of [
   { name: "standalone", effect: "app", exit: 0, ready: 503, action: "completed", verify: "unhealthy", recovery: "unhealthy", code: 1 },
