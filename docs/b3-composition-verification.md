@@ -8,6 +8,8 @@
   - [tests/b3-composition-cli.test.ts](../tests/b3-composition-cli.test.ts)
   - [config/b3-verification.example.json](../config/b3-verification.example.json)
 
+本记录覆盖 B3 的只读路径。后续 C2 对单目标授权 Write、独立复查和跨轮重试保护的专项验证见 [C2 测试](../tests/c2-runtime-write-cli.test.ts)与[验收记录](https://github.com/maokovski/intelligent-operations/pull/81)。
+
 ## 1. 独立 Oracle 与三态组合验证
 
 - **方法**：从 Kleene 强三值逻辑独立推导 `independentThreeValuedOracle`（不调用生产 `combineVerdicts`），枚举 4 判据全部 $3^4 = 81$ 种组合，覆盖 `all` 与 `any` 两个模式共 **162** 种情况。
