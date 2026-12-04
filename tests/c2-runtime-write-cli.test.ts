@@ -19,7 +19,7 @@ const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const action = fileURLToPath(new URL("./fixtures/write-effect.mjs", import.meta.url));
 type Effect = { effect: string; pid: number; at: number };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, cliDeadlineMs = 7000) {
   const dir = await mkdtemp(join(tmpdir(), "ioa-c2-"));
   const journal = join(dir, "effects");
   const gate = join(dir, "release");
@@ -90,7 +90,7 @@ async function fixture(t: TestContext) {
     let stderr = "";
     child.stdout.on("data", (data) => { stdout += data; });
     child.stderr.on("data", (data) => { stderr += data; });
-    const deadline = setTimeout(() => child.kill("SIGKILL"), 7000);
+    const deadline = setTimeout(() => child.kill("SIGKILL"), cliDeadlineMs);
     const done = once(child, "close").then(([code, signal]) => ({ code, signal, stdout, stderr }))
       .finally(() => { clearTimeout(deadline); children.delete(child); });
     return { child, done, output: () => stdout };
@@ -119,10 +119,18 @@ async function fixture(t: TestContext) {
   const business = (code: number, name = "standalone", command = "handle") =>
     json<DiagnosisReport>(code, command, "--business", name);
   const incidents = async () => (await json<{ incidents: IncidentRecord[] }>(0, "incidents", "--target", "app")).incidents;
-  const status = async () => (await json<{ targets: { lockStatus: string }[] }>(
+  const status = async () => (await json<{ targets: { lockStatus: string; actionReviewRequiredAt: string | null }[] }>(
     0, "status", "--target", "app")).targets[0]!;
+  async function watchOnce(): Promise<IncidentRecord> {
+    const watch = launch("watch", "--target", "app", "--all-records");
+    await waitFor(async () => watch.output().includes("\n"), 4000, 20);
+    watch.child.kill("SIGTERM");
+    const result = await watch.done;
+    assert.equal(result.code, 0, result.stderr);
+    return JSON.parse(result.stdout.split("\n")[0]!);
+  }
   return { dir, target, standalone, composite, controls, effects, requests, configure, launch,
-    json, business, incidents, state, status, hold, beginAction, gate, liveActions };
+    json, business, incidents, state, status, hold, beginAction, gate, liveActions, watchOnce };
 }
 
 function receipt(report: DiagnosisReport) {
@@ -229,6 +237,7 @@ test("C2 CLI: SIGKILL leaves a durable unknown marker and a fresh process cannot
   const retry = receipt(await f.business(1));
   assert.equal(retry.action, "not-started");
   assert.equal(retry.incidentOutcome, "unknown");
+  assert.equal(retry.reason, "action-review-required");
   const persisted = await f.state();
   assert.equal(persisted.lastUnknownAt, inFlight.lastUnknownAt);
   assert.equal(persisted.openIncidentId, inFlight.openIncidentId);
@@ -276,7 +285,7 @@ for (const scenario of [
   });
 }
 
-test("C2 CLI observation: healthy target verification permits another uncertain action while the business remains unhealthy", async (t) => {
+test("C2 CLI: healthy target verification retains the review hold across business, target and watch", async (t) => {
   const f = await fixture(t);
   f.hold("ready", 1200);
   await f.configure();
@@ -293,12 +302,23 @@ test("C2 CLI observation: healthy target verification permits another uncertain 
   assert.equal(state.attemptTimestamps.length, 1);
   assert.equal(f.effects().length, 1);
 
-  const second = await f.business(1);
-  assert.equal(receipt(second).action, "unknown");
-  const attempts = (await f.state()).attemptTimestamps;
-  assert.equal(attempts.length, 2);
-  assert.equal(attempts[0], state.attemptTimestamps[0]);
-  assert.deepEqual(f.effects().map(({ effect }) => effect), ["ready", "ready"]);
+  assert.ok(state.actionReviewRequiredAt);
+  assert.equal((await f.status()).actionReviewRequiredAt, state.actionReviewRequiredAt);
+  const blocked = receipt(await f.business(1));
+  assert.equal(blocked.action, "not-started");
+  assert.equal(blocked.incidentOutcome, "unknown");
+  assert.equal(blocked.reason, "action-review-required");
+  const target = await f.json<IncidentRecord>(1, "handle", "--target", "app");
+  const watch = await f.watchOnce();
+  for (const record of [target, watch]) {
+    assert.equal(record.outcome, "unknown");
+    assert.equal(record.evidence.classification?.decision, "unknown_guard");
+    assert.equal(record.evidence.action, undefined);
+  }
+  const persisted = await f.state();
+  assert.deepEqual(persisted.attemptTimestamps, state.attemptTimestamps);
+  assert.equal(persisted.actionReviewRequiredAt, state.actionReviewRequiredAt);
+  assert.deepEqual(f.effects().map(({ effect }) => effect), ["ready"]);
 });
 
 test("C2 CLI: rejects cross-target triggers and action arguments in the business declaration", async (t) => {
@@ -357,17 +377,8 @@ for (const command of ["handle", "watch"]) {
     assert.ok(f.target.verification?.probe?.kind === undefined && f.target.verification?.probe);
     f.target.verification.probe.expectedStatus = 204;
     await f.configure();
-    let record: IncidentRecord;
-    if (command === "watch") {
-      const watch = f.launch("watch", "--target", "app", "--all-records");
-      await waitFor(async () => watch.output().includes("\n"), 4000, 20);
-      watch.child.kill("SIGTERM");
-      const result = await watch.done;
-      assert.equal(result.code, 0, result.stderr);
-      record = JSON.parse(result.stdout.split("\n")[0]!);
-    } else {
-      record = await f.json<IncidentRecord>(0, command, "--target", "app");
-    }
+    const record = command === "watch" ? await f.watchOnce()
+      : await f.json<IncidentRecord>(0, command, "--target", "app");
     assert.equal(record.outcome, "recovered");
     assert.equal(record.evidence.action?.exitCode, 0);
     assert.equal(record.evidence.verification?.observed[0]?.status, 204);
@@ -405,4 +416,93 @@ test("C2 Runtime: rejects untrusted parameters, reserves post-Write budget and r
   assert.equal(repeat.stopReason, "write-blocked");
   assert.equal(receipt(repeat).action, "completed");
   assert.deepEqual(f.effects().map(({ effect }) => effect), ["app"]);
+});
+
+test("C2 CLI: SIGKILL review hold survives healthy target incident closure and relapse", async (t) => {
+  const f = await fixture(t);
+  f.hold("partial");
+  // The independently configured verifier must also pass to close the target.
+  assert.ok(f.target.verification?.probe?.kind === undefined && f.target.verification?.probe);
+  f.target.verification.probe.expectedStatus = 204;
+  await f.configure();
+  const first = await f.beginAction();
+  const inFlight = await f.state();
+  assert.ok(inFlight.actionReviewRequiredAt && inFlight.openIncidentId);
+  assert.equal(inFlight.attemptTimestamps.length, 1);
+  assert.deepEqual(f.effects().map(({ effect }) => effect), ["partial"]);
+  first.child.kill("SIGKILL");
+  assert.equal((await first.done).signal, "SIGKILL");
+  assert.equal((await f.status()).lockStatus, "orphaned");
+
+  f.controls.app = 200;
+  f.controls.ready = 204;
+  const closed = await f.json<IncidentRecord>(0, "handle", "--target", "app");
+  assert.equal(closed.outcome, "resolved_externally");
+  assert.equal(closed.evidence.resolvedIncidentId, inFlight.openIncidentId);
+  assert.equal(closed.evidence.verification?.ok, true);
+  assert.equal(closed.evidence.action, undefined);
+  const healthy = await f.state();
+  assert.equal(healthy.openIncidentId, undefined);
+  assert.equal(healthy.lastUnknownAt, undefined);
+  assert.equal(healthy.actionReviewRequiredAt, inFlight.actionReviewRequiredAt);
+  assert.deepEqual(healthy.attemptTimestamps, inFlight.attemptTimestamps);
+  assert.equal((await f.status()).lockStatus, "unlocked");
+
+  await writeFile(f.gate, "");
+  await waitFor(async () => f.effects().some(({ effect }) => effect === "released"), 3000, 20);
+  f.liveActions.clear();
+  f.controls.app = 503;
+  f.controls.ready = 503;
+  const blocked = receipt(await f.business(1));
+  assert.equal(blocked.action, "not-started");
+  assert.equal(blocked.incidentOutcome, "unknown");
+  assert.equal(blocked.reason, "action-review-required");
+  const relapsed = await f.state();
+  assert.equal(relapsed.actionReviewRequiredAt, inFlight.actionReviewRequiredAt);
+  assert.deepEqual(relapsed.attemptTimestamps, inFlight.attemptTimestamps);
+  assert.deepEqual(f.effects().map(({ effect }) => effect), ["partial", "released"]);
+});
+
+test("C2 CLI: overall Runtime deadline cleans up an in-flight action and retains the review hold", async (t) => {
+  // The real CLI uses a 15-second Runtime deadline. The harness's kill timer
+  // and executor timeout are both later, and the fixture cannot exit on its own first.
+  const f = await fixture(t, 23_000);
+  f.hold("partial", 28_000);
+  await f.configure();
+  const started = performance.now();
+  const run = await f.beginAction();
+  const pid = f.effects()[0]!.pid;
+  process.kill(pid, 0);
+  const inFlight = await f.state();
+  assert.ok(inFlight.actionReviewRequiredAt);
+  assert.equal(inFlight.attemptTimestamps.length, 1);
+  assert.equal((await f.status()).lockStatus, "held");
+
+  const result = await run.done;
+  const elapsed = performance.now() - started;
+  assert.equal(result.signal, null);
+  assert.equal(result.code, 2, result.stderr || result.stdout);
+  assert.ok(elapsed >= 15_000, `CLI returned early after ${elapsed} ms`);
+  const report: DiagnosisReport = JSON.parse(result.stdout);
+  assert.equal(report.stopReason, "timeout");
+  const write = receipt(report);
+  assert.equal(write.action, "unknown");
+  assert.equal(write.verification?.verdict, "unhealthy");
+  assert.equal(write.incidentOutcome, "unknown");
+  const [incident] = await f.incidents();
+  assert.equal(incident?.id, write.incidentId);
+  assert.equal(incident?.evidence.action?.error, "action cancelled");
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  f.liveActions.clear();
+  assert.equal((await f.status()).lockStatus, "unlocked");
+  assert.equal((await f.status()).actionReviewRequiredAt, inFlight.actionReviewRequiredAt);
+
+  const retry = receipt(await f.business(1));
+  assert.equal(retry.action, "not-started");
+  assert.equal(retry.incidentOutcome, "unknown");
+  assert.equal(retry.reason, "action-review-required");
+  const persisted = await f.state();
+  assert.equal(persisted.actionReviewRequiredAt, inFlight.actionReviewRequiredAt);
+  assert.deepEqual(persisted.attemptTimestamps, inFlight.attemptTimestamps);
+  assert.deepEqual(f.effects().map(({ effect }) => effect), ["partial"]);
 });
