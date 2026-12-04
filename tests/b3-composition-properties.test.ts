@@ -16,7 +16,6 @@ import type {
   TargetConfig,
   TcpEvidence,
 } from "../src/types.ts";
-import { freePort } from "./helpers.ts";
 
 const PROPERTY_SEED = 20261204;
 const GENERATIVE_TRIALS = 80;
@@ -208,32 +207,48 @@ test("mixed HTTP/TCP/launchd interleaved composition verifies evidence-first reu
     );
     assert.equal(launchdFailShort.checks[2]!.verdict, "not-evaluated");
 
-    // Scenario D: any mode, HTTP unreachable -> 01-http-resp & 04-http-health both consume the single failed HTTP Read,
-    // then 02-launchd-loaded passes and short-circuits before 05-launchd-running and TCP (zero TCP I/O).
-    const closedHttpPort = await freePort();
-    const unreachableTargets: TargetConfig[] = [
-      { ...targets[0]!, probe: { kind: "http", url: `http://127.0.0.1:${closedHttpPort}/health`, timeoutMs: 1000 } },
-      targets[1]!,
-      targets[2]!,
-    ];
-    tcpHits = 0; launchdHits = 0;
-    launchdState = "stopped"; // loaded = healthy, running = unhealthy
-    const anyFallback = await diagnoseBusiness(
-      { name: "mixed-any", mode: "any", checks: reversedChecks },
-      unreachableTargets,
-      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
-    );
-    assert.equal(anyFallback.verdict, "healthy");
-    assert.equal(launchdHits, 1);
-    assert.equal(tcpHits, 0);
-    assert.deepEqual(
-      anyFallback.steps.map((s) => s.id),
-      ["read:svc-http", "01-http-resp", "04-http-health", "read:svc-launchd", "02-launchd-loaded"],
-    );
-    assert.deepEqual(
-      anyFallback.checks.map((c) => c.verdict),
-      ["unhealthy", "healthy", "not-evaluated", "unhealthy", "not-evaluated"],
-    );
+    // Scenario D: any mode, HTTP hangs past probe timeout -> 01-http-resp & 04-http-health both consume the single timed-out HTTP Read,
+    // then 02-launchd-loaded passes and short-circuits before 05-launchd-running and TCP (zero TCP I/O, zero freePort race).
+    let hangingHttpHits = 0;
+    let releaseHanging: (() => void) | undefined;
+    const hangingHttpServer = createHttpServer((_req, res) => {
+      hangingHttpHits += 1;
+      releaseHanging = () => {
+        if (!res.destroyed) res.destroy();
+      };
+    });
+    await new Promise<void>((r) => hangingHttpServer.listen(0, "127.0.0.1", r));
+    const hangingHttpPort = (hangingHttpServer.address() as AddressInfo).port;
+    try {
+      const unreachableTargets: TargetConfig[] = [
+        { ...targets[0]!, probe: { kind: "http", url: `http://127.0.0.1:${hangingHttpPort}/health`, timeoutMs: 100 } },
+        targets[1]!,
+        targets[2]!,
+      ];
+      tcpHits = 0; launchdHits = 0;
+      launchdState = "stopped"; // loaded = healthy, running = unhealthy
+      const anyFallback = await diagnoseBusiness(
+        { name: "mixed-any", mode: "any", checks: reversedChecks },
+        unreachableTargets,
+        { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+      );
+      assert.equal(anyFallback.verdict, "healthy");
+      assert.equal(hangingHttpHits, 1);
+      assert.equal(launchdHits, 1);
+      assert.equal(tcpHits, 0);
+      assert.deepEqual(
+        anyFallback.steps.map((s) => s.id),
+        ["read:svc-http", "01-http-resp", "04-http-health", "read:svc-launchd", "02-launchd-loaded"],
+      );
+      assert.deepEqual(
+        anyFallback.checks.map((c) => c.verdict),
+        ["unhealthy", "healthy", "not-evaluated", "unhealthy", "not-evaluated"],
+      );
+    } finally {
+      releaseHanging?.();
+      hangingHttpServer.closeAllConnections?.();
+      await new Promise<void>((r) => hangingHttpServer.close(() => r()));
+    }
   } finally {
     await new Promise<void>((r) => httpServer.close(() => r()));
     await new Promise<void>((r) => tcpServer.close(() => r()));
@@ -552,7 +567,7 @@ test("budget limits, mid-run timeout, cancellation preserve partial evidence and
   // 3. Mid-run timeout after check a completes and while svc-b Read is in-flight: preserves a's evidence, zero I/O on c.
   const touchedTimeout = new Set<string>();
   const midTimeout = await diagnoseBusiness(business, targets, {
-    timeoutMs: 40,
+    timeoutMs: 150,
     launchd: {
       platform: "darwin",
       commandRunner: async (argv, opts) => {
@@ -564,7 +579,7 @@ test("budget limits, mid-run timeout, cancellation preserve partial evidence and
         return new Promise((resolve) => {
           const timer = setTimeout(() => resolve({
             exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false,
-          }), 400);
+          }), 1500);
           opts.signal?.addEventListener("abort", () => {
             clearTimeout(timer);
             resolve({ exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", timedOut: false, aborted: true });
