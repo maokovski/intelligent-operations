@@ -66,20 +66,66 @@ test("Interface Read distinguishes address-list presence and unknown command res
   assert.equal(missing.outcome, "absent");
   assert.equal(testInterfaceEvidence(missing, true).verdict, "unhealthy");
 
-  const business = { name: "both", mode: "all", checks: [interfaceCheck, httpCheck] } satisfies BusinessConfig;
-  const report = await diagnoseBusiness(business, [interfaceTarget, httpTarget], {
-    observation: {
-      platform: "darwin",
-      commandRunner: async () => ({
-        exitCode: 0, signal: null, aborted: false, timedOut: false, stderr: "", stdout: "unrecognized output",
-      }),
-    },
-    // Inspect the first target while leaving the independent HTTP check unobserved.
-    maxSteps: 2,
+  const inconclusive = await readInterfaceEvidence("lo0", 200, {
+    platform: "darwin",
+    commandRunner: async () => ({
+      exitCode: 0, signal: null, aborted: false, timedOut: false, stderr: "", stdout: "unrecognized output",
+    }),
   });
-  assert.equal(report.verdict, "indeterminate");
-  assert.deepEqual(report.checks.map(({ verdict }) => verdict), ["indeterminate", "not-evaluated"]);
-  assert.deepEqual(report.steps.map(({ id }) => id), ["read:nic", "a-interface"]);
+  assert.equal(inconclusive.outcome, "unobserved");
+  assert.equal(testInterfaceEvidence(inconclusive, true).verdict, "indeterminate");
+});
+
+test("mixed Interface and HTTP evidence produces three-state business verdicts and observable short-circuiting", async (t) => {
+  let requests = 0;
+  let status = 200;
+  const server = createServer((_req, res) => { requests++; res.writeHead(status).end(); });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const app = { ...httpTarget, probe: { url: "http://127.0.0.1:" + address.port + "/health" } };
+
+  const examples = [
+    { mode: "all", nic: "unhealthy", status: 200, http: "not-evaluated", verdict: "unhealthy" },
+    { mode: "any", nic: "unhealthy", status: 200, http: "healthy", verdict: "healthy" },
+    { mode: "all", nic: "indeterminate", status: 200, http: "healthy", verdict: "indeterminate" },
+    { mode: "any", nic: "indeterminate", status: 200, http: "healthy", verdict: "healthy" },
+    { mode: "all", nic: "indeterminate", status: 503, http: "unhealthy", verdict: "unhealthy" },
+    { mode: "any", nic: "indeterminate", status: 503, http: "unhealthy", verdict: "indeterminate" },
+  ] as const;
+
+  for (const example of examples) {
+    requests = 0;
+    status = example.status;
+    let interfaceReads = 0;
+    const config = validateConfig({
+      targets: [interfaceTarget, app],
+      businesses: [{ name: "mixed", mode: example.mode, checks: [interfaceCheck, httpCheck] }],
+    });
+    const business = config.businesses?.[0];
+    assert.ok(business);
+    const report = await diagnoseBusiness(business, config.targets, {
+      observation: {
+        platform: "darwin",
+        commandRunner: async () => {
+          interfaceReads++;
+          return {
+            exitCode: 0, signal: null, aborted: false, timedOut: false, stderr: "",
+            stdout: example.nic === "unhealthy" ? "lo0: flags=8048<LOOPBACK,RUNNING,MULTICAST>" : "unrecognized output",
+          };
+        },
+      },
+    });
+    const context = `${example.mode}: Interface ${example.nic}, HTTP ${example.status}`;
+    const evaluatesHttp = example.http !== "not-evaluated";
+    assert.equal(report.verdict, example.verdict, context);
+    assert.deepEqual(report.checks.map(({ verdict }) => verdict), [example.nic, example.http], context);
+    assert.deepEqual(report.steps.map(({ id }) => id), evaluatesHttp
+      ? ["read:nic", "a-interface", "read:app", "b-http"] : ["read:nic", "a-interface"], context);
+    assert.equal(interfaceReads, 1, context);
+    assert.equal(requests, evaluatesHttp ? 1 : 0, context);
+  }
 });
 
 test("Interface config rejects cross-domain Tests and use in Supervisor Write observation scope", () => {
