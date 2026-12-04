@@ -58,7 +58,7 @@ test("business composition runs two declarations on the same runtime and short-c
   const execute = (name: string) => {
     const business = config.businesses?.find((entry) => entry.name === name);
     assert.ok(business);
-    return diagnoseBusiness(business, config.targets, { launchd: {
+    return diagnoseBusiness(business, config.targets, { observation: {
       commandRunner: async (argv, { signal }) => {
         assert.deepEqual(argv, ["launchctl", "print", "system/com.test.b3-job"]);
         assert.ok(signal);

@@ -1,10 +1,9 @@
-import { validateBusinessProbeScope } from "../config.ts";
-import type { BusinessConfig, TargetConfig, WriteConfirmation } from "../types.ts";
+import { bindBusinessChecks } from "../tools/binding.ts";
+import type { WriteDefinition } from "../tools/contracts.ts";
+import type { BusinessConfig, ProbeOptions, TargetConfig } from "../types.ts";
 import { combineVerdicts } from "../verdict.ts";
-import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
-import type { DiagnosticFact, LaunchdOptions } from "./probes.ts";
 import { diagnosisLimits, runDiagnosis } from "./runtime.ts";
-import type { BoundRead, BoundWrite, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
+import type { BoundWrite, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
 
 const decideBusiness = (requiredTest?: string): Decide => ({ goal, evidence, capabilities }) => {
   if (!("testIds" in goal)) return { stop: true };
@@ -30,36 +29,16 @@ const decideBusiness = (requiredTest?: string): Decide => ({ goal, evidence, cap
   return next === undefined ? { stop: true } : { id: next.requires, reason: "required-evidence-missing" };
 };
 
-type BusinessOptions = DiagnosisOptions & { launchd?: LaunchdOptions };
-// Binding only constructs a capability. Side effects belong in the capability's run method.
-type BindBusinessWrite = (
-  target: TargetConfig, requires: string, targets: readonly TargetConfig[],
-  confirm: (signal: AbortSignal) => Promise<WriteConfirmation>,
-) => BoundWrite;
+type BusinessOptions = DiagnosisOptions & { observation?: ProbeOptions };
 
 async function runBusiness(
   business: BusinessConfig, targets: readonly TargetConfig[],
-  options: BusinessOptions, bindWrite?: BindBusinessWrite,
+  options: BusinessOptions, bindWrite?: WriteDefinition["bind"],
 ) {
   diagnosisLimits(options, bindWrite === undefined ? 2 * business.checks.length : 4 * business.checks.length + 1);
   const checks = [...business.checks].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  const httpHealthTargets = new Set(checks.filter(({ test }) => test === "http-health").map(({ target }) => target));
-  const readings = new Map<string, BoundRead<DiagnosticFact>>();
-  const tests = checks.map(({ id, target, test }) => {
-    const registered = targets.find(({ name }) => name === target);
-    if (registered === undefined) throw new Error("business target is not registered");
-    const readId = `read:${target}`;
-    if (!readings.has(readId)) {
-      validateBusinessProbeScope(registered.probe, "business target");
-      readings.set(readId, bindRead(registered, readId, {
-        launchd: options.launchd, readHttpBody: httpHealthTargets.has(target),
-      }));
-    }
-    return bindTest(registered, id, test, readId);
-  });
-
   const goal = { target: business.name, mode: business.mode, testIds: checks.map(({ id }) => id) };
-  const readsAndTests = [...readings.values(), ...tests];
+  const { capabilities: readsAndTests, unavailable } = bindBusinessChecks(checks, targets, options.observation);
   let write: BoundWrite | undefined;
   if (bindWrite !== undefined) {
     const binding = business.write;
@@ -76,8 +55,7 @@ async function runBusiness(
       throw new Error("Write capability does not match the business binding");
     }
   }
-  const proxyEnabled = [...readings.values()].some(({ evidenceKind }) => evidenceKind === "http") && envProxyEnabled();
-  const blocked = options.signal?.aborted ? "cancelled" : proxyEnabled ? "proxy-enabled" : undefined;
+  const blocked = options.signal?.aborted ? "cancelled" : unavailable;
   const report: Omit<DiagnosisReport, "stopReason"> & { stopReason: DiagnosisReport["stopReason"] | "proxy-enabled" } = blocked === undefined
     ? await runDiagnosis(goal, [...readsAndTests, ...(write === undefined ? [] : [write])], decideBusiness(), options)
     : { target: goal.target, verdict: "indeterminate" as const, stopReason: blocked, steps: [] };
@@ -100,7 +78,7 @@ export function diagnoseBusiness(business: BusinessConfig, targets: readonly Tar
 
 /** The caller selects the trusted adapter. The business declaration limits its target and trigger. */
 export function handleBusiness(
-  business: BusinessConfig, targets: readonly TargetConfig[], bindWrite: BindBusinessWrite, options: BusinessOptions = {},
+  business: BusinessConfig, targets: readonly TargetConfig[], bindWrite: WriteDefinition["bind"], options: BusinessOptions = {},
 ) {
   return runBusiness(business, targets, options, bindWrite);
 }

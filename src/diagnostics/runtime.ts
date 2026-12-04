@@ -1,5 +1,5 @@
 import { addAbortListener } from "node:events";
-import { MAX_COMPOSITE_CHECKS, validateProbeTimeout } from "../config.ts";
+import { MAX_COMPOSITE_CHECKS, validateProbeTimeout } from "../config-values.ts";
 import type { BusinessConfig, WriteResult } from "../types.ts";
 import type { LocalEvidence, LocalEvidenceKind, ProbeAssessment, ProbeVerdict } from "../types.ts";
 import { combineVerdicts } from "../verdict.ts";

@@ -127,7 +127,7 @@ test("diagnoseBusiness matches independent 162-case oracle and distinguishes not
       };
 
       const report = await diagnoseBusiness(business, targets, {
-        launchd: {
+        observation: {
           platform: "darwin",
           commandRunner: makeControlledLaunchdRunner(stateByLabel),
         },
