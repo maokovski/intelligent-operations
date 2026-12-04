@@ -12,10 +12,10 @@ type TestDescription = EvidenceDescription & { kind: "test"; requires: string };
 type WriteDescription = Description & { kind: "write"; requires: string };
 type CapabilityDescription = ReadDescription | TestDescription | WriteDescription;
 export type BoundWrite = WriteDescription & { run: (signal: AbortSignal) => Promise<WriteResult> };
+export type BoundRead<F extends Fact> = ReadDescription & { run: (signal: AbortSignal, timeoutMs: number) => Promise<F> };
+export type BoundTest<F extends Fact> = TestDescription & { run: (fact: F) => ProbeAssessment };
 
-export type BoundCapability<F extends Fact> =
-  | (ReadDescription & { run: (signal: AbortSignal, timeoutMs: number) => Promise<F> })
-  | (TestDescription & { run: (fact: F) => ProbeAssessment });
+export type BoundCapability<F extends Fact> = BoundRead<F> | BoundTest<F> | BoundWrite;
 
 type Goal = { target: string } & (
   { testId: string } | { mode: BusinessConfig["mode"]; testIds: readonly string[] }
@@ -74,8 +74,20 @@ export function diagnosisLimits(options: DiagnosisOptions, ceiling = 5) {
   return { maxSteps, timeoutMs };
 }
 
+function readWriteResult(result: WriteResult): WriteResult {
+  const { action, verification, reason, incidentId, incidentOutcome } = result;
+  if (action !== "not-started" && action !== "completed" && action !== "failed" && action !== "unknown") {
+    throw new Error("invalid Write action status");
+  }
+  if (verification !== undefined && verification !== "healthy" && verification !== "unhealthy"
+    && verification !== "indeterminate") {
+    throw new Error("invalid Write verification verdict");
+  }
+  return { action, verification, reason, incidentId, incidentOutcome };
+}
+
 export async function runDiagnosis<F extends Fact>(
-  goal: Goal, capabilities: readonly (BoundCapability<F> | BoundWrite)[], decide: Decide, options: DiagnosisOptions = {},
+  goal: Goal, capabilities: readonly BoundCapability<F>[], decide: Decide, options: DiagnosisOptions = {},
 ): Promise<DiagnosisReport> {
   const { signal: parentSignal } = options;
   const mode = "mode" in goal ? goal.mode : undefined;
@@ -173,7 +185,7 @@ export async function runDiagnosis<F extends Fact>(
         if (maxSteps - steps.length < phaseLimit + 1) return report("step-limit");
         let outcome: Step["outcome"] = "completed";
         try {
-          write = await capability.run(signal);
+          write = readWriteResult(await capability.run(signal));
         } catch {
           // A tool failure after dispatch cannot prove that the action never ran.
           write = { action: "unknown" };

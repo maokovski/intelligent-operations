@@ -1,19 +1,14 @@
-import { businessWriteProbes } from "../config.ts";
+import { validateBusinessWriteProbes } from "../config.ts";
 import { handleTarget } from "../supervisor/handle.ts";
-import type { BusinessConfig, IncidentRecord, TargetConfig, WriteResult } from "../types.ts";
-import { runBusiness } from "./business.ts";
+import type { IncidentRecord, TargetConfig, WriteResult } from "../types.ts";
 import { envProxyEnabled } from "./probes.ts";
-import type { BoundWrite, DiagnosisOptions } from "./runtime.ts";
-
-function supervisedWriteProxyEnabled(target: TargetConfig, targets: readonly TargetConfig[]): boolean {
-  return envProxyEnabled() && businessWriteProbes(target, targets)
-    .some(({ kind }) => kind === undefined || kind === "http");
-}
+import type { BoundWrite } from "./runtime.ts";
 
 /** The supervisor owns the target incident. The business owns its goal and evidence. */
-function bindSupervisedWrite(
+export function bindSupervisedWrite(
   target: TargetConfig, requires: string, targets: readonly TargetConfig[], stateDir?: string,
 ): BoundWrite {
+  const usesHttp = validateBusinessWriteProbes(target, targets).some(({ kind }) => kind === undefined || kind === "http");
   return {
     id: `write:${target.name}`,
     target: target.name,
@@ -22,8 +17,8 @@ function bindSupervisedWrite(
     requires,
     async run(signal): Promise<WriteResult> {
       if (signal.aborted) return { action: "not-started" };
-      if (supervisedWriteProxyEnabled(target, targets)) {
-        return { action: "not-started", reason: "local-scope-unavailable" };
+      if (usesHttp && envProxyEnabled()) {
+        return { action: "not-started", reason: "out-of-scope" };
       }
       let incident: IncidentRecord | undefined;
       let handlingFailed = false;
@@ -49,14 +44,4 @@ function bindSupervisedWrite(
       };
     },
   };
-}
-
-/** Wires the configured single-target Write into an otherwise ordinary business. */
-export function handleBusiness(
-  business: BusinessConfig, targets: readonly TargetConfig[], options: DiagnosisOptions & { stateDir?: string } = {},
-) {
-  const binding = business.write;
-  const target = targets.find(({ name }) => name === binding?.target);
-  if (binding === undefined || target === undefined) throw new Error("business has no registered Write binding");
-  return runBusiness(business, targets, options, bindSupervisedWrite(target, binding.when, targets, options.stateDir));
 }

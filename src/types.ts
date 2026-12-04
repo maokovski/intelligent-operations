@@ -195,7 +195,7 @@ export type ProbeVerdict = "healthy" | "unhealthy" | "indeterminate";
 
 export type WriteResult = {
   action: "not-started" | "completed" | "failed" | "unknown";
-  reason?: "local-scope-unavailable";
+  reason?: "out-of-scope";
   verification?: ProbeVerdict;
   incidentId?: string;
   incidentOutcome?: IncidentOutcome;

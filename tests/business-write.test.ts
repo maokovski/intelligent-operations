@@ -11,7 +11,9 @@ import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { validateConfig } from "../src/config.ts";
-import { handleBusiness } from "../src/diagnostics/supervised-write.ts";
+import { handleBusiness } from "../src/diagnostics/business.ts";
+import type { BoundWrite } from "../src/diagnostics/runtime.ts";
+import { bindSupervisedWrite } from "../src/diagnostics/supervised-write.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
 import { acquireTargetLock, readTargetState, setTargetPause } from "../src/supervisor/state.ts";
 import type { BusinessConfig, TargetConfig } from "../src/types.ts";
@@ -57,7 +59,8 @@ async function fixture(t: TestContext) {
   }
   const run = (selected = target(), declaration = business(selected.name), targets = [selected], signal?: AbortSignal) => {
     const config = validateConfig({ targets, businesses: [declaration] });
-    return handleBusiness(config.businesses![0]!, config.targets, { stateDir: directory, signal });
+    return handleBusiness(config.businesses![0]!, config.targets,
+      (target, requires, targets) => bindSupervisedWrite(target, requires, targets, directory), { signal });
   };
   return { directory, marker, baseline, target, business, run, url };
 }
@@ -103,6 +106,55 @@ test("business Write rebinds the same tools, refreshes evidence, and stays absen
   assert.equal(other.recovery, "healthy");
   assert.equal(await readFile(f.marker, "utf8"), "app ready second\n");
   assert.equal((await readRecentIncidents(f.directory, { target: "other" }))[0]?.id, write?.incidentId);
+});
+
+test("the business entry point composes a different Write adapter through the same contract", async (t) => {
+  const f = await fixture(t);
+  const target = f.target();
+  delete target.recovery;
+  const business = f.business();
+  let calls = 0;
+  const bind = (bound: TargetConfig, requires: string): BoundWrite => ({
+    id: "fixture:set-ready",
+    target: bound.name,
+    requires,
+    kind: "write",
+    question: "Can the fixture switch to ready?",
+    async run(signal) {
+      signal.throwIfAborted();
+      calls++;
+      await writeFile(f.marker, "app ready");
+      const ready = await fetch(f.url + "/ready", { signal });
+      return { action: "completed", verification: ready.ok ? "healthy" : "unhealthy", adapterDetail: "fixture-only" };
+    },
+  });
+
+  await assert.rejects(handleBusiness(business, [target], (bound, requires) =>
+    ({ ...bind(bound, requires), requires: "response" })), /does not match the business binding/);
+  await assert.rejects(handleBusiness(business, [target], (bound, requires) =>
+    ({ ...bind(bound, requires), target: "other" })), /does not match the business binding/);
+  assert.equal(calls, 0);
+  const report = await handleBusiness(business, [target], bind);
+  assert.equal(calls, 1);
+  assert.equal(report.recovery, "healthy");
+  assert.equal(report.steps[2]?.id, "fixture:set-ready");
+  assert.equal(report.steps[2]?.write?.verification, "healthy");
+  assert.doesNotMatch(JSON.stringify(report), /fixture-only/);
+  assert.ok(report.steps.some(({ id, phase }) => id === "app-health" && phase === "after-write"));
+  assert.deepEqual(await readRecentIncidents(f.directory), []);
+
+  await rm(f.marker);
+  const invalid = await handleBusiness(business, [target], (bound, requires) => ({
+    ...bind(bound, requires),
+    async run(signal) {
+      const result = await bind(bound, requires).run(signal);
+      return { ...result, verification: "passed" as never };
+    },
+  }));
+  assert.equal(invalid.verdict, "healthy");
+  assert.equal(invalid.recovery, "indeterminate");
+  assert.equal(invalid.steps[2]?.outcome, "failed");
+  assert.equal(invalid.steps[2]?.write?.action, "unknown");
 });
 
 for (const [effect, verification, business, recovery] of [

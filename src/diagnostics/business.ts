@@ -4,7 +4,7 @@ import { combineVerdicts } from "../verdict.ts";
 import { bindRead, bindTest, envProxyEnabled } from "./probes.ts";
 import type { DiagnosticFact, LaunchdOptions } from "./probes.ts";
 import { diagnosisLimits, runDiagnosis } from "./runtime.ts";
-import type { BoundCapability, BoundWrite, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
+import type { BoundRead, BoundWrite, Decide, DiagnosisOptions, DiagnosisReport } from "./runtime.ts";
 
 const decideBusiness: Decide = ({ goal, evidence, capabilities }) => {
   if (!("testIds" in goal)) return { stop: true };
@@ -31,15 +31,17 @@ const decideBusiness: Decide = ({ goal, evidence, capabilities }) => {
 };
 
 type BusinessOptions = DiagnosisOptions & { launchd?: LaunchdOptions };
+// Binding only constructs a capability. Side effects belong in the capability's run method.
+type BindBusinessWrite = (target: TargetConfig, requires: string, targets: readonly TargetConfig[]) => BoundWrite;
 
-export async function runBusiness(
+async function runBusiness(
   business: BusinessConfig, targets: readonly TargetConfig[],
   options: BusinessOptions, write?: BoundWrite,
 ) {
   diagnosisLimits(options, write === undefined ? 2 * business.checks.length : 4 * business.checks.length + 1);
   const checks = [...business.checks].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const httpHealthTargets = new Set(checks.filter(({ test }) => test === "http-health").map(({ target }) => target));
-  const readings = new Map<string, BoundCapability<DiagnosticFact>>();
+  const readings = new Map<string, BoundRead<DiagnosticFact>>();
   const tests = checks.map(({ id, target, test }) => {
     const registered = targets.find(({ name }) => name === target);
     if (registered === undefined) throw new Error("business target is not registered");
@@ -74,4 +76,18 @@ export async function runBusiness(
 /** Binds a read-only business and its targets from the same validated configuration. */
 export function diagnoseBusiness(business: BusinessConfig, targets: readonly TargetConfig[], options: BusinessOptions = {}) {
   return runBusiness(business, targets, options);
+}
+
+/** The caller selects the trusted adapter. The business declaration limits its target and trigger. */
+export async function handleBusiness(
+  business: BusinessConfig, targets: readonly TargetConfig[], bindWrite: BindBusinessWrite, options: BusinessOptions = {},
+) {
+  const binding = business.write;
+  const target = targets.find(({ name }) => name === binding?.target);
+  if (binding === undefined || target === undefined) throw new Error("business has no registered Write binding");
+  const write = bindWrite(target, binding.when, targets);
+  if (write.kind !== "write" || write.target !== binding.target || write.requires !== binding.when) {
+    throw new Error("Write capability does not match the business binding");
+  }
+  return runBusiness(business, targets, options, write);
 }

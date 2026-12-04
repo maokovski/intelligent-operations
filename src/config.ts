@@ -589,12 +589,20 @@ export function validateBusinessProbeScope(probe: ProbeSettings, field: string):
   }
 }
 
-export function businessWriteProbes(target: TargetConfig, targets: readonly TargetConfig[]): ProbeSettings[] {
+export function validateBusinessWriteProbes(
+  target: TargetConfig, targets: readonly TargetConfig[], field = "business Write",
+): ProbeSettings[] {
   const probes = [target.probe, ...(target.verification?.probe ? [target.verification.probe] : [])];
   for (const name of target.dependsOn ?? []) {
     const parent = targets.find((candidate) => candidate.name === name);
     if (parent === undefined) throw new Error("business Write dependency is not registered");
     probes.push(parent.probe);
+  }
+  for (const probe of probes) {
+    if (probe.kind !== undefined && probe.kind !== "http" && probe.kind !== "tcp" && probe.kind !== "launchd") {
+      throw new Error(`${field} requires local HTTP, TCP or launchd probes`);
+    }
+    validateBusinessProbeScope(probe, field);
   }
   return probes;
 }
@@ -641,12 +649,7 @@ function validateBusinesses(value: unknown, targets: ReadonlyMap<string, TargetC
     if (typeof when !== "string" || !bindings.some((binding) => binding.id === when && binding.target === target)) {
       throw new Error(`${writeField}.when must name a Test on the Write target`);
     }
-    for (const probe of businessWriteProbes(registered, [...targets.values()])) {
-      if (probe.kind !== undefined && probe.kind !== "http" && probe.kind !== "tcp" && probe.kind !== "launchd") {
-        throw new Error(`${writeField} requires local HTTP, TCP or launchd probes`);
-      }
-      validateBusinessProbeScope(probe, writeField);
-    }
+    validateBusinessWriteProbes(registered, [...targets.values()], writeField);
     return { name, mode, checks: bindings, write: { target: registered.name, when } };
   });
 }
