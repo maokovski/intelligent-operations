@@ -8,10 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { TargetStatus } from "../src/cli/target-status.ts";
 import type { BusinessConfig, IncidentRecord, TargetConfig } from "../src/types.ts";
 import { bindRead, bindRegisteredWrite, bindTest } from "../src/tools/binding.ts";
 import { runDiagnosis, type Decide, type DiagnosisReport } from "../src/diagnostics/runtime.ts";
-import { readTargetState } from "../src/supervisor/state.ts";
+import { readTargetState, saveTargetState } from "../src/supervisor/state.ts";
 import { waitFor } from "./helpers.ts";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -122,7 +123,7 @@ async function fixture(t: TestContext, cliDeadlineMs = 7000) {
   const business = (code: number, name = "standalone", command = "handle") =>
     json<DiagnosisReport>(code, command, "--business", name);
   const incidents = async () => (await json<{ incidents: IncidentRecord[] }>(0, "incidents", "--target", "app")).incidents;
-  const status = async () => (await json<{ targets: { lockStatus: string; actionReviewRequiredAt: string | null }[] }>(
+  const status = async () => (await json<{ targets: TargetStatus[] }>(
     0, "status", "--target", "app")).targets[0]!;
   async function watchOnce(): Promise<IncidentRecord> {
     const watch = launch("watch", "--target", "app", "--all-records");
@@ -269,14 +270,34 @@ test("C2 CLI: SIGKILL leaves a durable unknown marker and a fresh process cannot
   await f.configure();
   const first = await f.beginAction();
   const inFlight = await f.state();
-  assert.ok(inFlight.lastUnknownAt && inFlight.openIncidentId);
+  assert.ok(inFlight.lastUnknownAt && inFlight.openIncidentId && inFlight.actionReviewRequiredAt);
   assert.equal(inFlight.attemptTimestamps.length, 1);
-  assert.equal((await f.status()).lockStatus, "held");
+  const duringAction = await f.status();
+  assert.equal(duringAction.lockStatus, "held");
+  const observation = duringAction.health.routine.observation;
+  assert.ok(observation);
+  assert.equal(observation.verdict, "unhealthy");
+  assert.equal(observation.statusCode, 503);
+  assert.equal(observation.source, "business");
+  assert.equal(observation.at, inFlight.lastProbeAt);
+  const request = f.requests.find(({ path, count, status }) => path === "/app" && count === 0 && status === 503);
+  assert.ok(request);
+  assert.ok(Date.parse(observation.at) >= request.at);
+  assert.ok(Date.parse(observation.at) <= f.effects()[0]!.at);
+  assert.deepEqual(duringAction.health.verification, { status: "not-observed", observation: null });
+  assert.deepEqual(inFlight.lastHealthObservation, observation);
   assert.equal(receipt(await f.business(1)).action, "not-started");
   assert.equal(f.effects().length, 1);
   first.child.kill("SIGKILL");
   assert.equal((await first.done).signal, "SIGKILL");
-  assert.equal((await f.status()).lockStatus, "orphaned");
+  const requestsBeforeStatus = f.requests.length;
+  const afterKill = await f.status();
+  assert.equal(afterKill.lockStatus, "orphaned");
+  assert.deepEqual(afterKill.health.routine.observation, observation);
+  assert.deepEqual(afterKill.health.verification, duringAction.health.verification);
+  assert.equal(afterKill.actionReviewRequiredAt, inFlight.actionReviewRequiredAt);
+  assert.equal(f.requests.length, requestsBeforeStatus);
+  assert.ok(f.requests.every(({ path }) => path !== "/ready"));
   const retry = receipt(await f.business(1));
   assert.equal(retry.action, "not-started");
   assert.equal(retry.incidentOutcome, "unknown");
@@ -290,6 +311,69 @@ test("C2 CLI: SIGKILL leaves a durable unknown marker and a fresh process cannot
   await waitFor(async () => f.effects().some(({ effect }) => effect === "released"), 3000, 20);
   f.liveActions.clear();
   assert.deepEqual(f.effects().map(({ effect }) => effect), ["partial", "released"]);
+});
+
+test("C2 CLI: a damaged observation leaves its counterpart and all recovery guards effective", async (t) => {
+  const f = await fixture(t);
+  f.target.probe.intervalMs = 30_000;
+  f.hold("partial");
+  f.controls.ready = 204;
+  assert.ok(f.target.verification?.probe && f.target.verification.probe.kind === undefined);
+  f.target.verification.probe.expectedStatus = 204;
+  f.target.guardrails = { maxAttempts: 1 };
+  await f.configure();
+  await writeFile(f.gate, "");
+  const recovered = await f.json<IncidentRecord>(0, "handle", "--target", "app");
+  assert.equal(recovered.outcome, "recovered");
+  assert.equal(recovered.evidence.verification?.ok, true);
+  const original = await f.state();
+  assert.equal(original.attemptTimestamps.length, 1);
+  assert.deepEqual(f.effects().map(({ effect }) => effect), ["partial", "released"]);
+  const effects = f.effects();
+  const good = await f.status();
+  assert.equal(good.health.routine.observation?.verdict, "unhealthy");
+  assert.equal(good.health.verification.observation?.verdict, "healthy");
+  const actionReviewRequiredAt = new Date().toISOString();
+  const pausedUntil = new Date(Date.now() + 600_000).toISOString();
+  const guarded = { ...original, actionReviewRequiredAt, pausedUntil };
+  const statePath = await saveTargetState(guarded, f.dir);
+
+  for (const [field, removed, retained] of [
+    ["lastHealthObservation", "routine", "verification"],
+    ["lastVerificationObservation", "verification", "routine"],
+  ] as const) {
+    // Even an apparent healthy result must be discarded if its sample time is invalid.
+    const damaged = { ...guarded, [field]: { ...guarded[field], verdict: "healthy", at: "invalid" } };
+    const stored = JSON.stringify(damaged);
+    await writeFile(statePath, stored);
+    const degraded = await f.status();
+    assert.equal(degraded.stateStatus, "available");
+    assert.deepEqual(degraded.health[removed], { status: "not-observed", observation: null });
+    assert.deepEqual(degraded.health[retained], good.health[retained]);
+    assert.equal(degraded.control.pausedUntil, pausedUntil);
+    assert.equal(degraded.control.paused, true);
+    assert.equal(degraded.control.actionReviewRequiredAt, actionReviewRequiredAt);
+    assert.deepEqual((await f.state()).attemptTimestamps, original.attemptTimestamps);
+    assert.equal(readFileSync(statePath, "utf8"), stored);
+
+    const paused = await f.json<IncidentRecord>(0, "handle", "--target", "app");
+    assert.equal(paused.evidence.classification?.decision, "paused");
+    assert.equal(paused.evidence.action, undefined);
+    await f.json(0, "resume", "--target", "app");
+    const held = await f.json<IncidentRecord>(1, "handle", "--target", "app");
+    assert.equal(held.evidence.classification?.decision, "unknown_guard");
+    assert.equal(held.evidence.actionReviewRequiredAt, actionReviewRequiredAt);
+    assert.equal(held.evidence.action, undefined);
+    assert.deepEqual((await f.state()).attemptTimestamps, original.attemptTimestamps);
+
+    // Seed a separate budget-only case to verify enforcement without the two higher-priority guards.
+    await writeFile(statePath, JSON.stringify({ ...damaged, pausedUntil: undefined, actionReviewRequiredAt: undefined }));
+    const exhausted = await f.json<IncidentRecord>(1, "handle", "--target", "app");
+    assert.equal(exhausted.evidence.classification?.decision, "budget_exhausted");
+    assert.equal(exhausted.evidence.action, undefined);
+    assert.deepEqual((await f.state()).attemptTimestamps, original.attemptTimestamps);
+    assert.deepEqual(f.effects(), effects);
+  }
 });
 
 for (const scenario of [

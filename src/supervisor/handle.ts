@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { defaultStateDir } from "../incidents/store.ts";
+import { summarizeHealthObservation } from "../monitor/health-observation.ts";
 import { probe } from "../monitor/probe.ts";
 import type {
-  ActionExecutor, AlertNotifier, HandlerPolicy, IncidentRecord, ProbeFn, RecoveryHandler, RouterFn, TargetConfig,
+  ActionExecutor, AlertNotifier, HandlerPolicy, HealthObservation, IncidentRecord, ProbeFn, RecoveryHandler, RouterFn, TargetConfig,
   WriteConfirmation,
 } from "../types.ts";
 import { verifyRecovery } from "../verification/verify.ts";
@@ -18,6 +19,7 @@ export type HandleOptions = {
   stateDir?: string;
   allTargets?: readonly TargetConfig[];
   probeImpl?: ProbeFn;
+  observationSource?: HealthObservation["source"];
   persist?: boolean;
   recordHealthyHeartbeat?: boolean;
   recordLockContention?: boolean;
@@ -70,6 +72,9 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     const abortedBeforeProbe = isAborted(options.signal);
     const probeStartedMs = options.now?.() ?? Date.now();
     const initialProbe = await probeOnce(target, { signal: options.signal });
+    const observationSource = options.observationSource ?? "handle";
+    const latestHealth = isAborted(options.signal) ? undefined
+      : summarizeHealthObservation(target.probe, initialProbe, observationSource);
     const nowMs = options.now?.() ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -91,9 +96,22 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     const state = persist
       ? await loadTargetState(target.name, stateDir, nowIso)
       : initialTargetState(target.name, nowIso);
-    const finish = createFinish(target, state, record, initialProbe, persist, stateDir, options);
+    const observations = {
+      lastHealthObservation: latestHealth ?? state.lastHealthObservation,
+      lastVerificationObservation: state.lastVerificationObservation,
+    };
+    const probeForVerification: ProbeFn = async (probeTarget, probeOptions) => {
+      const result = await probeOnce(probeTarget, probeOptions);
+      if (!isAborted(probeOptions?.signal)) {
+        observations.lastVerificationObservation = summarizeHealthObservation(probeTarget.probe, result, observationSource);
+      }
+      return result;
+    };
+    const finish = createFinish(target, state, record, initialProbe, persist, stateDir, options, observations);
 
     const classification = classifyEvent({ target, state, probe: initialProbe, nowMs, probeStartedMs });
+    // The in-flight action checkpoint also persists the latest completed routine sample.
+    Object.assign(classification.nextState, observations);
     if (classification.decision === "paused" || classification.decision === "indeterminate") {
       record.outcome = "stopped";
       record.evidence.reason = classification.reason;
@@ -120,7 +138,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
       const hasUnresolvedRecovery = state.openIncidentId !== undefined || state.lastUnknownAt !== undefined;
       if (hasUnresolvedRecovery && target.verification?.probe !== undefined) {
         // A weaker routine check must not clear an incident or uncertain action by itself.
-        const verification = await verifyRecovery(target, probeOnce, { signal: options.signal, singleAttempt: true });
+        const verification = await verifyRecovery(target, probeForVerification, { signal: options.signal, singleAttempt: true });
         record.evidence.verification = verification;
         if (!verification.ok) {
           record.outcome = "stopped";
@@ -183,7 +201,7 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     const { authorizedTarget, route } = routeAuthorizedRecovery(target, state, compactClass, options);
     record.evidence.route = route;
     return await handleRoutedRecovery({
-      target, authorizedTarget, route, classification, compactClass, state, record, initialProbe, probeOnce,
+      target, authorizedTarget, route, classification, compactClass, state, record, initialProbe, probeForVerification,
       openIncidentId, cooldownMs, finish, persist, stateDir, options,
     });
   } finally {

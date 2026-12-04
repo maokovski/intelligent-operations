@@ -47,6 +47,7 @@ function bindSupervisedWrite(
       try {
         incident = await handleTarget(target, {
           allTargets: targets, signal, stateDir, confirmRecovery: () => confirm(signal),
+          observationSource: "business",
           onIncident: (record) => { incident = record; },
         });
       } catch (error) {

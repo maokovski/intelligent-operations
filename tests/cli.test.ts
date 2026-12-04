@@ -348,6 +348,19 @@ test("CLI verifies a real preauthorized action against business readiness and ke
     assert.deepEqual(observations, [
       ["/live", false], ...Array.from({ length: expectedObservations }, () => ["/ready", true]),
     ]);
+    const response = await runCli(["status", "--json", "-c", configPath, "-t", "service"], env);
+    assert.equal(response.code, 0, response.stderr);
+    assert.doesNotMatch(response.stdout, /verifier-fixture-value/);
+    const { health, recovery } = JSON.parse(response.stdout).targets[0];
+    assert.equal(recovery.lastOutcome, outcome);
+    assert.equal(health.routine.status, "fresh");
+    assert.equal(health.routine.observation.verdict, "unhealthy");
+    assert.equal(health.routine.observation.at, record.evidence.initialProbe?.at);
+    assert.equal(health.routine.observation.statusCode, 503);
+    assert.equal(health.verification.observation.verdict,
+      mode === "ready" ? "healthy" : mode === "pending" ? "unhealthy" : "indeterminate");
+    assert.equal(health.verification.observation.at, record.evidence.verification?.observed.at(-1)?.at);
+    assert.notEqual(health.verification.observation.probeId, health.routine.observation.probeId);
 
     if (mode !== "ready") {
       const before = await loadTargetState("service", stateDir);
@@ -436,9 +449,12 @@ test("CLI status distinguishes missing, corrupt, and unreadable state without pe
     ["wrong-target", "corrupt", null],
   ]);
   assert.equal(result.targets[0].lastOutcome, "healthy");
+  assert.equal(result.targets[0].health.routine.status, "not-observed");
+  assert.equal(result.targets[1].health.routine.status, "not-observed");
   for (const degraded of result.targets.slice(2)) {
     assert.equal(degraded.consecutiveFailures, null);
     assert.equal(degraded.paused, null);
+    assert.equal(degraded.health.routine.status, "unknown");
   }
 
   const selected = await runCli(["status", "-c", configPath, "-t", "unreadable"], env);
@@ -553,6 +569,10 @@ test("CLI composes live proxy checks, explains failures, and records external re
     return JSON.parse(output.stdout);
   };
   await waitFor(async () => (await readStatus()).targets[0].lastCompositeProbe?.verdict === "healthy");
+  const monitored = await readStatus();
+  assert.equal(monitored.runtime.status, "running");
+  assert.deepEqual(monitored.runtime.watchers[0].targets.map(({ target }: { target: string }) => target), ["proxy"]);
+  assert.equal(monitored.targets[0].health.routine.observation.source, "watch");
   assert.ok(forwarded > 0);
 
   upstreamBody = "<html>unsafe-fixture-body</html>";
@@ -571,6 +591,9 @@ test("CLI composes live proxy checks, explains failures, and records external re
   await waitFor(async () => (await readStatus()).targets[0].lastCompositeProbe.at > firstUnknown.lastCompositeProbe.at);
   const persistentUnknown = await readStatus();
   assert.equal(persistentUnknown.targets[0].lastCompositeProbe.verdict, "indeterminate");
+  assert.equal(persistentUnknown.targets[0].health.routine.observation.verdict, "indeterminate");
+  assert.equal(persistentUnknown.targets[0].health.routine.observation.at,
+    persistentUnknown.targets[0].lastCompositeProbe.at);
   assert.equal(persistentUnknown.targets[0].consecutiveFailures, firstUnknown.consecutiveFailures);
   assert.equal(persistentUnknown.pendingAlerts.count, 1);
 
@@ -587,6 +610,107 @@ test("CLI composes live proxy checks, explains failures, and records external re
     row.evidence.initialProbe?.composite?.checks[1]?.verdict === "unhealthy"));
   assert.ok(rows.some((row) => row.outcome === "resolved_externally" &&
     row.evidence.resolvedIncidentId === failed.pendingAlerts.items[0].incidentId));
+});
+
+test("status keeps recent probe verdicts distinct from recovery, maintenance, and configuration identity", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ioa-cli-health-"));
+  const stateDir = join(dir, "state");
+  const env = { ...process.env, IOA_STATE_DIR: stateDir };
+  const configPath = join(dir, "targets.json");
+  const marker = join(dir, "recovery-ran");
+  let replies = 0;
+  let statusCode = 200;
+  let body = '{"healthy":true}';
+  const server = http.createServer((_request, response) => {
+    replies += 1;
+    response.writeHead(statusCode, { "content-type": "application/json" }).end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = {
+    name: "app",
+    probe: {
+      url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/health`,
+      jsonEquals: [{ path: ["healthy"], equals: true }],
+    },
+    recovery: {
+      kind: "restart", allowed: true, executable: process.execPath,
+      args: ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+    },
+  };
+  const configure = () => writeFile(configPath, JSON.stringify({ targets: [target] }));
+  const call = (command: string, ...args: string[]) => runCli([command, "-c", configPath, "-t", "app", ...args], env);
+  const inspect = async () => {
+    const reply = await call("status", "--json");
+    assert.equal(reply.code, 0, reply.stderr);
+    return JSON.parse(reply.stdout).targets[0];
+  };
+  await configure();
+  assert.equal((await inspect()).health.routine.status, "not-observed");
+  await assert.rejects(access(stateDir), { code: "ENOENT" });
+  assert.equal((await call("handle")).code, 0);
+  const good = await inspect();
+  assert.equal(good.health.routine.observation.verdict, "healthy");
+  assert.equal(good.lastOutcome, "healthy");
+
+  body = JSON.stringify({ healthy: true, padding: "x".repeat(66_000) });
+  for (let index = 0; index < 2; index++) {
+    assert.equal((await call("handle")).code, 0);
+    const unknown = await inspect();
+    assert.equal(unknown.health.routine.status, "fresh");
+    assert.equal(unknown.health.routine.observation.verdict, "indeterminate");
+    assert.ok(unknown.health.routine.observation.at > good.health.routine.observation.at);
+    assert.equal(unknown.recovery.lastOutcome, "healthy");
+  }
+  const human = await call("status", "--human");
+  assert.match(human.stdout, /last outcome: healthy/);
+  assert.match(human.stdout, /Health: fresh \(indeterminate /);
+
+  const beforePause = await inspect();
+  assert.equal((await call("pause")).code, 0);
+  const paused = await inspect();
+  assert.deepEqual(paused.health, beforePause.health);
+  assert.equal(paused.control.paused, true);
+  statusCode = 503;
+  await call("handle");
+  const down = await inspect();
+  assert.equal(down.health.routine.observation.verdict, "unhealthy");
+  assert.equal(down.control.paused, true);
+  statusCode = 200;
+  body = '{"healthy":true}';
+  await call("handle");
+  assert.equal((await inspect()).health.routine.observation.verdict, "healthy");
+  assert.equal((await call("resume")).code, 0);
+
+  const saved = await loadTargetState("app", stateDir);
+  assert.ok(saved.lastHealthObservation);
+  const reviewAt = new Date().toISOString();
+  const statePath = await saveTargetState({
+    ...saved,
+    lastHealthObservation: { ...saved.lastHealthObservation, at: new Date(0).toISOString() },
+    actionReviewRequiredAt: reviewAt,
+    attemptTimestamps: [reviewAt],
+  }, stateDir);
+  const bytes = await readFile(statePath, "utf8");
+  assert.equal((await inspect()).health.routine.status, "stale");
+  const readCount = replies;
+  target.probe.url += "-replacement";
+  await configure();
+  assert.equal((await inspect()).health.routine.status, "config-mismatch");
+  assert.equal(replies, readCount);
+  assert.equal(await readFile(statePath, "utf8"), bytes);
+
+  statusCode = 503;
+  assert.equal((await call("handle")).code, 1);
+  const after = await loadTargetState("app", stateDir);
+  assert.equal(after.actionReviewRequiredAt, reviewAt);
+  assert.deepEqual(after.attemptTimestamps, [reviewAt]);
+  assert.equal((await inspect()).health.routine.status, "fresh");
+  await assert.rejects(access(marker), { code: "ENOENT" });
 });
 
 test("status --runtime shows the watch startup config across disk edits and process exit", async (t) => {

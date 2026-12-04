@@ -123,7 +123,7 @@ async function executeTrackedRecovery(
 
 export async function handleRoutedRecovery(
   {
-    target, authorizedTarget, route, classification, compactClass, state, record, initialProbe, probeOnce,
+    target, authorizedTarget, route, classification, compactClass, state, record, initialProbe, probeForVerification,
     openIncidentId, cooldownMs, finish, persist, stateDir, options,
   }: {
     target: TargetConfig;
@@ -134,7 +134,7 @@ export async function handleRoutedRecovery(
     state: TargetState;
     record: IncidentRecord;
     initialProbe: ProbeEvent;
-    probeOnce: ProbeFn;
+    probeForVerification: ProbeFn;
     openIncidentId: string;
     cooldownMs: number;
     finish: FinishIncident;
@@ -275,7 +275,7 @@ export async function handleRoutedRecovery(
   }
 
   try {
-    record.evidence.verification = await verifyRecovery(target, probeOnce, { signal: options.signal });
+    record.evidence.verification = await verifyRecovery(target, probeForVerification, { signal: options.signal });
   } catch (error) {
     record.outcome = "unknown";
     record.evidence.reason = error instanceof Error ? error.message : String(error);
