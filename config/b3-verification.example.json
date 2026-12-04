@@ -1,0 +1,54 @@
+{
+  "targets": [
+    {
+      "name": "isolated-http",
+      "policy": { "handler": "observe" },
+      "probe": {
+        "kind": "http",
+        "url": "http://127.0.0.1:18081/health",
+        "expectedStatus": 200,
+        "jsonEquals": [{ "path": ["status"], "equals": "ok" }],
+        "timeoutMs": 2000
+      }
+    },
+    {
+      "name": "isolated-tcp",
+      "policy": { "handler": "observe" },
+      "probe": {
+        "kind": "tcp",
+        "host": "127.0.0.1",
+        "port": 18082,
+        "timeoutMs": 2000
+      }
+    },
+    {
+      "name": "readonly-launchd",
+      "policy": { "handler": "observe" },
+      "probe": {
+        "kind": "launchd",
+        "label": "com.apple.Finder",
+        "timeoutMs": 2000
+      }
+    }
+  ],
+  "businesses": [
+    {
+      "name": "strict-local-service",
+      "mode": "all",
+      "checks": [
+        { "id": "01-launchd-loaded", "target": "readonly-launchd", "test": "launchd-loaded" },
+        { "id": "02-http-response", "target": "isolated-http", "test": "http-response" },
+        { "id": "03-http-health", "target": "isolated-http", "test": "http-health" },
+        { "id": "04-tcp-port", "target": "isolated-tcp", "test": "tcp-connect" }
+      ]
+    },
+    {
+      "name": "any-reachability",
+      "mode": "any",
+      "checks": [
+        { "id": "01-http-response", "target": "isolated-http", "test": "http-response" },
+        { "id": "02-tcp-port", "target": "isolated-tcp", "test": "tcp-connect" }
+      ]
+    }
+  ]
+}
