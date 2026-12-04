@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -16,7 +16,7 @@ import type { BoundWrite } from "../src/diagnostics/runtime.ts";
 import { bindSupervisedWrite } from "../src/diagnostics/supervised-write.ts";
 import { readRecentIncidents } from "../src/incidents/store.ts";
 import { acquireTargetLock, readTargetState, setTargetPause } from "../src/supervisor/state.ts";
-import type { BusinessConfig, TargetConfig, WriteConfirmation } from "../src/types.ts";
+import type { BusinessConfig, IncidentRecord, TargetConfig, WriteConfirmation } from "../src/types.ts";
 import { waitFor } from "./helpers.ts";
 
 async function fixture(t: TestContext) {
@@ -317,3 +317,63 @@ for (const stop of ["cancel", "action timeout"] as const) {
     assert.equal(await readFile(f.marker, "utf8"), "started");
   });
 }
+
+test("unknown action with healthy target verification blocks all three CLI entry points", async (t) => {
+  const f = await fixture(t);
+  const target = f.target();
+  target.recovery = {
+    kind: "restart", allowed: true, executable: process.execPath, timeoutMs: 500,
+    args: ["-e", "require('node:fs').appendFileSync(process.argv[1], 'ready'); setInterval(() => {}, 1000);", f.marker],
+  };
+  const config = join(f.directory, "targets.json");
+  await writeFile(config, JSON.stringify({ targets: [target], businesses: [f.business()] }));
+  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  const env = { ...process.env, IOA_STATE_DIR: f.directory };
+  async function failedHandle(...args: string[]): Promise<string> {
+    try {
+      await promisify(execFile)(process.execPath, [cli, "handle", "--config", config, ...args], { env, timeout: 5000 });
+    } catch (error) {
+      const { code, stdout } = error as { code: unknown; stdout: string };
+      assert.equal(code, 1);
+      return stdout;
+    }
+    assert.fail("expected the unhealthy business or guarded target to exit 1");
+  }
+
+  const businessArgs = ["--business", "application"];
+  const first = JSON.parse(await failedHandle(...businessArgs)) as Awaited<ReturnType<typeof f.run>>;
+  const action = first.steps.find((step) => step.write)?.write;
+  assert.equal(action?.action, "unknown");
+  assert.equal(action?.reason, "action-review-required");
+  assert.equal(action?.verification?.verdict, "healthy");
+  assert.equal(action?.incidentOutcome, "recovered");
+  assert.equal(first.verdict, "unhealthy");
+
+  const retry = JSON.parse(await failedHandle(...businessArgs)) as Awaited<ReturnType<typeof f.run>>;
+  const blocked = retry.steps.find((step) => step.write)?.write;
+  assert.equal(blocked?.action, "not-started");
+  assert.equal(blocked?.reason, "action-review-required");
+  const direct = JSON.parse(await failedHandle("--target", target.name)) as IncidentRecord;
+  assert.equal(direct.evidence.classification?.decision, "unknown_guard");
+  assert.equal(direct.evidence.action, undefined);
+
+  const child = spawn(process.execPath, [cli, "watch", "--config", config, "--target", target.name], { env });
+  const closed = once(child, "close");
+  let stdout = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+  try {
+    await waitFor(async () => stdout.includes("\n"));
+    const watched = JSON.parse(stdout.split("\n")[0]!) as IncidentRecord;
+    assert.equal(watched.evidence.classification?.decision, "unknown_guard");
+    assert.equal(watched.evidence.action, undefined);
+  } finally {
+    child.kill("SIGTERM");
+    await closed;
+  }
+
+  assert.equal(await readFile(f.marker, "utf8"), "ready");
+  const state = await readTargetState(target.name, f.directory);
+  assert.equal(state.status, "available");
+  assert.ok(state.status === "available" && state.state.actionReviewRequiredAt);
+  assert.equal(state.state.attemptTimestamps.length, 1);
+});

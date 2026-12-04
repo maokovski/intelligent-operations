@@ -158,6 +158,9 @@ export async function handleTarget(target: TargetConfig, options: HandleOptions 
     if (classification.decision === "unknown_guard") {
       record.outcome = "unknown";
       record.evidence.reason = classification.reason;
+      if (state.actionReviewRequiredAt !== undefined) {
+        record.evidence.actionReviewRequiredAt = state.actionReviewRequiredAt;
+      }
       return await finish({
         ...classification.nextState,
         openIncidentId,

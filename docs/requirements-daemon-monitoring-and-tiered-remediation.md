@@ -122,7 +122,7 @@
 
 ### 7.2 恢复判定与结案语义（Resolution & Outbox Reconciliation）
 - 无论人工显式 `resume`，还是在系统停手（`escalated` / `unknown_guard` / `cooldown`）后直接修复，系统判定「已恢复」的唯一依据仍然是**独立健康探针 `probe.ok === true`**。
-- 当存在既有 `openIncidentId` 的故障被后续健康探针关闭时，台账应能区分「自动恢复（`recovered`）」与「外部/人工恢复（候选 `resolved_externally` / `resolved_by_human`）」，写入明确的结案记录并解除 `unknown_guard`。
+- 当存在既有 `openIncidentId` 的故障被后续健康探针关闭时，台账应区分「自动恢复（`recovered`）」与「外部/人工恢复（候选 `resolved_externally` / `resolved_by_human`）」。事故可以结案，动作结果未知时仍须保留该目标的自动重试保护，等待后续处理。
 - 将离线告警出箱从只追加的 `alerts/pending.jsonl` 演进为**原子覆写的 `alerts/outbox.json`**（支持 `pending` / `resolved` / `sent` 状态原地流转）；故障结案时同步将同一 `openIncidentId` 的待发告警原地标记为 `resolved`（或按策略生成恢复通知），避免断网重连后补发早已解决的旧告警。
 
 ---

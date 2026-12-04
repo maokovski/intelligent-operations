@@ -185,6 +185,7 @@ export function saveInFlightAttempt(
       lifecycle: "executing",
       openIncidentId,
       lastUnknownAt: preAttemptIso,
+      actionReviewRequiredAt: preAttemptIso,
       attemptTimestamps: preAttemptTimestamps,
       updatedAt: preAttemptIso,
     },
