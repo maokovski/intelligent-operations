@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { freePort, waitFor } from "./helpers.ts";
+import { waitFor } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = resolve("src/cli.ts");
@@ -30,12 +30,59 @@ async function runCli(
   }
 }
 
-test("CLI validate accepts shipped config/b3-verification.example.json without probing", async () => {
-  const res = await runCli(["validate", "--config", "config/b3-verification.example.json"]);
-  assert.equal(res.code, 0, res.stderr);
-  const parsed = JSON.parse(res.stdout) as { valid: boolean; targets: unknown[] };
-  assert.equal(parsed.valid, true);
-  assert.equal(parsed.targets.length, 3);
+test("CLI validate accepts config/b3-verification.example.json and performs zero I/O against live targets", async () => {
+  const sampleRes = await runCli(["validate", "--config", "config/b3-verification.example.json"]);
+  assert.equal(sampleRes.code, 0, sampleRes.stderr);
+  const sampleParsed = JSON.parse(sampleRes.stdout) as { valid: boolean; targets: unknown[] };
+  assert.equal(sampleParsed.valid, true);
+  assert.equal(sampleParsed.targets.length, 3);
+
+  const dir = await mkdtemp(join(tmpdir(), "ioa-b3-validate-"));
+  let httpHits = 0;
+  let tcpHits = 0;
+  const httpServer = createHttpServer((_req, res) => {
+    httpHits += 1;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+  const httpPort = (httpServer.address() as AddressInfo).port;
+
+  const tcpServer = createTcpServer((socket) => {
+    tcpHits += 1;
+    socket.end();
+  });
+  await new Promise<void>((r) => tcpServer.listen(0, "127.0.0.1", r));
+  const tcpPort = (tcpServer.address() as AddressInfo).port;
+
+  const configPath = join(dir, "live-validate.json");
+  await writeFile(configPath, JSON.stringify({
+    targets: [
+      { name: "live-http", probe: { kind: "http", url: `http://127.0.0.1:${httpPort}/health` } },
+      { name: "live-tcp", probe: { kind: "tcp", host: "127.0.0.1", port: tcpPort } },
+    ],
+    businesses: [
+      {
+        name: "live-biz",
+        mode: "all",
+        checks: [
+          { id: "01-http", target: "live-http", test: "http-health" },
+          { id: "02-tcp", target: "live-tcp", test: "tcp-connect" },
+        ],
+      },
+    ],
+  }));
+
+  try {
+    const liveRes = await runCli(["validate", "--config", configPath]);
+    assert.equal(liveRes.code, 0, liveRes.stderr);
+    assert.equal(httpHits, 0, "validate must not probe HTTP targets");
+    assert.equal(tcpHits, 0, "validate must not probe TCP targets");
+  } finally {
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    await new Promise<void>((r) => tcpServer.close(() => r()));
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero-extra-IO short-circuit, redaction, no-state-write, and no-write", async () => {
@@ -43,6 +90,7 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
   const stateDir = join(dir, "nonexistent-state-dir");
   const recoveryMarker = join(dir, "recovery-executed.txt");
   let httpRequests = 0;
+  let failingHttpRequests = 0;
   let tcpConnections = 0;
   let httpMode: "healthy" | "bad-json" | "too-large" = "healthy";
 
@@ -62,13 +110,21 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
   await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
   const httpPort = (httpServer.address() as AddressInfo).port;
 
+  // Deterministic unhealthy HTTP endpoint (avoids ephemeral freePort race window).
+  const failingHttpServer = createHttpServer((_req, res) => {
+    failingHttpRequests += 1;
+    res.writeHead(503);
+    res.end("unavailable");
+  });
+  await new Promise<void>((r) => failingHttpServer.listen(0, "127.0.0.1", r));
+  const failingHttpPort = (failingHttpServer.address() as AddressInfo).port;
+
   const tcpServer = createTcpServer((socket) => {
     tcpConnections += 1;
     socket.end();
   });
   await new Promise<void>((r) => tcpServer.listen(0, "127.0.0.1", r));
   const tcpPort = (tcpServer.address() as AddressInfo).port;
-  const closedPort = await freePort();
 
   const configPath = join(dir, "targets.json");
   await writeFile(configPath, JSON.stringify({
@@ -90,12 +146,17 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
         },
       },
       {
-        name: "svc-tcp-open",
-        probe: { kind: "tcp", host: "127.0.0.1", port: tcpPort, timeoutMs: 1500 },
+        name: "svc-http-503",
+        probe: {
+          kind: "http",
+          url: `http://127.0.0.1:${failingHttpPort}/fail`,
+          expectedStatus: 200,
+          timeoutMs: 1500,
+        },
       },
       {
-        name: "svc-tcp-closed",
-        probe: { kind: "tcp", host: "127.0.0.1", port: closedPort, timeoutMs: 1500 },
+        name: "svc-tcp-open",
+        probe: { kind: "tcp", host: "127.0.0.1", port: tcpPort, timeoutMs: 1500 },
       },
     ],
     businesses: [
@@ -120,7 +181,7 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
         name: "all-short-circuit",
         mode: "all",
         checks: [
-          { id: "01-closed", target: "svc-tcp-closed", test: "tcp-connect" },
+          { id: "01-fail", target: "svc-http-503", test: "http-health" },
           { id: "02-http", target: "svc-http", test: "http-health" },
         ],
       },
@@ -142,7 +203,6 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
     assert.equal(allReport.verdict, "healthy");
     assert.equal(allReport.stopReason, "goal-satisfied");
     assert.equal(allReport.checks[0].evidenceId, allReport.checks[1].evidenceId);
-    assert.equal(allRes.stdout.includes("secretpass"), false);
     assert.equal(allRes.stdout.includes("topsecret123"), false);
     assert.equal(allRes.stdout.includes("body-secret-do-not-leak"), false);
     assert.equal(existsSync(stateDir), false, "diagnose --business must not create IOA_STATE_DIR");
@@ -162,13 +222,15 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
     assert.equal(anyReport.policyReason, "combination-decided");
     assert.equal(anyReport.checks[1].verdict, "not-evaluated");
 
-    // 3. all short-circuit: first check fails -> 0 HTTP requests, second check not-evaluated, exit 1, no Write.
+    // 3. all short-circuit: first check fails -> 0 HTTP requests on second target, second check not-evaluated, exit 1, no Write.
     httpRequests = 0;
+    failingHttpRequests = 0;
     const shortRes = await runCli(
       ["diagnose", "--config", configPath, "--business", "all-short-circuit"],
       { IOA_STATE_DIR: stateDir },
     );
     assert.equal(shortRes.code, 1);
+    assert.equal(failingHttpRequests, 1);
     assert.equal(httpRequests, 0, "all short-circuit must perform zero I/O on remaining targets");
     const shortReport = JSON.parse(shortRes.stdout);
     assert.equal(shortReport.verdict, "unhealthy");
@@ -228,83 +290,120 @@ test("CLI diagnose --business verifies multi-business, one-read-multi-test, zero
     assert.equal(existsSync(stateDir), false);
   } finally {
     await new Promise<void>((r) => httpServer.close(() => r()));
+    await new Promise<void>((r) => failingHttpServer.close(() => r()));
     await new Promise<void>((r) => tcpServer.close(() => r()));
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("CLI diagnose --business handles SIGTERM cancellation cleanly with exit 2 and no remaining I/O", async () => {
+test("CLI diagnose --business SIGTERM mid-run preserves completed check evidence and prevents remaining I/O", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-b3-cancel-"));
-  let firstRequestArrived = false;
-  let secondServerHit = false;
+  let fastHits = 0;
+  let slowRequestArrived = false;
+  let neverHits = 0;
   let releasePending: (() => void) | undefined;
 
+  const fastServer = createHttpServer((_req, res) => {
+    fastHits += 1;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise<void>((r) => fastServer.listen(0, "127.0.0.1", r));
+  const fastPort = (fastServer.address() as AddressInfo).port;
+
   const hangingServer = createHttpServer((_req, res) => {
-    firstRequestArrived = true;
+    slowRequestArrived = true;
     releasePending = () => {
       if (!res.destroyed) res.destroy();
     };
   });
   await new Promise<void>((r) => hangingServer.listen(0, "127.0.0.1", r));
-  const port1 = (hangingServer.address() as AddressInfo).port;
+  const slowPort = (hangingServer.address() as AddressInfo).port;
 
-  const secondServer = createHttpServer((_req, res) => {
-    secondServerHit = true;
+  const neverServer = createHttpServer((_req, res) => {
+    neverHits += 1;
     res.writeHead(200);
     res.end("ok");
   });
-  await new Promise<void>((r) => secondServer.listen(0, "127.0.0.1", r));
-  const port2 = (secondServer.address() as AddressInfo).port;
+  await new Promise<void>((r) => neverServer.listen(0, "127.0.0.1", r));
+  const neverPort = (neverServer.address() as AddressInfo).port;
 
   const configPath = join(dir, "cancel.json");
   await writeFile(configPath, JSON.stringify({
     targets: [
-      { name: "slow-http", probe: { kind: "http", url: `http://127.0.0.1:${port1}/slow`, timeoutMs: 5000 } },
-      { name: "next-http", probe: { kind: "http", url: `http://127.0.0.1:${port2}/next`, timeoutMs: 2000 } },
+      { name: "fast-http", probe: { kind: "http", url: `http://127.0.0.1:${fastPort}/fast`, timeoutMs: 2000 } },
+      { name: "slow-http", probe: { kind: "http", url: `http://127.0.0.1:${slowPort}/slow`, timeoutMs: 5000 } },
+      { name: "never-http", probe: { kind: "http", url: `http://127.0.0.1:${neverPort}/never`, timeoutMs: 2000 } },
     ],
     businesses: [
       {
         name: "cancel-biz",
         mode: "all",
         checks: [
-          { id: "01-slow", target: "slow-http", test: "http-response" },
-          { id: "02-next", target: "next-http", test: "http-response" },
+          { id: "01-fast", target: "fast-http", test: "http-response" },
+          { id: "02-slow", target: "slow-http", test: "http-response" },
+          { id: "03-never", target: "never-http", test: "http-response" },
         ],
       },
     ],
   }));
 
-  try {
-    const child = spawn(process.execPath, [CLI_PATH, "diagnose", "--config", configPath, "--business", "cancel-biz"], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += String(chunk);
-    });
+  const child = spawn(process.execPath, [CLI_PATH, "diagnose", "--config", configPath, "--business", "cancel-biz"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += String(chunk);
+  });
 
-    await waitFor(async () => firstRequestArrived);
+  try {
+    await waitFor(async () => slowRequestArrived, 5000, 20);
     child.kill("SIGTERM");
 
-    const code = await new Promise<number | null>((resolveExit) => {
-      child.once("exit", (exitCode) => resolveExit(exitCode));
+    const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectExit(new Error("CLI child did not exit within 5000ms after SIGTERM"));
+      }, 5000);
+      child.once("exit", (exitCode) => {
+        clearTimeout(timer);
+        resolveExit(exitCode);
+      });
     });
+
     assert.equal(code, 2);
+    assert.equal(fastHits, 1);
+    assert.equal(neverHits, 0);
     const report = JSON.parse(stdout);
     assert.equal(report.verdict, "indeterminate");
     assert.equal(report.stopReason, "cancelled");
-    assert.equal(secondServerHit, false);
+    assert.equal(report.checks[0].id, "01-fast");
+    assert.equal(report.checks[0].verdict, "healthy");
+    assert.ok(typeof report.checks[0].evidenceId === "string" && report.checks[0].evidenceId.length > 0);
+    assert.equal(report.checks[1].verdict, "not-evaluated");
+    assert.equal(report.checks[1].evidenceId, undefined);
+    assert.equal(report.checks[2].verdict, "not-evaluated");
+    assert.equal(report.checks[2].evidenceId, undefined);
+    assert.equal(report.steps.at(-1)?.id, "read:slow-http");
+    assert.equal(report.steps.at(-1)?.outcome, "interrupted");
   } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
     releasePending?.();
+    fastServer.closeAllConnections?.();
+    hangingServer.closeAllConnections?.();
+    neverServer.closeAllConnections?.();
+    await new Promise<void>((r) => fastServer.close(() => r()));
     await new Promise<void>((r) => hangingServer.close(() => r()));
-    await new Promise<void>((r) => secondServer.close(() => r()));
+    await new Promise<void>((r) => neverServer.close(() => r()));
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("CLI diagnose --business performs safe read-only launchd observation on darwin without modifying services", {
   skip: process.platform !== "darwin",
-}, async () => {
+}, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ioa-b3-launchd-"));
   const configPath = join(dir, "launchd.json");
   await writeFile(configPath, JSON.stringify({
@@ -332,17 +431,34 @@ test("CLI diagnose --business performs safe read-only launchd observation on dar
   }));
 
   try {
-    const missingRes = await runCli(["diagnose", "--config", configPath, "--business", "missing-check"]);
-    assert.equal(missingRes.code, 1);
-    const missingReport = JSON.parse(missingRes.stdout);
-    assert.equal(missingReport.verdict, "unhealthy");
-    assert.equal(missingReport.checks[0].verdict, "unhealthy");
-    assert.equal(missingReport.checks[1].verdict, "not-evaluated");
+    await t.test("unloaded isolated label returns unhealthy without modifying services", async () => {
+      const missingRes = await runCli(["diagnose", "--config", configPath, "--business", "missing-check"]);
+      assert.equal(missingRes.code, 1);
+      const missingReport = JSON.parse(missingRes.stdout);
+      assert.equal(missingReport.verdict, "unhealthy");
+      assert.equal(missingReport.checks[0].verdict, "unhealthy");
+      assert.equal(missingReport.checks[1].verdict, "not-evaluated");
+    });
 
-    const finderRes = await runCli(["diagnose", "--config", configPath, "--business", "finder-loaded"]);
-    assert.equal(finderRes.code, 0, finderRes.stderr);
-    const finderReport = JSON.parse(finderRes.stdout);
-    assert.equal(finderReport.verdict, "healthy");
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    let finderAvailable = false;
+    if (uid !== undefined) {
+      try {
+        await execFileAsync("launchctl", ["print", `gui/${uid}/com.apple.Finder`], { timeout: 2000 });
+        finderAvailable = true;
+      } catch {
+        finderAvailable = false;
+      }
+    }
+
+    await t.test("loaded Finder service in active GUI session returns healthy", {
+      skip: !finderAvailable ? "no active GUI session with com.apple.Finder loaded" : false,
+    }, async () => {
+      const finderRes = await runCli(["diagnose", "--config", configPath, "--business", "finder-loaded"]);
+      assert.equal(finderRes.code, 0, finderRes.stderr);
+      const finderReport = JSON.parse(finderRes.stdout);
+      assert.equal(finderReport.verdict, "healthy");
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

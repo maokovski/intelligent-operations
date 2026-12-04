@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { MAX_COMPOSITE_CHECKS, validateConfig } from "../src/config.ts";
 import { diagnoseBusiness } from "../src/diagnostics/business.ts";
@@ -11,7 +14,9 @@ import type {
   LaunchdEvidence,
   ProbeVerdict,
   TargetConfig,
+  TcpEvidence,
 } from "../src/types.ts";
+import { freePort } from "./helpers.ts";
 
 const PROPERTY_SEED = 20261204;
 const GENERATIVE_TRIALS = 80;
@@ -52,9 +57,11 @@ function oracleVerdict(mode: "all" | "any", verdicts: readonly ProbeVerdict[]): 
 
 function makeLaunchdRunner(
   states: ReadonlyMap<string, "running" | "stopped" | "missing" | "ambiguous">,
+  onCall?: (label: string) => void,
 ): (argv: readonly string[]) => Promise<CommandProbeRunResult> {
   return async (argv) => {
     const label = (argv[2] ?? "").split("/").at(-1) ?? "";
+    onCall?.(label);
     const state = states.get(label) ?? "ambiguous";
     if (state === "running") {
       return { exitCode: 0, signal: null, stdout: "  state = running\n  pid = 1001\n", stderr: "", timedOut: false, aborted: false };
@@ -79,81 +86,243 @@ function expectedLaunchdTestVerdict(
   return testKind === "launchd-loaded" ? "healthy" : "indeterminate";
 }
 
-test("generative property: declaration permutation invariance, scope isolation, and no healthy without evidence", async () => {
-  const next = createRng(PROPERTY_SEED);
-  const serviceStates = ["running", "stopped", "missing", "ambiguous"] as const;
+test("mixed HTTP/TCP/launchd interleaved composition verifies evidence-first reuse, per-target single Read, and short-circuit zero I/O", async () => {
+  let httpHits = 0;
+  let tcpHits = 0;
+  let launchdHits = 0;
+  let httpHealthy = true;
 
-  for (let trial = 0; trial < GENERATIVE_TRIALS; trial += 1) {
-    const checkCount = 1 + Math.floor(next() * MAX_COMPOSITE_CHECKS);
-    const mode = next() < 0.5 ? "all" : "any";
+  const httpServer = createHttpServer((_req, res) => {
+    httpHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: httpHealthy ? "ok" : "degraded" }));
+  });
+  await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+  const httpPort = (httpServer.address() as AddressInfo).port;
 
-    // Register more targets than the business uses, including an out-of-scope non-loopback target.
-    const targets: TargetConfig[] = [
-      { name: "unused-external", probe: { kind: "http", url: "https://example.com/health" } },
-      { name: "unused-launchd", probe: { kind: "launchd", label: "com.example.unused" } },
-    ];
-    const stateMap = new Map<string, "running" | "stopped" | "missing" | "ambiguous">();
-    const checks: BusinessConfig["checks"] = [];
+  const tcpServer = createTcpServer((socket) => {
+    tcpHits += 1;
+    socket.end();
+  });
+  await new Promise<void>((r) => tcpServer.listen(0, "127.0.0.1", r));
+  const tcpPort = (tcpServer.address() as AddressInfo).port;
 
-    for (let i = 0; i < checkCount; i += 1) {
-      const targetName = `svc-${i}`;
-      targets.push({ name: targetName, probe: { kind: "launchd", label: targetName } });
-      stateMap.set(targetName, pick(serviceStates, next));
-      checks.push({
-        id: `chk_${String(i).padStart(2, "0")}`,
-        target: targetName,
-        test: next() < 0.5 ? "launchd-loaded" : "launchd-running",
-      });
-    }
+  const interleavedChecks: BusinessConfig["checks"] = [
+    { id: "01-http-resp", target: "svc-http", test: "http-response" },
+    { id: "02-launchd-loaded", target: "svc-launchd", test: "launchd-loaded" },
+    { id: "03-tcp-port", target: "svc-tcp", test: "tcp-connect" },
+    { id: "04-http-health", target: "svc-http", test: "http-health" },
+    { id: "05-launchd-running", target: "svc-launchd", test: "launchd-running" },
+  ];
+  const reversedChecks = [...interleavedChecks].reverse();
 
-    const permutedChecks = shuffle(checks, next);
-    const originalBusiness: BusinessConfig = { name: `gen-${trial}`, mode, checks };
-    const permutedBusiness: BusinessConfig = { name: `gen-${trial}`, mode, checks: permutedChecks };
+  const targets: TargetConfig[] = [
+    {
+      name: "svc-http",
+      probe: {
+        kind: "http",
+        url: `http://127.0.0.1:${httpPort}/health`,
+        expectedStatus: 200,
+        jsonEquals: [{ path: ["status"], equals: "ok" }],
+        timeoutMs: 1500,
+      },
+    },
+    { name: "svc-tcp", probe: { kind: "tcp", host: "127.0.0.1", port: tcpPort, timeoutMs: 1500 } },
+    { name: "svc-launchd", probe: { kind: "launchd", label: "com.example.mixed", timeoutMs: 1500 } },
+  ];
 
-    const touchedLabels = new Set<string>();
-    const runner = async (argv: readonly string[]) => {
-      const label = (argv[2] ?? "").split("/").at(-1) ?? "";
-      touchedLabels.add(label);
-      return makeLaunchdRunner(stateMap)(argv);
-    };
+  let launchdState: "running" | "stopped" | "missing" = "running";
+  const runner = makeLaunchdRunner(
+    new Map([["com.example.mixed", "running"]]),
+  );
+  const dynamicLaunchdRunner = async (argv: readonly string[]) => {
+    launchdHits += 1;
+    return makeLaunchdRunner(new Map([["com.example.mixed", launchdState]]))(argv);
+  };
+  void runner;
 
-    const [r1, r2] = await Promise.all([
-      diagnoseBusiness(originalBusiness, targets, { launchd: { platform: "darwin", commandRunner: runner } }),
-      diagnoseBusiness(permutedBusiness, targets, { launchd: { platform: "darwin", commandRunner: runner } }),
-    ]);
-
-    const context = JSON.stringify({ seed: PROPERTY_SEED, trial, mode, checks: permutedChecks });
-
-    // 1. Permutation invariance on verdict and deterministic sorted check order.
-    assert.equal(r1.verdict, r2.verdict, `verdict changed under permutation: ${context}`);
+  try {
+    // Scenario A: all healthy, reversed declaration order -> evidence-first reuse executes 04-http-health before launchd,
+    // and 05-launchd-running before tcp; each target Read happens exactly once.
+    httpHits = 0; tcpHits = 0; launchdHits = 0;
+    httpHealthy = true; launchdState = "running";
+    const allHealthy = await diagnoseBusiness(
+      { name: "mixed-all", mode: "all", checks: reversedChecks },
+      targets,
+      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+    );
+    assert.equal(allHealthy.verdict, "healthy");
+    assert.equal(httpHits, 1);
+    assert.equal(launchdHits, 1);
+    assert.equal(tcpHits, 1);
     assert.deepEqual(
-      r1.checks.map((c) => c.id),
-      r2.checks.map((c) => c.id),
-      `check order not deterministic: ${context}`,
+      allHealthy.steps.map((s) => s.id),
+      [
+        "read:svc-http",
+        "01-http-resp",
+        "04-http-health",
+        "read:svc-launchd",
+        "02-launchd-loaded",
+        "05-launchd-running",
+        "read:svc-tcp",
+        "03-tcp-port",
+      ],
+    );
+    assert.deepEqual(allHealthy.checks.map((c) => c.id), interleavedChecks.map((c) => c.id));
+    assert.equal(allHealthy.checks[0]!.evidenceId, allHealthy.checks[3]!.evidenceId);
+    assert.equal(allHealthy.checks[1]!.evidenceId, allHealthy.checks[4]!.evidenceId);
+
+    // Scenario B: all mode, HTTP 200 but bad JSON -> 04-http-health short-circuits before launchd and TCP (zero extra I/O).
+    httpHits = 0; tcpHits = 0; launchdHits = 0;
+    httpHealthy = false; launchdState = "running";
+    const httpFailShort = await diagnoseBusiness(
+      { name: "mixed-all", mode: "all", checks: reversedChecks },
+      targets,
+      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+    );
+    assert.equal(httpFailShort.verdict, "unhealthy");
+    assert.equal(httpHits, 1);
+    assert.equal(launchdHits, 0);
+    assert.equal(tcpHits, 0);
+    assert.deepEqual(httpFailShort.steps.map((s) => s.id), ["read:svc-http", "01-http-resp", "04-http-health"]);
+    assert.deepEqual(
+      httpFailShort.checks.map((c) => c.verdict),
+      ["healthy", "not-evaluated", "not-evaluated", "unhealthy", "not-evaluated"],
     );
 
-    // 2. Matches independent oracle.
-    const expectedAll = checks.map((c) => expectedLaunchdTestVerdict(stateMap.get(c.target)!, c.test as "launchd-loaded" | "launchd-running"));
-    assert.equal(r1.verdict, oracleVerdict(mode, expectedAll), `oracle mismatch: ${context}`);
+    // Scenario C: all mode, HTTP healthy + launchd loaded but stopped -> 05-launchd-running short-circuits before TCP.
+    httpHits = 0; tcpHits = 0; launchdHits = 0;
+    httpHealthy = true; launchdState = "stopped";
+    const launchdFailShort = await diagnoseBusiness(
+      { name: "mixed-all", mode: "all", checks: interleavedChecks },
+      targets,
+      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+    );
+    assert.equal(launchdFailShort.verdict, "unhealthy");
+    assert.equal(httpHits, 1);
+    assert.equal(launchdHits, 1);
+    assert.equal(tcpHits, 0);
+    assert.deepEqual(
+      launchdFailShort.steps.map((s) => s.id),
+      ["read:svc-http", "01-http-resp", "04-http-health", "read:svc-launchd", "02-launchd-loaded", "05-launchd-running"],
+    );
+    assert.equal(launchdFailShort.checks[2]!.verdict, "not-evaluated");
 
-    // 3. Scope isolation: unused targets are never probed.
-    assert.equal(touchedLabels.has("com.example.unused"), false, `out-of-scope target probed: ${context}`);
-
-    // 4. No healthy verdict without evidence.
-    if (r1.verdict === "healthy") {
-      const healthySteps = r1.steps.filter((s) => s.outcome === "completed" && s.verdict === "healthy");
-      assert.ok(healthySteps.length >= 1, `healthy without completed test evidence: ${context}`);
-      for (const step of healthySteps) {
-        assert.ok(typeof step.evidenceId === "string" && step.evidenceId.length > 0, `missing evidenceId: ${context}`);
-      }
-      if (mode === "all") {
-        assert.equal(healthySteps.length, checkCount, `all-mode healthy without all checks healthy: ${context}`);
-      }
-    }
+    // Scenario D: any mode, HTTP unreachable -> 01-http-resp & 04-http-health both consume the single failed HTTP Read,
+    // then 02-launchd-loaded passes and short-circuits before 05-launchd-running and TCP (zero TCP I/O).
+    const closedHttpPort = await freePort();
+    const unreachableTargets: TargetConfig[] = [
+      { ...targets[0]!, probe: { kind: "http", url: `http://127.0.0.1:${closedHttpPort}/health`, timeoutMs: 1000 } },
+      targets[1]!,
+      targets[2]!,
+    ];
+    tcpHits = 0; launchdHits = 0;
+    launchdState = "stopped"; // loaded = healthy, running = unhealthy
+    const anyFallback = await diagnoseBusiness(
+      { name: "mixed-any", mode: "any", checks: reversedChecks },
+      unreachableTargets,
+      { launchd: { platform: "darwin", commandRunner: dynamicLaunchdRunner } },
+    );
+    assert.equal(anyFallback.verdict, "healthy");
+    assert.equal(launchdHits, 1);
+    assert.equal(tcpHits, 0);
+    assert.deepEqual(
+      anyFallback.steps.map((s) => s.id),
+      ["read:svc-http", "01-http-resp", "04-http-health", "read:svc-launchd", "02-launchd-loaded"],
+    );
+    assert.deepEqual(
+      anyFallback.checks.map((c) => c.verdict),
+      ["unhealthy", "healthy", "not-evaluated", "unhealthy", "not-evaluated"],
+    );
+  } finally {
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    await new Promise<void>((r) => tcpServer.close(() => r()));
   }
 });
 
-test("repeated runs on same business are isolated and reflect updated underlying state", async () => {
+test("generative property: declaration permutation invariance, expected ID order, observable scope isolation, and no healthy without evidence", async () => {
+  const next = createRng(PROPERTY_SEED);
+  const serviceStates = ["running", "stopped", "missing", "ambiguous"] as const;
+
+  let unusedHttpHits = 0;
+  const unusedHttpServer = createHttpServer((_req, res) => {
+    unusedHttpHits += 1;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise<void>((r) => unusedHttpServer.listen(0, "127.0.0.1", r));
+  const unusedHttpPort = (unusedHttpServer.address() as AddressInfo).port;
+
+  try {
+    for (let trial = 0; trial < GENERATIVE_TRIALS; trial += 1) {
+      const checkCount = 1 + Math.floor(next() * MAX_COMPOSITE_CHECKS);
+      const mode = next() < 0.5 ? "all" : "any";
+
+      const targets: TargetConfig[] = [
+        { name: "unused-local-http", probe: { kind: "http", url: `http://127.0.0.1:${unusedHttpPort}/unused` } },
+        { name: "unused-external", probe: { kind: "http", url: "https://example.com/health" } },
+        { name: "unused-launchd", probe: { kind: "launchd", label: "com.example.unused" } },
+      ];
+      const stateMap = new Map<string, "running" | "stopped" | "missing" | "ambiguous">();
+      const checks: BusinessConfig["checks"] = [];
+
+      for (let i = 0; i < checkCount; i += 1) {
+        const targetName = `svc-${i}`;
+        targets.push({ name: targetName, probe: { kind: "launchd", label: targetName } });
+        stateMap.set(targetName, pick(serviceStates, next));
+        checks.push({
+          id: `chk_${String(i).padStart(2, "0")}`,
+          target: targetName,
+          test: next() < 0.5 ? "launchd-loaded" : "launchd-running",
+        });
+      }
+
+      const permutedChecks = shuffle(checks, next);
+      const expectedSortedIds = [...checks].map((c) => c.id).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+      const originalBusiness: BusinessConfig = { name: `gen-${trial}`, mode, checks };
+      const permutedBusiness: BusinessConfig = { name: `gen-${trial}`, mode, checks: permutedChecks };
+
+      const touchedLabels = new Set<string>();
+      const runner = makeLaunchdRunner(stateMap, (label) => touchedLabels.add(label));
+
+      const [r1, r2] = await Promise.all([
+        diagnoseBusiness(originalBusiness, targets, { launchd: { platform: "darwin", commandRunner: runner } }),
+        diagnoseBusiness(permutedBusiness, targets, { launchd: { platform: "darwin", commandRunner: runner } }),
+      ]);
+
+      const context = JSON.stringify({ seed: PROPERTY_SEED, trial, mode, checks: permutedChecks });
+
+      // 1. Permutation invariance on verdict and exact independent expected sorted ID order.
+      assert.equal(r1.verdict, r2.verdict, `verdict changed under permutation: ${context}`);
+      assert.deepEqual(r1.checks.map((c) => c.id), expectedSortedIds, `r1 order mismatch: ${context}`);
+      assert.deepEqual(r2.checks.map((c) => c.id), expectedSortedIds, `r2 order mismatch: ${context}`);
+
+      // 2. Matches independent oracle.
+      const expectedAll = checks.map((c) => expectedLaunchdTestVerdict(stateMap.get(c.target)!, c.test as "launchd-loaded" | "launchd-running"));
+      assert.equal(r1.verdict, oracleVerdict(mode, expectedAll), `oracle mismatch: ${context}`);
+
+      // 3. Scope isolation: unused launchd & unused local HTTP targets are never probed.
+      assert.equal(touchedLabels.has("com.example.unused"), false, `out-of-scope launchd probed: ${context}`);
+      assert.equal(unusedHttpHits, 0, `out-of-scope HTTP target probed: ${context}`);
+
+      // 4. No healthy verdict without evidence.
+      if (r1.verdict === "healthy") {
+        const healthySteps = r1.steps.filter((s) => s.outcome === "completed" && s.verdict === "healthy");
+        assert.ok(healthySteps.length >= 1, `healthy without completed test evidence: ${context}`);
+        for (const step of healthySteps) {
+          assert.ok(typeof step.evidenceId === "string" && step.evidenceId.length > 0, `missing evidenceId: ${context}`);
+        }
+        if (mode === "all") {
+          assert.equal(healthySteps.length, checkCount, `all-mode healthy without all checks healthy: ${context}`);
+        }
+      }
+    }
+  } finally {
+    await new Promise<void>((r) => unusedHttpServer.close(() => r()));
+  }
+});
+
+test("sequential and concurrent runs on same business with distinct states stay isolated", async () => {
   const targets: TargetConfig[] = [
     { name: "svc-a", probe: { kind: "launchd", label: "svc-a" } },
     { name: "svc-b", probe: { kind: "launchd", label: "svc-b" } },
@@ -167,32 +336,41 @@ test("repeated runs on same business are isolated and reflect updated underlying
     ],
   };
 
-  let phase: "healthy" | "unhealthy" | "indeterminate" = "healthy";
-  const runner = async (): Promise<CommandProbeRunResult> => {
-    if (phase === "healthy") {
-      return { exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false };
-    }
-    if (phase === "unhealthy") {
-      return { exitCode: 0, signal: null, stdout: "  state = not running\n", stderr: "", timedOut: false, aborted: false };
-    }
-    return { exitCode: 0, signal: null, stdout: "  incomplete = true\n", stderr: "", timedOut: false, aborted: false };
+  // Concurrent runs on identical business/targets with opposite states and staggered delays.
+  const slowHealthyRunner = async (): Promise<CommandProbeRunResult> => {
+    await new Promise((r) => setTimeout(r, 25));
+    return { exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false };
+  };
+  const fastUnhealthyRunner = async (): Promise<CommandProbeRunResult> => {
+    await new Promise((r) => setTimeout(r, 5));
+    return { exitCode: 0, signal: null, stdout: "  state = not running\n", stderr: "", timedOut: false, aborted: false };
   };
 
-  const r1 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: runner } });
+  const [concurrentHealthy, concurrentUnhealthy] = await Promise.all([
+    diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: slowHealthyRunner } }),
+    diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: fastUnhealthyRunner } }),
+  ]);
+  assert.equal(concurrentHealthy.verdict, "healthy");
+  assert.equal(concurrentUnhealthy.verdict, "unhealthy");
+  assert.notEqual(concurrentHealthy.checks[0]?.evidenceId, concurrentUnhealthy.checks[0]?.evidenceId);
+
+  // Sequential transition on same config reflects updated state.
+  let phase: "healthy" | "indeterminate" = "healthy";
+  const seqRunner = async (): Promise<CommandProbeRunResult> => (
+    phase === "healthy"
+      ? { exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false }
+      : { exitCode: 0, signal: null, stdout: "  incomplete = true\n", stderr: "", timedOut: false, aborted: false }
+  );
+  const r1 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: seqRunner } });
   assert.equal(r1.verdict, "healthy");
-
-  phase = "unhealthy";
-  const r2 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: runner } });
-  assert.equal(r2.verdict, "unhealthy");
-
   phase = "indeterminate";
-  const r3 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: runner } });
-  assert.equal(r3.verdict, "indeterminate");
-  assert.notEqual(r1.checks[0]?.evidenceId, r3.checks[0]?.evidenceId);
+  const r2 = await diagnoseBusiness(business, targets, { launchd: { platform: "darwin", commandRunner: seqRunner } });
+  assert.equal(r2.verdict, "indeterminate");
+  assert.notEqual(r1.checks[0]?.evidenceId, r2.checks[0]?.evidenceId);
 });
 
-test("runtime rejects cross-target fact binding, wrong evidenceKind, unknown capability, and no-progress", async () => {
-  const readA: BoundCapability<LaunchdEvidence> = {
+test("runtime rejects cross-target binding, mismatched evidenceKind, wrong returned fact kind, unknown capability, and repeat step", async () => {
+  const readLaunchdA: BoundCapability<LaunchdEvidence | TcpEvidence> = {
     id: "read:a",
     target: "svc-a",
     kind: "read",
@@ -211,54 +389,120 @@ test("runtime rejects cross-target fact binding, wrong evidenceKind, unknown cap
     }),
   };
 
-  // Test claims target svc-b while requiring read:a (which belongs to svc-a).
-  const crossTargetTest: BoundCapability<LaunchdEvidence> = {
+  // 1. Cross-target fact binding (test target svc-b requires read:a owned by svc-a).
+  let crossInvoked = false;
+  const crossTargetTest: BoundCapability<LaunchdEvidence | TcpEvidence> = {
     id: "test:cross",
     target: "svc-b",
     kind: "test",
     evidenceKind: "launchd",
     requires: "read:a",
     question: "cross target",
-    run: () => ({ evidenceId: "ev-a", verdict: "healthy", ok: true, latencyMs: 1, at: new Date().toISOString() }),
+    run: () => {
+      crossInvoked = true;
+      return { evidenceId: "ev-a", verdict: "healthy", ok: true, latencyMs: 1, at: new Date().toISOString() };
+    },
   };
-
   const crossReport = await runDiagnosis(
     { target: "biz", mode: "all", testIds: ["test:cross"] },
-    [readA, crossTargetTest],
+    [readLaunchdA, crossTargetTest],
     ({ evidence }) => evidence.length === 0 ? { id: "read:a", reason: "read" } : { id: "test:cross", reason: "test" },
   );
   assert.equal(crossReport.stopReason, "no-progress");
   assert.equal(crossReport.verdict, "indeterminate");
+  assert.equal(crossInvoked, false);
 
-  // Unknown capability ID requested by policy.
+  // 2. Same target, mismatched evidenceKind (read produces tcp, test expects launchd).
+  let wrongKindInvoked = false;
+  const readTcpA: BoundCapability<LaunchdEvidence | TcpEvidence> = {
+    id: "read:tcp-a",
+    target: "svc-a",
+    kind: "read",
+    evidenceKind: "tcp",
+    question: "read tcp a",
+    timeoutMs: 1000,
+    run: async () => ({
+      id: "ev-tcp-a",
+      kind: "tcp",
+      target: "127.0.0.1:8080",
+      observer: "local",
+      at: new Date().toISOString(),
+      latencyMs: 1,
+      outcome: "connected",
+    }),
+  };
+  const testLaunchdOnTcp: BoundCapability<LaunchdEvidence | TcpEvidence> = {
+    id: "test:wrong-kind",
+    target: "svc-a",
+    kind: "test",
+    evidenceKind: "launchd",
+    requires: "read:tcp-a",
+    question: "wrong kind",
+    run: () => {
+      wrongKindInvoked = true;
+      return { evidenceId: "ev-tcp-a", verdict: "healthy", ok: true, latencyMs: 1, at: new Date().toISOString() };
+    },
+  };
+  const wrongKindReport = await runDiagnosis(
+    { target: "biz", mode: "all", testIds: ["test:wrong-kind"] },
+    [readTcpA, testLaunchdOnTcp],
+    ({ evidence }) => evidence.length === 0 ? { id: "read:tcp-a", reason: "read" } : { id: "test:wrong-kind", reason: "test" },
+  );
+  assert.equal(wrongKindReport.stopReason, "no-progress");
+  assert.equal(wrongKindReport.verdict, "indeterminate");
+  assert.equal(wrongKindInvoked, false);
+
+  // 3. Read declares evidenceKind "launchd" but returns a fact with kind "tcp".
+  const lyingRead: BoundCapability<LaunchdEvidence | TcpEvidence> = {
+    id: "read:lying",
+    target: "svc-a",
+    kind: "read",
+    evidenceKind: "launchd",
+    question: "lying read",
+    timeoutMs: 1000,
+    run: async () => ({
+      id: "ev-lie",
+      kind: "tcp",
+      target: "127.0.0.1:8080",
+      observer: "local",
+      at: new Date().toISOString(),
+      latencyMs: 1,
+      outcome: "connected",
+    }),
+  };
+  const lyingReport = await runDiagnosis(
+    { target: "biz", mode: "all", testIds: ["test:ok"] },
+    [lyingRead, { ...crossTargetTest, id: "test:ok", target: "svc-a", requires: "read:lying" }],
+    () => ({ id: "read:lying", reason: "read" }),
+  );
+  assert.equal(lyingReport.stopReason, "no-progress");
+  assert.equal(lyingReport.verdict, "indeterminate");
+  assert.equal(lyingReport.steps[0]?.outcome, "failed");
+
+  // 4. Unknown capability ID requested by policy.
   const unknownCapReport = await runDiagnosis(
     { target: "biz", mode: "all", testIds: ["test:ok"] },
-    [
-      readA,
-      { ...crossTargetTest, id: "test:ok", target: "svc-a" },
-    ],
+    [readLaunchdA, { ...crossTargetTest, id: "test:ok", target: "svc-a" }],
     () => ({ id: "read:undeclared", reason: "try undeclared" }),
   );
   assert.equal(unknownCapReport.stopReason, "no-capability");
   assert.equal(unknownCapReport.verdict, "indeterminate");
 
-  // Re-invoking an already completed step triggers no-progress.
+  // 5. Re-invoking an already completed step triggers no-progress.
   const repeatReport = await runDiagnosis(
     { target: "biz", mode: "all", testIds: ["test:ok"] },
-    [
-      readA,
-      { ...crossTargetTest, id: "test:ok", target: "svc-a" },
-    ],
+    [readLaunchdA, { ...crossTargetTest, id: "test:ok", target: "svc-a" }],
     () => ({ id: "read:a", reason: "repeat same read" }),
   );
   assert.equal(repeatReport.stopReason, "no-progress");
   assert.equal(repeatReport.verdict, "indeterminate");
 });
 
-test("budget limits, timeout, cancellation, and no-healthy-without-evidence", async () => {
+test("budget limits, mid-run timeout, cancellation preserve partial evidence and prevent further I/O", async () => {
   const targets: TargetConfig[] = [
     { name: "svc-a", probe: { kind: "launchd", label: "svc-a" } },
     { name: "svc-b", probe: { kind: "launchd", label: "svc-b" } },
+    { name: "svc-c", probe: { kind: "launchd", label: "svc-c" } },
   ];
   const business: BusinessConfig = {
     name: "budget-biz",
@@ -266,46 +510,81 @@ test("budget limits, timeout, cancellation, and no-healthy-without-evidence", as
     checks: [
       { id: "a", target: "svc-a", test: "launchd-running" },
       { id: "b", target: "svc-b", test: "launchd-running" },
+      { id: "c", target: "svc-c", test: "launchd-running" },
     ],
   };
 
-  // maxSteps: 0 stops immediately on first requested step without healthy verdict.
+  // 1. maxSteps: 0 stops immediately without any I/O or healthy verdict.
+  const touchedZero = new Set<string>();
   const zeroStep = await diagnoseBusiness(business, targets, {
     maxSteps: 0,
-    launchd: { platform: "darwin", commandRunner: makeLaunchdRunner(new Map([["svc-a", "running"], ["svc-b", "running"]])) },
+    launchd: {
+      platform: "darwin",
+      commandRunner: makeLaunchdRunner(new Map([["svc-a", "running"]]), (l) => touchedZero.add(l)),
+    },
   });
   assert.equal(zeroStep.stopReason, "step-limit");
   assert.equal(zeroStep.verdict, "indeterminate");
   assert.equal(zeroStep.steps.length, 0);
+  assert.equal(touchedZero.size, 0);
 
-  // maxSteps: 2 allows read + test for a, then hits step-limit before b.
+  // 2. maxSteps: 2 completes check a, preserves its evidenceId, leaves b/c not-evaluated with zero I/O on b/c.
+  const touchedPartial = new Set<string>();
   const partialStep = await diagnoseBusiness(business, targets, {
     maxSteps: 2,
-    launchd: { platform: "darwin", commandRunner: makeLaunchdRunner(new Map([["svc-a", "running"], ["svc-b", "running"]])) },
+    launchd: {
+      platform: "darwin",
+      commandRunner: makeLaunchdRunner(
+        new Map([["svc-a", "running"], ["svc-b", "running"], ["svc-c", "running"]]),
+        (l) => touchedPartial.add(l),
+      ),
+    },
   });
   assert.equal(partialStep.stopReason, "step-limit");
   assert.equal(partialStep.verdict, "indeterminate");
+  assert.equal(partialStep.checks[0]!.verdict, "healthy");
+  assert.ok(partialStep.checks[0]!.evidenceId);
+  assert.equal(partialStep.checks[1]!.verdict, "not-evaluated");
+  assert.equal(partialStep.checks[1]!.evidenceId, undefined);
+  assert.equal(partialStep.checks[2]!.verdict, "not-evaluated");
+  assert.deepEqual([...touchedPartial], ["svc-a"]);
 
-  // Timeout during slow read.
-  const slowReport = await diagnoseBusiness(business, targets, {
-    timeoutMs: 30,
+  // 3. Mid-run timeout after check a completes and while svc-b Read is in-flight: preserves a's evidence, zero I/O on c.
+  const touchedTimeout = new Set<string>();
+  const midTimeout = await diagnoseBusiness(business, targets, {
+    timeoutMs: 40,
     launchd: {
       platform: "darwin",
-      commandRunner: async (_argv, opts) => new Promise((resolve) => {
-        const timer = setTimeout(() => resolve({
-          exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false,
-        }), 300);
-        opts.signal?.addEventListener("abort", () => {
-          clearTimeout(timer);
-          resolve({ exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", timedOut: false, aborted: true });
-        }, { once: true });
-      }),
+      commandRunner: async (argv, opts) => {
+        const label = (argv[2] ?? "").split("/").at(-1) ?? "";
+        touchedTimeout.add(label);
+        if (label === "svc-a") {
+          return { exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false };
+        }
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({
+            exitCode: 0, signal: null, stdout: "  state = running\n", stderr: "", timedOut: false, aborted: false,
+          }), 400);
+          opts.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve({ exitCode: null, signal: "SIGTERM", stdout: "", stderr: "", timedOut: false, aborted: true });
+          }, { once: true });
+        });
+      },
     },
   });
-  assert.equal(slowReport.stopReason, "timeout");
-  assert.equal(slowReport.verdict, "indeterminate");
+  assert.equal(midTimeout.stopReason, "timeout");
+  assert.equal(midTimeout.verdict, "indeterminate");
+  assert.equal(midTimeout.checks[0]!.verdict, "healthy");
+  assert.ok(midTimeout.checks[0]!.evidenceId);
+  assert.equal(midTimeout.checks[1]!.verdict, "not-evaluated");
+  assert.equal(midTimeout.checks[1]!.evidenceId, undefined);
+  assert.equal(midTimeout.checks[2]!.verdict, "not-evaluated");
+  assert.equal(touchedTimeout.has("svc-c"), false);
+  assert.equal(midTimeout.steps.at(-1)?.id, "read:svc-b");
+  assert.equal(midTimeout.steps.at(-1)?.outcome, "interrupted");
 
-  // Pre-aborted signal.
+  // 4. Pre-aborted signal.
   const ac = new AbortController();
   ac.abort();
   const cancelledReport = await diagnoseBusiness(business, targets, { signal: ac.signal });
@@ -313,7 +592,7 @@ test("budget limits, timeout, cancellation, and no-healthy-without-evidence", as
   assert.equal(cancelledReport.verdict, "indeterminate");
   assert.equal(cancelledReport.steps.length, 0);
 
-  // Invalid diagnosisLimits arguments.
+  // 5. Invalid diagnosisLimits arguments.
   assert.throws(() => diagnosisLimits({ maxSteps: -1 }, 4), RangeError);
   assert.throws(() => diagnosisLimits({ maxSteps: 5 }, 4), RangeError);
   assert.throws(() => diagnosisLimits({ maxSteps: 1.5 }, 4), RangeError);
@@ -327,7 +606,6 @@ test("config validation matrix: 1..8 checks, over-limit, duplicates, mismatched 
     probe: { kind: "launchd", label: `com.example.t${i}` },
   }));
 
-  // 1 check (minimum) and 8 checks (maximum) succeed.
   for (const count of [1, MAX_COMPOSITE_CHECKS]) {
     const cfg = validateConfig({
       targets: baseTargets,
@@ -344,7 +622,6 @@ test("config validation matrix: 1..8 checks, over-limit, duplicates, mismatched 
     assert.equal(cfg.businesses?.[0]?.checks.length, count);
   }
 
-  // 0 checks and 9 checks (> MAX_COMPOSITE_CHECKS) fail.
   for (const count of [0, MAX_COMPOSITE_CHECKS + 1]) {
     assert.throws(() => validateConfig({
       targets: baseTargets,
@@ -360,7 +637,6 @@ test("config validation matrix: 1..8 checks, over-limit, duplicates, mismatched 
     }), /1 to 8 checks/);
   }
 
-  // Duplicate business name, duplicate check ID, invalid IDs, unknown fields, invalid mode.
   assert.throws(() => validateConfig({
     targets: baseTargets,
     businesses: [
@@ -396,7 +672,6 @@ test("config validation matrix: 1..8 checks, over-limit, duplicates, mismatched 
     businesses: [{ name: "extra", mode: "all", extra: 1, checks: [{ id: "c0", target: "t0", test: "launchd-loaded" }] }],
   }), /unknown field/);
 
-  // Unknown test, unknown target, and all kind mismatches.
   assert.throws(() => validateConfig({
     targets: baseTargets,
     businesses: [{ name: "bad-test", mode: "all", checks: [{ id: "c0", target: "t0", test: "nonexistent-test" }] }],
@@ -429,7 +704,6 @@ test("config validation matrix: 1..8 checks, over-limit, duplicates, mismatched 
     }), /does not match the target probe kind/);
   }
 
-  // Illegal non-loopback HTTP/TCP hosts must be rejected when bound to a business.
   const illegalTargets: Array<{ probe: TargetConfig["probe"]; test: BusinessTest }> = [
     { probe: { kind: "http", url: "http://localhost:8080/health" }, test: "http-health" },
     { probe: { kind: "http", url: "https://example.com/health" }, test: "http-response" },
