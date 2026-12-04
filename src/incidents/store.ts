@@ -40,6 +40,8 @@ export async function appendIncident(record: IncidentRecord, stateDir = defaultS
 export type ReadIncidentsOptions = {
   target?: string;
   limit?: number;
+  /** Mark a break in append order before the next returned record. */
+  onGap?: (nextIndex: number) => void;
 };
 
 /**
@@ -77,6 +79,7 @@ export async function readRecentIncidents(
     try {
       raw = await readFile(join(dir, file), "utf8");
     } catch {
+      options.onGap?.(results.length);
       continue;
     }
 
@@ -87,21 +90,18 @@ export async function readRecentIncidents(
       if (trimmed === "") {
         continue;
       }
+      let parsed: unknown;
       try {
-        const parsed: unknown = JSON.parse(trimmed);
-        if (!isBasicIncidentRecord(parsed)) {
-          continue;
-        }
-        if (options.target !== undefined && parsed.target !== options.target) {
-          continue;
-        }
-        results.push(parsed);
-        if (results.length >= limit) {
-          break;
-        }
+        parsed = JSON.parse(trimmed);
       } catch {
         // Ignore malformed/truncated JSONL lines.
       }
+      if (!isBasicIncidentRecord(parsed) || (options.target !== undefined && parsed.target !== options.target)) {
+        options.onGap?.(results.length);
+        continue;
+      }
+      results.push(parsed);
+      if (results.length >= limit) break;
     }
   }
 

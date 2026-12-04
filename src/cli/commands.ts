@@ -1,7 +1,10 @@
 import { resolve } from "node:path";
 import type { Invocation } from "./args.ts";
 import { selectConfig } from "./config.ts";
-import { writeJson, writeRuntimeStatus, writeTargetStatus } from "./output.ts";
+import { diagnosisLines, outputFormat, validationLines, writeResult, writeRuntimeStatus, writeTargetStatus } from "./output.ts";
+import { configurationLines, discoverConfiguration, toolLines } from "./discovery.ts";
+import { incidentLines, incidentSummary, probeSummary } from "./incident-output.ts";
+import { localTime, terminalText } from "./terminal.ts";
 import { readTargetStatus } from "./target-status.ts";
 import { createLaunchAgentService } from "../deploy/launch-agent.ts";
 import { deployWatch } from "../deploy/watch.ts";
@@ -14,6 +17,7 @@ import { watchTargets } from "../monitor/watcher.ts";
 import { handleTarget } from "../supervisor/handle.ts";
 import { setTargetPause } from "../supervisor/state.ts";
 import { bindRegisteredWrite } from "../tools/binding.ts";
+import { describeRegisteredTools } from "../tools/registry.ts";
 import type { IncidentRecord, TargetConfig } from "../types.ts";
 import { readPendingAlerts } from "../verification/notifier.ts";
 
@@ -27,19 +31,28 @@ function selectTargets(targets: TargetConfig[], targetName?: string): TargetConf
 
 export async function runCommand(invocation: Invocation): Promise<number> {
   const { command, values, limit, ttlMs } = invocation;
-  const statusFormat = values.human || (!values.json && process.stdout.isTTY) ? "human" : "json";
+  const format = outputFormat(values);
+  if (command === "tools") {
+    writeResult(format, describeRegisteredTools(), toolLines);
+    return 0;
+  }
   if (values.runtime === true) {
     // The runtime view uses the daemon's snapshot without reading the caller's config.
     const stateDir = defaultStateDir();
     const runtime = await readWatchRuntime(stateDir);
-    writeRuntimeStatus({ stateDir, ...runtime }, statusFormat);
+    writeRuntimeStatus({ stateDir, ...runtime }, format);
     return 0;
   }
 
   if (command === "incidents") {
     const stateDir = defaultStateDir();
-    const incidents = await readRecentIncidents(stateDir, { target: values.target, limit });
-    writeJson({ stateDir, count: incidents.length, incidents });
+    const gaps = new Set<number>();
+    const incidents = await readRecentIncidents(stateDir, {
+      target: values.target, limit,
+      onGap: format === "human" ? (nextIndex) => { gaps.add(nextIndex); } : undefined,
+    });
+    writeResult(format, { stateDir, count: incidents.length, incidents },
+      ({ incidents }) => incidentSummary(incidents, gaps, limit));
     return 0;
   }
 
@@ -55,7 +68,10 @@ export async function runCommand(invocation: Invocation): Promise<number> {
         probeTargets: values.probe,
         signal: controller.signal,
       }, createLaunchAgentService());
-      writeJson(result);
+      writeResult(format, result, ({ configuration, watcher }) => [
+        `Deployed configuration: ${configuration}`,
+        `Watch ${watcher.status} (PID ${watcher.pid}): ${watcher.targets.map(({ target }) => target).join(", ")}`,
+      ]);
       return 0;
     } finally {
       process.off("SIGINT", onSignal);
@@ -63,9 +79,10 @@ export async function runCommand(invocation: Invocation): Promise<number> {
     }
   }
 
-  const { path: configPath, config, source, watchDigest } = await selectConfig(invocation);
-  if (source === "active watch" && (command !== "status" || statusFormat === "json")) {
-    process.stderr.write(`using active watch config: ${configPath}\n`);
+  const selection = await selectConfig(invocation);
+  const { path: configPath, config, source, watchDigest } = selection;
+  if (source === "active watch" && (format !== "human" || (command !== "status" && command !== "list"))) {
+    process.stderr.write(`using active watch config: ${terminalText(configPath)}\n`);
   }
   const handlingBusiness = command === "handle" && values.business !== undefined;
 
@@ -91,7 +108,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
     process.on("SIGTERM", onSignal);
     try {
       const report = await run(controller.signal);
-      writeJson(report);
+      writeResult(format, report, diagnosisLines);
       if (report.stopReason === "cancelled" || report.stopReason === "timeout") return 2;
       const verdict = report.recovery ?? report.verdict;
       return verdict === "healthy" ? 0 : verdict === "unhealthy" ? 1 : 2;
@@ -104,7 +121,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
   if (command === "validate") {
     const selected = selectTargets(config.targets, values.target);
     if (selected === null) {
-      process.stderr.write(`unknown target: ${values.target}\n`);
+      process.stderr.write(`unknown target: ${terminalText(values.target!)}\n`);
       return 2;
     }
 
@@ -133,7 +150,8 @@ export async function runCommand(invocation: Invocation): Promise<number> {
       }),
     });
     if (values.probe !== true) {
-      writeJson({ valid: true, configPath, targetCount: selected.length, targets: selected.map(describeTarget) });
+      writeResult(format, { valid: true, configPath, targetCount: selected.length, targets: selected.map(describeTarget) },
+        validationLines);
       return 0;
     }
 
@@ -158,7 +176,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
           probeResult,
         });
       }
-      writeJson({ valid: true, configPath, targetCount: selected.length, probesOk, targets: results });
+      writeResult(format, { valid: true, configPath, targetCount: selected.length, probesOk, targets: results }, validationLines);
       return probesOk ? 0 : 1;
     } finally {
       process.off("SIGINT", onSignal);
@@ -167,6 +185,10 @@ export async function runCommand(invocation: Invocation): Promise<number> {
   }
 
   if (command === "list") {
+    if (format !== "legacy") {
+      writeResult(format, await discoverConfiguration(selection, defaultStateDir()), configurationLines);
+      return 0;
+    }
     for (const target of config.targets) {
       const mode = target.recovery?.allowed === true ? "restart:authorized" : "read-only";
       process.stdout.write(`${target.name}\t${describeProbe(target.probe)}\t${mode}\n`);
@@ -177,7 +199,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
   if (command === "status") {
     const selected = selectTargets(config.targets, values.target);
     if (selected === null) {
-      process.stderr.write(`unknown target: ${values.target}\n`);
+      process.stderr.write(`unknown target: ${terminalText(values.target!)}\n`);
       return 2;
     }
     const stateDir = defaultStateDir();
@@ -197,14 +219,14 @@ export async function runCommand(invocation: Invocation): Promise<number> {
       targets,
       runtime,
       pendingAlerts: { count: alerts.length, items: alerts },
-    }, statusFormat, source);
+    }, format, source);
     return 0;
   }
 
   if (command === "watch") {
     const selected = selectTargets(config.targets, values.target);
     if (selected === null) {
-      process.stderr.write(`unknown target: ${values.target}\n`);
+      process.stderr.write(`unknown target: ${terminalText(values.target!)}\n`);
       return 2;
     }
     if (selected.length === 0) {
@@ -217,14 +239,14 @@ export async function runCommand(invocation: Invocation): Promise<number> {
     process.on("SIGTERM", onSignal);
     const reportRuntimeError = (error: unknown) => {
       const msg = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`[watch:runtime] ${msg}\n`);
+      process.stderr.write(`[watch:runtime] ${terminalText(msg)}\n`);
     };
     let stopRuntime: (() => Promise<void>) | undefined;
     try {
       stopRuntime = await startWatchRuntime(defaultStateDir(), configPath, selected, reportRuntimeError, watchDigest)
         .catch(reportRuntimeError) ?? undefined;
       const writeRecord = (record: IncidentRecord) => {
-        writeJson(record, false);
+        writeResult(format, record, incidentLines, false);
       };
       await watchTargets(
         { targets: selected },
@@ -234,7 +256,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
           ...(values["all-records"] === true ? { onRecord: writeRecord } : { onIncident: writeRecord }),
           onError: (target, error) => {
             const msg = error instanceof Error ? error.message : String(error);
-            process.stderr.write(`[watch:${target.name}] ${msg}\n`);
+            process.stderr.write(`[watch:${target.name}] ${terminalText(msg)}\n`);
           },
         },
       );
@@ -254,19 +276,21 @@ export async function runCommand(invocation: Invocation): Promise<number> {
     }
     const target = config.targets.find((candidate) => candidate.name === targetName);
     if (target === undefined) {
-      process.stderr.write(`unknown target: ${targetName}\n`);
+      process.stderr.write(`unknown target: ${terminalText(targetName)}\n`);
       return 2;
     }
 
     if (command === "pause" || command === "resume") {
       const result = await setTargetPause(target.name, command === "pause" ? ttlMs : null);
-      writeJson(result, false);
+      writeResult(format, result, (receipt) => [
+        `${receipt.target}  Maintenance: ${receipt.status}${receipt.status === "paused" ? ` until ${localTime(receipt.pausedUntil)}` : ""}`,
+      ], false);
       return result.status === "busy" ? 3 : 0;
     }
 
     if (command === "probe") {
       const result = await probe(target);
-      writeJson(result);
+      writeResult(format, result, (event) => [`${target.name}  Probe: ${probeSummary(event)}`]);
       return result.ok ? 0 : 1;
     }
 
@@ -279,7 +303,7 @@ export async function runCommand(invocation: Invocation): Promise<number> {
         allTargets: config.targets,
         signal: controller.signal,
       });
-      writeJson(record);
+      writeResult(format, record, incidentLines);
       return record.outcome === "escalated" || record.outcome === "unknown" ? 1 : 0;
     } finally {
       process.off("SIGINT", onSignal);

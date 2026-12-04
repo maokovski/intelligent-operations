@@ -51,6 +51,10 @@ flowchart TB
 
 `npm uninstall -g intelligent-operations` 移除全局命令。常驻巡检由独立部署快照运行。服务管理和配置选择见[停止或移除常驻巡检](https://github.com/maokovski/intelligent-operations/blob/main/docs/target-authoring-guide.md#停止或移除常驻巡检)和 [CLI 交互设计](https://github.com/maokovski/intelligent-operations/blob/main/docs/cli-design.md)。
 
+### 查询状态与能力
+
+用 `ioa list` 查目标、业务及 Watch 覆盖范围，用 `ioa tools` 查只读目录，用 `ioa incidents --human --limit 20` 阅读一批事故记录的摘要。终端默认显示摘要。Agent 可显式运行 `ioa list --json`、`ioa tools --json`、`ioa status --json` 和 `ioa incidents --json`，取得结构化结果。执行已有恢复操作时用 `ioa handle --target <name>` 或 `ioa handle --business <name>`，由 Supervisor 校验授权。
+
 ### 隔离试运行
 
 在仓库根目录启动测试 HTTP 服务：

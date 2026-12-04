@@ -38,6 +38,23 @@ export function buildRegistry(
 const testGroups = [httpTests, tcpTests, launchdTests, interfaceTests] as const;
 const registry = buildRegistry([httpRead, tcpRead, launchdRead, interfaceRead], testGroups, [supervisedRestart]);
 
+/** Public metadata only. Listing tools never binds or runs them. */
+export function describeRegisteredTools() {
+  return {
+    read: [...registry.readsByProbe.values()].map(({ id, description, probeKind, evidenceKind }) => ({
+      id, description, probeKind, evidenceKind,
+    })),
+    test: [...registry.testsById].map(([id, { description, read, readRequirement }]) => ({
+      id, description, probeKind: read.probeKind, requires: read.id,
+      ...(readRequirement === undefined ? {} : { readRequirement }),
+    })),
+    write: [...registry.writesById.values()].map(({ id, description, probeKinds }) => ({
+      id, description, authorization: "required" as const,
+      ...(probeKinds === undefined ? {} : { probeKinds: [...probeKinds] }),
+    })),
+  };
+}
+
 type Keys<T> = T extends object ? keyof T : never;
 export type BusinessTest = Keys<(typeof testGroups)[number]>;
 

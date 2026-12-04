@@ -79,6 +79,9 @@ try {
   assert.equal(firstStatus.targets[0].health.routine.status, "not-observed");
   assert.equal(firstStatus.runtime.status, "unknown");
   assert.match((await run(ioa, ["status", "--human", "-c", configPath])).stdout, /Health: not-observed/);
+  assert.ok(JSON.parse((await run(ioa, ["tools", "--json"])).stdout).read.length > 0);
+  assert.equal(JSON.parse((await run(ioa, ["list", "--json", "-c", configPath])).stdout).targets[0].name, "sample");
+  assert.match((await run(ioa, ["incidents", "--human"])).stdout, /Returned 0 raw incident records/);
   await assert.rejects(access(stateDir), { code: "ENOENT" });
   console.log("PASS npm pack allowlist, tarball install, help, version, validate and status");
 
@@ -106,6 +109,43 @@ try {
   assert.equal(watchedStatus.targets[0].health.routine.observation.source, "watch");
   assert.equal(watchedStatus.runtime.watchers[0].pid, stagedPid);
   console.log("PASS installed ioa deploy, real template, staged JS Watch and incident persistence");
+
+  const tty = "data:text/javascript," + encodeURIComponent('Object.defineProperty(process.stdout,"isTTY",{value:true})');
+  for (const [name, flags, terminal] of [
+    ["json", ["--json"], true], ["human", ["--human"], false], ["terminal", [], true],
+  ]) {
+    const serviceDir = join(directory, name);
+    const serviceState = join(serviceDir, "state");
+    const isolated = { IOA_STATE_DIR: serviceState };
+    let pid;
+    try {
+      const { stdout: formatted } = await run(ioa, ["deploy", "-c", configPath, ...flags], {
+        ...isolated,
+        NODE_OPTIONS: `--import=${fixture}${terminal ? ` --import=${tty}` : ""}`,
+        IOA_PACKAGE_TEST_DIR: directory,
+        IOA_PACKAGE_TEST_SERVICE_DIR: serviceDir,
+      });
+      pid = Number(await readFile(join(serviceDir, "test-watch.pid"), "utf8"));
+      const state = JSON.parse((await run(ioa, ["status", "--runtime", "--json"], isolated)).stdout);
+      assert.equal(state.watchers.length, 1);
+      assert.equal(state.watchers[0].pid, pid);
+      assert.deepEqual(state.watchers[0].targets.map(({ target }) => target), ["sample"]);
+      if (name === "json") assert.equal(JSON.parse(formatted).watcher.pid, pid);
+      else assert.match(formatted, /Deployed configuration:[\s\S]*Watch running/);
+    } finally {
+      if (pid === undefined) {
+        const staged = await readFile(join(serviceDir, "test-watch.pid"), "utf8").catch(() => "");
+        if (staged) pid = Number(staged);
+      }
+      if (pid !== undefined) {
+        process.kill(pid, "SIGTERM");
+        const readStatus = async () => JSON.parse((await run(ioa, ["status", "--runtime", "--json"], isolated)).stdout);
+        for (let attempt = 0; attempt < 50 && (await readStatus()).status !== "stopped"; attempt++) await delay(100);
+        assert.equal((await readStatus()).status, "stopped");
+      }
+    }
+  }
+  console.log("PASS installed deploy formats, with one Watch instance per isolated invocation");
 
   const [major, minor, patch] = manifest.version.split(".").map(Number);
   const newVersion = `${major}.${minor}.${patch + 1}-package-test.1`;
