@@ -59,7 +59,7 @@ npm link
 ```sh
 npm ci --include=dev
 npm pack
-npm install -g ./intelligent-operations-0.1.0.tgz
+npm install -g ./intelligent-operations-0.2.0.tgz
 ```
 
 确保 npm 全局命令目录在 `PATH` 中，运行以下命令验证：
